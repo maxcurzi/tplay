@@ -137,6 +137,12 @@ impl AudioPlayerControls for MpvAudioPlayer {
             .map_err(|err| MyError::Audio(format!("Volume up failed: {:?}", err)))
     }
 
+    fn set_volume(&mut self, percent: f64) -> Result<(), MyError> {
+        self.mpv
+            .set_property("volume", percent.clamp(0.0, 150.0))
+            .map_err(|err| MyError::Audio(format!("Set volume failed: {:?}", err)))
+    }
+
     /// Decreases the volume of the audio
     fn volume_down(&mut self) -> Result<(), MyError> {
         let current: f64 = self.mpv.get_property("volume").unwrap_or(100.0);
@@ -153,7 +159,9 @@ impl AudioPlayerControls for MpvAudioPlayer {
     /// A `Result` indicating success or an `MyError::Audio` error.
     fn stop(&mut self) -> Result<(), MyError> {
         self.mpv
-            .command("stop", &["false"])
+            // `stop` takes no argument but the optional flag `keep-playlist`;
+            // `false` made it fail with "invalid parameter" on every quit.
+            .command("stop", &[])
             .map_err(|err| MyError::Audio(format!("{:?}", err)))
     }
 

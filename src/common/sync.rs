@@ -9,7 +9,59 @@
 //! clock therefore runs on its own between samples and is steered gently
 //! toward each new sample; only a large difference (a seek) jumps it.
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+/// What a host program shows about playback (scrub bar, play/pause state),
+/// published by the video thread.
+#[derive(Default)]
+pub struct PlaybackStatus {
+    position_ms: AtomicU64,
+    /// 0: not known.
+    duration_ms: AtomicU64,
+    paused: AtomicBool,
+    /// Playback is under way (the media is open, frames are coming).
+    started: AtomicBool,
+    /// The media has played to its end.
+    ended: AtomicBool,
+}
+
+impl PlaybackStatus {
+    pub fn position(&self) -> Duration {
+        Duration::from_millis(self.position_ms.load(Ordering::Relaxed))
+    }
+    pub fn set_position(&self, position: Duration) {
+        self.position_ms
+            .store(position.as_millis() as u64, Ordering::Relaxed);
+    }
+    pub fn duration(&self) -> Option<Duration> {
+        match self.duration_ms.load(Ordering::Relaxed) {
+            0 => None,
+            ms => Some(Duration::from_millis(ms)),
+        }
+    }
+    pub fn set_duration(&self, duration: Option<f64>) {
+        let ms = duration.map_or(0, |secs| (secs.max(0.0) * 1000.0) as u64);
+        self.duration_ms.store(ms, Ordering::Relaxed);
+    }
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+    }
+    pub fn has_started(&self) -> bool {
+        self.started.load(Ordering::Relaxed)
+    }
+    pub fn set_started(&self) {
+        self.started.store(true, Ordering::Relaxed);
+    }
+    pub fn has_ended(&self) -> bool {
+        self.ended.load(Ordering::Relaxed)
+    }
+    pub fn set_ended(&self, ended: bool) {
+        self.ended.store(ended, Ordering::Relaxed);
+    }
+}
 use std::time::{Duration, Instant};
 
 /// A sample further than this from the running clock is a jump (seek,

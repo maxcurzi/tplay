@@ -24,19 +24,17 @@ pub enum Control {
     /// Command to increase and decrease the volume of the audio
     VolumeUp,
     VolumeDown,
+    /// Command to set the volume, in percent.
+    SetVolume(f64),
     /// Command to set the character map used by the image pipeline.
     /// The argument represents the index of the desired character map.
     SetCharMap(u32),
     /// Command to resize the target resolution of the image pipeline.
     /// The arguments represent the new target width and height, respectively.
     Resize(u16, u16),
-    /// Command to set grayscale mode. We always extract rgb+grayscale from image, the terminal is
-    /// responsible for the correct render mode.
-    SetGrayscale(bool),
     /// Command to seek forward or backward by the specified number of seconds.
     Seek(f64),
     /// Command to seek to an absolute position in seconds.
-    #[allow(dead_code)]
     SeekAbsolute(f64),
     /// Command to seek to a percentage of the total duration (0.0 to 1.0).
     SeekPercent(f64),
@@ -137,11 +135,6 @@ impl MessageBroker {
                                 let _ = tx.send(PipelineControl::SetCharMap(char_map));
                             }
                         }
-                        Ok(BrokerControl::SetGrayscale(grayscale)) => {
-                            if let Some(tx) = &self.tx_channel_pipeline {
-                                let _ = tx.send(PipelineControl::SetGrayscale(grayscale));
-                            }
-                        }
                         Ok(BrokerControl::MuteUnmute) => {
                             if let Some(tx) = &self.tx_channel_audio {
                                 let _ = tx.send(AudioControl::MuteUnmute);
@@ -153,6 +146,11 @@ impl MessageBroker {
                             }
                         }
 
+                        Ok(BrokerControl::SetVolume(percent)) => {
+                            if let Some(tx) = &self.tx_channel_audio {
+                                let _ = tx.send(AudioControl::SetVolume(percent));
+                            }
+                        }
                         Ok(BrokerControl::VolumeUp) => {
                             if let Some(tx) = &self.tx_channel_audio {
                                 let _ = tx.send(AudioControl::VolumeUp);

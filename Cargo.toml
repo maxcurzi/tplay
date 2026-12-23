@@ -53,6 +53,10 @@ libmpv = { version = "5.0.3", package = "libmpv2", optional = true } # MPV 0.35+
 rodio = { version = "0.20.1", optional = true } # Audio playback alternative to mpv
 reqwest = { version = "0.12", features = ["blocking"] }
 
+[lib]
+name = "tplay"
+path = "src/lib.rs"
+
 [[bin]]
 name = "tplay"
 path = "src/main.rs"

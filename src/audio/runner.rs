@@ -49,6 +49,8 @@ pub enum Control {
     /// Command to increase and decrease the volume of the audio
     VolumeUp,
     VolumeDown,
+    /// Set the volume, in percent.
+    SetVolume(f64),
 
     /// Command to stop the playback and exit the Runner.
     Exit,
@@ -128,6 +130,9 @@ impl Runner {
 
                         Control::VolumeDown =>{
                             let _ = self.audio_player.player.volume_down();
+                        },
+                        Control::SetVolume(percent) => {
+                            let _ = self.audio_player.player.set_volume(percent);
                         },
                         Control::Replay => {
                             let _ = self.audio_player.player.rewind();

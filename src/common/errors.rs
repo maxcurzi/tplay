@@ -54,7 +54,6 @@ pub const ERROR_OPENING_RESOURCE: &str = "Error opening resource";
 /// Error message for issues related to reading a GIF header.
 pub const ERROR_READING_GIF_HEADER: &str = "Cannot read GIF header";
 /// Error message for issues related to parsing a digit.
-pub const ERROR_PARSE_DIGIT_FAILED: &str = "Failed to parse digit";
 /// Error message for issue related to channel communication.
 pub const ERROR_CHANNEL: &str = "Error during channel communication";
 /// Error message for issues related to data processing.

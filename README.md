@@ -39,6 +39,7 @@ View images, videos (files or YouTube links), webcam, etc directly in the termin
   - [Feature flags](#feature-flags)
 - [Usage](#usage)
 - [Playback commands](#playback-commands)
+- [Use as a library](#use-as-a-library)
 - [Playback Speed Control](#playback-speed-control)
 - [Subtitle Support](#subtitle-support)
 - [Known Issues](#known-issues)
@@ -300,6 +301,30 @@ Speed range: 0.5x to 2.0x with pitch-preserving audio.
 Subtitles appear at the bottom of the terminal. Use `c` to cycle tracks and `Shift+C` to toggle visibility.
 
 **Note:** Requires MPV backend (default). Rodio backend does not support subtitles.
+
+# Use as a library
+tplay is also a Rust library, so a TUI can play media in part of its screen and drive it:
+
+```rust
+use tplay::{Options, Player, Rect, modes};
+
+let options = Options { start_mode: Some(modes::SEXTANT), ..Default::default() };
+let player = Player::start("video.mp4", &options, Rect { x: 0, y: 0, width: 120, height: 40 });
+player.toggle_pause();
+player.seek_by(10.0);
+let status = player.status(); // state, position and duration, for a scrub bar
+```
+
+The host owns the terminal and the keyboard: it draws everything outside the video's
+rectangle (holding `player.output_lock()` while it writes), declares popups drawn over the
+video with `set_overlays`, and calls `set_viewport` (then `redraw` after repainting) when its
+layout changes. The `tplay`
+command itself is such a host. See the crate docs and `examples/play.rs`, which draws a
+scrub bar and a help popup around the video:
+
+```bash
+cargo run --release --example play -- <file or URL>
+```
 
 # Known Issues
 - Videos played through the Konsole terminal may have reduced performance. This is due to the way Konsole handles terminal output. If you experience this issue, try using a different terminal emulator. I recommend [Alacritty](https://alacritty.org/) for great performance.

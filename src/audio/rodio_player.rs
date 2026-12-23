@@ -143,6 +143,13 @@ impl AudioPlayerControls for RodioAudioPlayer {
 
     // Decreases the volume of the audio
 
+    fn set_volume(&mut self, percent: f64) -> Result<(), MyError> {
+        let new_vol = (percent as f32 / 100.0).clamp(0.0, 1.0);
+        self.sink.set_volume(new_vol);
+        self.volume = new_vol;
+        Ok(())
+    }
+
     fn volume_down(&mut self) -> Result<(), MyError> {
         let new_vol = (self.sink.volume() - 0.05).clamp(0.0, 1.0);
         self.sink.set_volume(new_vol);

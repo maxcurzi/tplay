@@ -1,6 +1,6 @@
-//! The `terminal` module provides functionality for displaying an animation in
-//! the terminal and handling user input events such as pausing/continuing,
-//! resizing, and changing character maps.
+//! The `terminal` module draws frames into a rectangle of the terminal that a
+//! host program (the `tplay` command, or a TUI) gives it, and takes the
+//! host's commands (resize, grayscale, subtitles, overlays).
 use crate::{
     StringInfo, TimedFrame,
     common::{errors::*, sync::PlaybackClock},
@@ -9,35 +9,71 @@ use crate::{
 };
 use crossbeam_channel::{Receiver, Sender};
 use crossterm::{
-    cursor::{Hide, MoveTo, Show},
-    event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
+    cursor::MoveTo,
     execute,
     style::{
         Attribute, Color, Print, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor,
     },
-    terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, SetTitle},
 };
 use std::{
     io::{Result as IOResult, Write, stdout},
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, MutexGuard, RwLock},
     time::Duration,
 };
+
+/// Where on the screen to draw, in character cells (0-based).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Viewport {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// Commands from a host program that embeds the player.
+#[derive(Debug)]
+pub enum Command {
+    /// Draw in grayscale or color.
+    SetGrayscale(bool),
+    /// Show or hide subtitles (a line at the bottom is kept for them).
+    ToggleSubtitles,
+    /// Switch to the next subtitle track.
+    CycleSubtitles,
+}
+
+/// Embedded playback: a host program owns the screen and the keyboard. The
+/// video goes into a rectangle of the screen; the host sends commands
+/// instead of key presses, and holds `output_lock` while it draws, so the
+/// two never interleave output.
+pub struct Embed {
+    pub layout: Arc<Mutex<Layout>>,
+    pub commands: Receiver<Command>,
+    pub output_lock: Arc<Mutex<()>>,
+}
+
+/// Where the host wants the video, and what it draws over it. The host
+/// changes it directly and bumps `version`; a frame made for an older
+/// version is dropped rather than written, so after changing the layout the
+/// host can draw at once without a stale frame landing on top.
+#[derive(Debug, Default)]
+pub struct Layout {
+    pub version: u64,
+    pub viewport: Viewport,
+    /// Areas the host draws over the video (menus, popups): left alone.
+    pub overlays: Vec<Viewport>,
+    /// Playback was stopped: draw nothing more.
+    pub stopped: bool,
+}
 
 /// Represents the playback state of the Terminal.
 #[derive(PartialEq)]
 enum State {
     /// The Terminal is currently playing the animation.
     Running,
-    /// The Terminal has paused the animation.
-    Paused,
     /// The Terminal has stopped the animation.
     Stopped,
 }
 
-/// Default seek step in seconds for arrow key navigation.
-const SEEK_STEP_SECONDS: f64 = 5.0;
-/// Larger seek step in seconds for j/l navigation (YouTube-style).
-const SEEK_STEP_LARGE_SECONDS: f64 = 10.0;
 /// Number of lines reserved at the bottom for subtitles.
 const SUBTITLE_LINES: u16 = 1;
 /// Default modest size scaling factor (1.0 = ~60% of width)
@@ -45,15 +81,8 @@ const SUBTITLE_SIZE: f64 = 1.0;
 /// Base percentage of screen width used for subtitles at size 1.0
 const SUBTITLE_BASE_WIDTH_PERCENT: f64 = 0.6;
 
-/// The `Terminal` struct handles the display of the animation in the terminal and
-/// user input events.
+/// The `Terminal` struct draws frames into the host's rectangle.
 pub struct Terminal {
-    /// The foreground color for the terminal display.
-    fg_color: Color,
-    /// The background color for the terminal display.
-    bg_color: Color,
-    /// The title of the terminal window.
-    title: String,
     /// The current playback state of the Terminal.
     state: State,
     /// The channel for receiving the processed frames from the media processing thread.
@@ -70,6 +99,14 @@ pub struct Terminal {
     playback_clock: Option<Arc<PlaybackClock>>,
     /// Previous frame's RGB data for delta rendering (only redraw changed cells)
     prev_rgb: Vec<u8>,
+    /// Embedded in a host program, drawing at `origin` (column, row).
+    embed: Option<Embed>,
+    origin: (u16, u16),
+    /// Version of the host's layout applied (see `Layout`).
+    layout_version: u64,
+    /// Host rectangles on top of the video, and the cells they cover.
+    overlays: Vec<Viewport>,
+    mask: Vec<bool>,
     /// When the frame being drawn should appear.
     due: Option<std::time::Instant>,
     /// How long writes take (s, smoothed).
@@ -85,11 +122,10 @@ pub struct Terminal {
 }
 
 impl Terminal {
-    /// Constructs a new Terminal with the specified title.
+    /// Constructs a new Terminal.
     ///
     /// # Arguments
     ///
-    /// * `title` - The title for the terminal window.
     /// * `use_grayscale` - Whether to use grayscale colors.
     /// * `rx_buffer` - The channel for receiving the processed frames from the media processing
     ///   thread.
@@ -97,7 +133,6 @@ impl Terminal {
     /// * `barrier` - The barrier for synchronizing the media processing thread and the terminal
     ///   thread.
     pub fn new(
-        title: String,
         use_grayscale: bool,
         rx_buffer: Receiver<Option<TimedFrame>>,
         tx_control: Sender<MediaControl>,
@@ -106,9 +141,6 @@ impl Terminal {
         playback_clock: Option<Arc<PlaybackClock>>,
     ) -> Self {
         Self {
-            fg_color: Color::White,
-            bg_color: Color::Black,
-            title,
             state: State::Running,
             rx_buffer,
             tx_control,
@@ -120,6 +152,11 @@ impl Terminal {
             local_subtitles,
             playback_clock,
             prev_rgb: Vec::new(),
+            embed: None,
+            origin: (0, 0),
+            layout_version: 0,
+            overlays: Vec::new(),
+            mask: Vec::new(),
             due: None,
             write_time: 0.0,
             prev_chars: Vec::new(),
@@ -129,94 +166,184 @@ impl Terminal {
         }
     }
 
-    pub fn run(&mut self, barrier: std::sync::Arc<std::sync::Barrier>) -> Result<(), MyError> {
-        execute!(stdout(), EnterAlternateScreen, SetTitle(&self.title))?;
-        terminal::enable_raw_mode()?;
+    /// Plays inside a host program instead of taking over the terminal.
+    pub fn embed(&mut self, embed: Embed) {
+        self.embed = Some(embed);
+        self.layout_version = u64::MAX;
+        self.sync_layout();
+    }
 
-        // Clear screen
-        self.clear()?;
-
-        // Initialize terminal size and pass adjusted size to pipeline
-        // Only reserve SUBTITLE_LINES at the bottom if subtitles are enabled
-        let (width, height) = terminal::size()?;
-        self.terminal_width = width;
-        self.terminal_height = height;
-        let video_height = if self.subtitles_enabled {
-            height.saturating_sub(SUBTITLE_LINES)
-        } else {
-            height
+    /// Applies the host's layout if it changed: the rectangle, the overlays,
+    /// and a full redraw. Returns whether the size changed.
+    fn sync_layout(&mut self) -> bool {
+        let Some(layout) = self.embed.as_ref().map(|e| Arc::clone(&e.layout)) else {
+            return false;
         };
-        self.send_control(MediaControl::Resize(width, video_height))?;
+        let layout = layout
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if layout.version == self.layout_version {
+            return false;
+        }
+        self.layout_version = layout.version;
+        if layout.stopped {
+            self.state = State::Stopped;
+            return false;
+        }
+        let v = layout.viewport;
+        let resized = (v.width, v.height) != (self.terminal_width, self.terminal_height);
+        self.origin = (v.x, v.y);
+        self.terminal_width = v.width;
+        self.terminal_height = v.height;
+        self.overlays = layout.overlays.clone();
+        drop(layout);
+        self.rebuild_mask();
+        // Draw everything again: the host may have cleared or drawn over it.
+        self.prev_rgb.clear();
+        self.prev_chars.clear();
+        resized
+    }
 
+    /// Whether the layout is still the one the current frame was made for
+    /// (checked while holding the output lock, just before writing).
+    fn layout_is_current(&self) -> bool {
+        self.embed.as_ref().is_none_or(|e| {
+            e.layout
+                .lock()
+                .map(|l| l.version == self.layout_version)
+                .unwrap_or(true)
+        })
+    }
+
+    /// Holds the host's output lock, when embedded, while writing.
+    fn output_guard(lock: &Option<Arc<Mutex<()>>>) -> Option<MutexGuard<'_, ()>> {
+        lock.as_ref()
+            .map(|l| l.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+
+    fn output_lock(&self) -> Option<Arc<Mutex<()>>> {
+        self.embed.as_ref().map(|e| Arc::clone(&e.output_lock))
+    }
+
+    /// Draws frames into the host's rectangle until playback ends. The host
+    /// owns the screen and the keyboard (alternate screen, raw mode, keys);
+    /// it sends commands instead.
+    pub fn run(&mut self, barrier: std::sync::Arc<std::sync::Barrier>) -> Result<(), MyError> {
+        self.rebuild_mask();
+        self.send_control(MediaControl::Resize(
+            self.terminal_width,
+            self.video_height(),
+        ))?;
         barrier.wait();
-        // Begin drawing and event loop
         while self.state != State::Stopped {
-            // Poll and handle events
-            if event::poll(Duration::ZERO)? {
-                let ev = event::read()?;
-                self.handle_event(ev)?;
+            while let Some(command) = self.embed.as_ref().and_then(|e| e.commands.try_recv().ok()) {
+                self.handle_command(command)?;
             }
-
-            // Wait briefly for the next frame (returns as soon as one arrives)
-            // instead of spinning a core at 100%.
+            if self.sync_layout() {
+                self.send_control(MediaControl::Resize(
+                    self.terminal_width,
+                    self.video_height(),
+                ))?;
+            }
             match self.rx_buffer.recv_timeout(Duration::from_millis(4)) {
                 Ok(Some((s, due))) => {
                     self.due = due;
                     self.draw(&s)?;
-                    self.draw_subtitle()?;
                 }
-                Ok(None) => {
-                    // Pipeline heartbeat: nothing to draw.
-                }
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                    // No frame available right now.
-                }
+                Ok(None) | Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                    // Producer dropped: exit gracefully.
                     self.state = State::Stopped;
                 }
             }
         }
-
-        self.cleanup()?;
         Ok(())
     }
 
-    /// Clears the terminal screen and sets the initial terminal state.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if there is an issue with the terminal operations.
-    fn clear(&self) -> IOResult<()> {
-        execute!(
-            stdout(),
-            Clear(ClearType::All),
-            Hide,
-            SetForegroundColor(self.fg_color),
-            SetBackgroundColor(self.bg_color),
-            MoveTo(0, 0),
-            ResetColor,
-        )?;
-        stdout().flush()?;
+    fn handle_command(&mut self, command: Command) -> Result<(), MyError> {
+        match command {
+            Command::SetGrayscale(gray) => {
+                self.use_grayscale = gray;
+                self.prev_rgb.clear();
+                self.prev_chars.clear();
+            }
+            Command::ToggleSubtitles => {
+                self.subtitles_enabled = !self.subtitles_enabled;
+                if let Some(manager) = self.local_subtitles.as_mut() {
+                    manager.set_enabled(self.subtitles_enabled);
+                }
+                self.send_control(MediaControl::ToggleSubtitle)?;
+                if !self.subtitles_enabled {
+                    // Blank the subtitle area; the video takes it back.
+                    let rows = SUBTITLE_LINES.min(self.terminal_height);
+                    let origin = (self.origin.0, self.origin.1 + self.terminal_height - rows);
+                    self.blank(origin, self.terminal_width, rows)?;
+                }
+                self.prev_rgb.clear();
+                self.prev_chars.clear();
+                self.send_control(MediaControl::Resize(
+                    self.terminal_width,
+                    self.video_height(),
+                ))?;
+            }
+            Command::CycleSubtitles => {
+                if let Some(manager) = self.local_subtitles.as_mut() {
+                    manager.cycle_track();
+                }
+                self.send_control(MediaControl::CycleSubtitle)?;
+            }
+        }
         Ok(())
     }
 
-    /// Restores the terminal to its original state after the animation has stopped.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if there is an issue with the terminal operations.
-    fn cleanup(&self) -> IOResult<()> {
-        // Restore terminal state
-        execute!(
-            stdout(),
-            ResetColor,
-            Clear(ClearType::All),
-            Show,
-            LeaveAlternateScreen
-        )?;
-        terminal::disable_raw_mode()?;
-        Ok(())
+    /// Rows for the video: all of them, less one for subtitles when shown.
+    fn video_height(&self) -> u16 {
+        if self.subtitles_enabled {
+            self.terminal_height.saturating_sub(SUBTITLE_LINES)
+        } else {
+            self.terminal_height
+        }
+    }
+
+    /// Marks the cells of the rectangle that overlays cover (`mask[i]`:
+    /// cell `i`, row by row), so drawing can skip them cheaply.
+    fn rebuild_mask(&mut self) {
+        let (w, h) = (self.terminal_width as usize, self.terminal_height as usize);
+        self.mask.clear();
+        if self.overlays.is_empty() {
+            return;
+        }
+        self.mask.resize(w * h, false);
+        let (ox, oy) = (self.origin.0 as usize, self.origin.1 as usize);
+        for o in &self.overlays {
+            let (x0, y0) = (o.x as usize, o.y as usize);
+            let (x1, y1) = (x0 + o.width as usize, y0 + o.height as usize);
+            for row in y0.max(oy)..y1.min(oy + h) {
+                for col in x0.max(ox)..x1.min(ox + w) {
+                    self.mask[(row - oy) * w + (col - ox)] = true;
+                }
+            }
+        }
+    }
+
+    /// Whether an overlay covers cell `i` of the rectangle.
+    fn covered(&self, i: usize) -> bool {
+        self.mask.get(i).copied().unwrap_or(false)
+    }
+
+    /// Blanks a rectangle of the screen (the subtitle line, when hidden).
+    fn blank(&self, (x, y): (u16, u16), width: u16, height: u16) -> IOResult<()> {
+        let lock = self.output_lock();
+        let _guard = Self::output_guard(&lock);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"\x1b[0m");
+        let spaces = " ".repeat(width as usize);
+        for row in 0..height {
+            push_cursor_to(&mut buf, (y + row) as usize + 1, x as usize + 1);
+            buf.extend_from_slice(spaces.as_bytes());
+        }
+        let mut out = stdout().lock();
+        out.write_all(&buf)?;
+        out.flush()
     }
 
     /// Draws the current frame of the animation in the terminal.
@@ -234,106 +361,116 @@ impl Terminal {
     ///
     /// Returns an error if there is an issue with the terminal operations.
     fn draw(&mut self, (string, rgb_data): &StringInfo) -> IOResult<()> {
-        use std::fmt::Write;
+        // Two-color frames (half blocks, sextants) have 6 bytes per character
+        // instead of 3.
+        self.cells.clear();
+        self.cells
+            .extend(string.chars().filter(|c| *c != '\r' && *c != '\n'));
+        let n = self.cells.len();
+        let is_two_color = n > 0 && rgb_data.len() == n * 6;
 
-        // Detect half-block mode: 6 bytes per character instead of 3
-        let char_count = string.chars().filter(|c| *c != '\r' && *c != '\n').count();
-        let is_halfblock = char_count > 0 && rgb_data.len() == char_count * 6;
-
-        if is_halfblock {
-            return self.draw_two_color(string, rgb_data);
+        // A frame made for the previous size (a resize is in flight) would
+        // spill outside the rectangle: skip it, the next one will fit.
+        if n != self.terminal_width as usize * self.terminal_height as usize {
+            return Ok(());
         }
+        if is_two_color {
+            return self.draw_two_color(rgb_data);
+        }
+        self.draw_characters(string, rgb_data)
+    }
+
+    /// Draws a frame of one-color characters (3 bytes of RGB per character),
+    /// sending only the characters that changed since the last frame.
+    fn draw_characters(&mut self, string: &str, rgb_data: &[u8]) -> IOResult<()> {
         self.wait_until_due();
+        let n = self.cells.len();
+        // Newlines (`new_lines`) carry two pixels of RGB padding each: skip
+        // them, cells are positioned explicitly.
+        let pixels = string
+            .chars()
+            .zip(rgb_data.chunks(3))
+            .filter(|(c, _)| *c != '\r' && *c != '\n')
+            .map(|(_, rgb)| rgb);
+        let full = self.prev_rgb.len() != n * 3 || self.prev_chars.len() != n;
+        if full {
+            self.prev_rgb.clear();
+            self.prev_rgb.resize(n * 3, 0);
+            self.prev_chars.clear();
+            self.prev_chars.resize(n, '\0');
+        }
+        let term_w = (self.terminal_width as usize).max(1);
+        let use_color = !self.use_grayscale;
+        let mut buf = std::mem::take(&mut self.out_buf);
+        buf.clear();
+        let mut last_color: Option<[u8; 3]> = None;
+        let mut cursor: Option<usize> = None;
 
-        let can_delta = self.prev_rgb.len() == rgb_data.len() && !rgb_data.is_empty();
-
-        if can_delta {
-            // Delta render: only emit cells whose RGB changed since last frame
-            let term_w = self.terminal_width as usize;
-            let use_color = !self.use_grayscale;
-            let mut buf = String::with_capacity(string.len() * if use_color { 4 } else { 2 });
-            let mut last_color: Option<[u8; 3]> = None;
-            let mut cursor_at: Option<usize> = None;
-
-            for (i, (c, (rgb, prev))) in string
-                .chars()
-                .zip(rgb_data.chunks(3).zip(self.prev_rgb.chunks(3)))
-                .enumerate()
+        for (i, rgb) in pixels.enumerate().take(n) {
+            let c = self.cells[i];
+            let color = [rgb[0], rgb[1], rgb[2]];
+            let off = i * 3;
+            if self.covered(i)
+                || (!full
+                    && self.prev_chars[i] == c
+                    && (!use_color || self.prev_rgb[off..off + 3] == color))
             {
-                if rgb == prev {
-                    continue;
-                }
-
-                // Position cursor if not already there, or at row boundary
-                // (row boundaries need explicit positioning for terminal auto-wrap safety)
-                if cursor_at != Some(i) || (term_w > 0 && i % term_w == 0) {
-                    let _ = write!(buf, "\x1b[{};{}H", i / term_w + 1, i % term_w + 1);
-                    last_color = None;
-                }
-
-                if use_color {
-                    let color = [rgb[0], rgb[1], rgb[2]];
-                    if last_color != Some(color) {
-                        let _ = write!(buf, "\x1b[38;2;{};{};{}m{}", rgb[0], rgb[1], rgb[2], c);
-                        last_color = Some(color);
-                    } else {
-                        buf.push(c);
-                    }
-                } else {
-                    buf.push(c);
-                }
-
-                cursor_at = Some(i + 1);
+                continue;
             }
-
-            if !buf.is_empty() {
-                if use_color {
-                    buf.push_str("\x1b[0m");
-                }
-                let mut out = stdout().lock();
-                out.write_all(SYNC_BEGIN)?;
-                out.write_all(buf.as_bytes())?;
-                out.write_all(SYNC_END)?;
-                out.flush()?;
+            if cursor != Some(i) || i % term_w == 0 {
+                self.push_cell_position(&mut buf, i, term_w, cursor);
             }
-        } else if self.use_grayscale {
-            // Full grayscale redraw (first frame or after invalidation)
-            let mut out = stdout();
+            if use_color && last_color != Some(color) {
+                push_sgr(&mut buf, Some(&color), None);
+                last_color = Some(color);
+            }
+            let mut utf8 = [0u8; 4];
+            buf.extend_from_slice(c.encode_utf8(&mut utf8).as_bytes());
+            cursor = Some(i + 1);
+            self.prev_chars[i] = c;
+            self.prev_rgb[off..off + 3].copy_from_slice(&color);
+        }
+
+        if !buf.is_empty() {
+            buf.extend_from_slice(b"\x1b[0m");
+            let lock = self.output_lock();
+            let _guard = Self::output_guard(&lock);
+            // The host changed the layout since this frame was made: drop it;
+            // the next one is drawn in full for the new layout.
+            if !self.layout_is_current() {
+                return Ok(());
+            }
+            let mut out = stdout().lock();
             out.write_all(SYNC_BEGIN)?;
-            execute!(out, MoveTo(0, 0), Print(string), MoveTo(0, 0))?;
-            out.write_all(SYNC_END)?;
-            out.flush()?;
-        } else {
-            // Full color redraw with adjacent-color dedup
-            let mut colored_string = String::with_capacity(string.len() * 22);
-            let mut prev: [u8; 3] = [0, 0, 0];
-            let mut first = true;
-            for (c, rgb) in string.chars().zip(rgb_data.chunks(3)) {
-                if first || rgb[0] != prev[0] || rgb[1] != prev[1] || rgb[2] != prev[2] {
-                    let _ = write!(
-                        colored_string,
-                        "\x1b[38;2;{};{};{}m{}",
-                        rgb[0], rgb[1], rgb[2], c
-                    );
-                    prev = [rgb[0], rgb[1], rgb[2]];
-                    first = false;
-                } else {
-                    colored_string.push(c);
-                }
-            }
-            colored_string.push_str("\x1b[0m");
-            let mut out = stdout();
-            out.write_all(SYNC_BEGIN)?;
-            execute!(out, MoveTo(0, 0), Print(&colored_string), MoveTo(0, 0))?;
+            out.write_all(&buf)?;
             out.write_all(SYNC_END)?;
             out.flush()?;
         }
+        self.out_buf = buf;
+        self.draw_subtitle()
+    }
 
-        // Save current frame for next delta comparison (reuses allocation)
-        self.prev_rgb.clear();
-        self.prev_rgb.extend_from_slice(rgb_data);
-
-        Ok(())
+    /// Moves the cursor to cell `i` of the rectangle: a short relative move
+    /// along the same row when possible, else an absolute one.
+    fn push_cell_position(
+        &self,
+        buf: &mut Vec<u8>,
+        i: usize,
+        term_w: usize,
+        cursor: Option<usize>,
+    ) {
+        let (row, col) = (i / term_w, i % term_w);
+        match cursor {
+            // Same row, not waiting to wrap: a short relative move.
+            Some(p) if p < i && p / term_w == row && p % term_w != 0 => {
+                push_cursor_forward(buf, i - p);
+            }
+            _ => push_cursor_to(
+                buf,
+                row + 1 + self.origin.1 as usize,
+                col + 1 + self.origin.0 as usize,
+            ),
+        }
     }
 
     /// Draws a frame of two-color cells (half blocks or sextants): each cell is
@@ -345,10 +482,7 @@ impl Terminal {
     /// changed are left alone, a color close to the one in effect is reused,
     /// only colors a glyph shows are compared and sent, and the cursor jumps
     /// over unchanged runs with short relative moves.
-    fn draw_two_color(&mut self, string: &str, rgb_data: &[u8]) -> IOResult<()> {
-        self.cells.clear();
-        self.cells
-            .extend(string.chars().filter(|c| *c != '\r' && *c != '\n'));
+    fn draw_two_color(&mut self, rgb_data: &[u8]) -> IOResult<()> {
         let n = self.cells.len().min(rgb_data.len() / 6);
         let full = self.prev_rgb.len() != n * 6 || self.prev_chars.len() != n;
         if full {
@@ -371,6 +505,13 @@ impl Terminal {
             // of it, and that takes a while: start early by about as long as
             // recent writes took, so it *finishes* arriving when it is due.
             self.wait_until_due_minus(Duration::from_secs_f64(self.write_time));
+            let lock = self.output_lock();
+            let _guard = Self::output_guard(&lock);
+            // The host changed the layout since this frame was made: drop it;
+            // the next one is drawn in full for the new layout.
+            if !self.layout_is_current() {
+                return Ok(());
+            }
             let write_started = std::time::Instant::now();
             let mut out = stdout().lock();
             out.write_all(&buf)?;
@@ -380,7 +521,7 @@ impl Terminal {
             self.write_time = self.write_time * 0.8 + took * 0.2;
         }
         self.out_buf = buf;
-        Ok(())
+        self.draw_subtitle()
     }
 
     /// Appends the escape sequences for the cells that differ (by more than
@@ -398,6 +539,9 @@ impl Terminal {
             let off = i * 6;
             let fg = [rgb_data[off], rgb_data[off + 1], rgb_data[off + 2]];
             let bg = [rgb_data[off + 3], rgb_data[off + 4], rgb_data[off + 5]];
+            if self.covered(i) {
+                continue;
+            }
             // A space shows only its background, a full block only its foreground.
             let shows_fg = c != ' ';
             let shows_bg = c != '█';
@@ -412,14 +556,7 @@ impl Terminal {
             }
 
             if cursor != Some(i) || i % term_w == 0 {
-                let (row, col) = (i / term_w, i % term_w);
-                match cursor {
-                    // Same row, not waiting to wrap: a short relative move.
-                    Some(p) if p < i && p / term_w == row && p % term_w != 0 => {
-                        push_cursor_forward(buf, i - p);
-                    }
-                    _ => push_cursor_to(buf, row + 1, col + 1),
-                }
+                self.push_cell_position(buf, i, term_w, cursor);
             }
 
             let need_fg = shows_fg && !cur_fg.is_some_and(|f| close(&fg, &f, tol));
@@ -466,6 +603,14 @@ impl Terminal {
             self.subtitle_box_covers(0);
             return Ok(());
         }
+        let lock = self.output_lock();
+        let _guard = Self::output_guard(&lock);
+        // The host changed the layout since this frame was made: drop it;
+        // the next one is drawn in full for the new layout.
+        if !self.layout_is_current() {
+            return Ok(());
+        }
+        let (ox, oy) = self.origin;
 
         let subtitle = self.get_current_subtitle();
         if subtitle.is_empty() {
@@ -476,7 +621,7 @@ impl Terminal {
             for y in subtitle_y..self.terminal_height {
                 execute!(
                     out,
-                    MoveTo(0, y),
+                    MoveTo(ox, oy + y),
                     SetBackgroundColor(Color::Rgb {
                         r: 40,
                         g: 40,
@@ -516,7 +661,7 @@ impl Terminal {
             let y = subtitle_y + i as u16;
             execute!(
                 out,
-                MoveTo(0, y),
+                MoveTo(ox, oy + y),
                 SetBackgroundColor(Color::Rgb {
                     r: 40,
                     g: 40,
@@ -535,7 +680,7 @@ impl Terminal {
 
             execute!(
                 out,
-                MoveTo(0, y),
+                MoveTo(ox, oy + y),
                 SetBackgroundColor(Color::Rgb {
                     r: 40,
                     g: 40,
@@ -608,253 +753,6 @@ impl Terminal {
         }
 
         lines
-    }
-
-    /// Handles user input events such as pausing/continuing, resizing, and
-    /// changing character maps.
-    ///
-    /// # Arguments
-    ///
-    /// * `event` - The event received from the terminal.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if there is an issue with the terminal operations.
-    fn handle_event(&mut self, event: Event) -> IOResult<()> {
-        match event {
-            // Quit
-            Event::Key(KeyEvent {
-                code: KeyCode::Char('q') | KeyCode::Char('Q'),
-                ..
-            })
-            | Event::Key(KeyEvent {
-                code: KeyCode::Char('c') | KeyCode::Char('C'),
-                modifiers: event::KeyModifiers::CONTROL,
-                ..
-            })
-            | Event::Key(KeyEvent {
-                code: KeyCode::Esc, ..
-            }) => {
-                self.state = State::Stopped;
-                self.send_control(MediaControl::Exit)?;
-            }
-
-            // Pause/Continue
-            Event::Key(KeyEvent {
-                code: KeyCode::Char(' '),
-                ..
-            }) => {
-                self.send_control(MediaControl::PauseContinue)?;
-                self.state = match self.state {
-                    State::Running => State::Paused,
-                    State::Paused => State::Running,
-                    State::Stopped => State::Stopped,
-                };
-            }
-
-            // Resize
-            Event::Resize(width, height) => {
-                self.terminal_width = width;
-                self.terminal_height = height;
-                // Only reserve SUBTITLE_LINES at the bottom if subtitles are enabled
-                let video_height = if self.subtitles_enabled {
-                    height.saturating_sub(SUBTITLE_LINES)
-                } else {
-                    height
-                };
-                self.send_control(MediaControl::Resize(width, video_height))?;
-                // Drain buffer
-                while self
-                    .rx_buffer
-                    .recv_timeout(Duration::from_millis(1))
-                    .is_ok()
-                { /* Do nothing */ }
-            }
-
-            // Change character map
-            Event::Key(KeyEvent {
-                code: KeyCode::Char(digit),
-                ..
-            }) if digit.is_ascii_digit() => {
-                self.prev_rgb.clear(); // force full redraw on char map change
-                self.send_control(MediaControl::SetCharMap(digit.to_digit(10).unwrap_or_else(
-                    || panic!("{error}: {digit:?}", error = ERROR_PARSE_DIGIT_FAILED),
-                )))?;
-            }
-
-            // Toggle grayscale mode
-            Event::Key(KeyEvent {
-                code: KeyCode::Char('g') | KeyCode::Char('G'),
-                ..
-            }) => {
-                self.use_grayscale = !self.use_grayscale;
-                self.prev_rgb.clear(); // force full redraw on mode change
-                self.send_control(MediaControl::SetGrayscale(self.use_grayscale))?;
-            }
-
-            // Mute/unmute
-            Event::Key(KeyEvent {
-                code: KeyCode::Char('m') | KeyCode::Char('M'),
-                ..
-            }) => {
-                self.send_control(MediaControl::MuteUnmute)?;
-            }
-            Event::Key(KeyEvent {
-                code: KeyCode::Up, ..
-            }) => {
-                self.send_control(MediaControl::VolumeUp)?;
-            }
-            Event::Key(KeyEvent {
-                code: KeyCode::Down,
-                ..
-            }) => {
-                self.send_control(MediaControl::VolumeDown)?;
-            }
-            // Seek forward (right arrow)
-            Event::Key(KeyEvent {
-                code: KeyCode::Right,
-                ..
-            }) => {
-                self.send_control(MediaControl::Seek(SEEK_STEP_SECONDS))?;
-            }
-
-            // Seek backward (left arrow)
-            Event::Key(KeyEvent {
-                code: KeyCode::Left,
-                ..
-            }) => {
-                self.send_control(MediaControl::Seek(-SEEK_STEP_SECONDS))?;
-            }
-
-            // Seek forward 10s (l key, YouTube-style)
-            Event::Key(KeyEvent {
-                code: KeyCode::Char('l'),
-                ..
-            }) => {
-                self.send_control(MediaControl::Seek(SEEK_STEP_LARGE_SECONDS))?;
-            }
-
-            // Seek backward 10s (j key, YouTube-style)
-            Event::Key(KeyEvent {
-                code: KeyCode::Char('j'),
-                ..
-            }) => {
-                self.send_control(MediaControl::Seek(-SEEK_STEP_LARGE_SECONDS))?;
-            }
-
-            // Toggle subtitles on/off (Shift+C)
-            Event::Key(KeyEvent {
-                code: KeyCode::Char('C'),
-                modifiers: KeyModifiers::SHIFT,
-                ..
-            }) => {
-                self.subtitles_enabled = !self.subtitles_enabled;
-
-                if let Some(ref mut manager) = self.local_subtitles {
-                    manager.set_enabled(self.subtitles_enabled);
-                }
-
-                self.send_control(MediaControl::ToggleSubtitle)?;
-
-                let video_height = if self.subtitles_enabled {
-                    self.terminal_height.saturating_sub(SUBTITLE_LINES)
-                } else {
-                    self.terminal_height
-                };
-                self.send_control(MediaControl::Resize(self.terminal_width, video_height))?;
-
-                if !self.subtitles_enabled {
-                    let subtitle_y = self.terminal_height.saturating_sub(SUBTITLE_LINES);
-                    let clear_line = " ".repeat(self.terminal_width as usize);
-                    let mut out = stdout();
-                    for y in subtitle_y..self.terminal_height {
-                        let _ = execute!(out, MoveTo(0, y), Print(&clear_line));
-                    }
-                    let _ = out.flush();
-                }
-
-                while self
-                    .rx_buffer
-                    .recv_timeout(Duration::from_millis(1))
-                    .is_ok()
-                { /* Do nothing */ }
-            }
-
-            // Cycle subtitle tracks (lowercase 'c')
-            Event::Key(KeyEvent {
-                code: KeyCode::Char('c'),
-                modifiers: KeyModifiers::NONE,
-                ..
-            }) => {
-                if let Some(ref mut manager) = self.local_subtitles {
-                    manager.cycle_track();
-                }
-                self.send_control(MediaControl::CycleSubtitle)?;
-            }
-
-            // Speed control: decrease by 0.25x
-            Event::Key(KeyEvent {
-                code: KeyCode::Char('['),
-                ..
-            }) => {
-                self.send_control(MediaControl::AdjustSpeed(-0.25))?;
-            }
-
-            // Speed control: increase by 0.25x
-            Event::Key(KeyEvent {
-                code: KeyCode::Char(']'),
-                ..
-            }) => {
-                self.send_control(MediaControl::AdjustSpeed(0.25))?;
-            }
-
-            // Speed control: decrease by 0.1x
-            Event::Key(KeyEvent {
-                code: KeyCode::Char(','),
-                ..
-            }) => {
-                self.send_control(MediaControl::AdjustSpeed(-0.1))?;
-            }
-
-            // Speed control: increase by 0.1x
-            Event::Key(KeyEvent {
-                code: KeyCode::Char('.'),
-                ..
-            }) => {
-                self.send_control(MediaControl::AdjustSpeed(0.1))?;
-            }
-
-            // Speed control: reset to 1.0x
-            Event::Key(KeyEvent {
-                code: KeyCode::Char('\\'),
-                ..
-            }) => {
-                self.send_control(MediaControl::ResetSpeed)?;
-            }
-
-            // Percentage seek: Shift+1 through Shift+9 (!, @, #, $, %, ^, &, *, ()
-            Event::Key(KeyEvent {
-                code: KeyCode::Char(c @ ('!' | '@' | '#' | '$' | '%' | '^' | '&' | '*' | '(')),
-                ..
-            }) => {
-                let pct = match c {
-                    '!' => 0.1,
-                    '@' => 0.2,
-                    '#' => 0.3,
-                    '$' => 0.4,
-                    '%' => 0.5,
-                    '^' => 0.6,
-                    '&' => 0.7,
-                    '*' => 0.8,
-                    '(' => 0.9,
-                    _ => unreachable!(),
-                };
-                self.send_control(MediaControl::SeekPercent(pct))?;
-            }
-
-            _ => {}
-        }
-        Ok(())
     }
 
     /// Sends a control command to the media processing thread.
@@ -944,7 +842,6 @@ mod tests {
         let (_tx_frames, rx_frames) = bounded::<Option<TimedFrame>>(1);
         let (tx_control, _rx_control) = unbounded::<MediaControl>();
         let mut terminal = Terminal::new(
-            String::new(),
             false,
             rx_frames,
             tx_control,

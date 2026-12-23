@@ -31,6 +31,8 @@ pub trait AudioPlayerControls {
     fn mute(&mut self) -> Result<(), MyError>;
     fn volume_up(&mut self) -> Result<(), MyError>;
     fn volume_down(&mut self) -> Result<(), MyError>;
+    /// Sets the volume, in percent (100: unchanged level).
+    fn set_volume(&mut self, percent: f64) -> Result<(), MyError>;
     fn unmute(&mut self) -> Result<(), MyError>;
     fn rewind(&mut self) -> Result<(), MyError>;
     fn toggle_mute(&mut self) -> Result<(), MyError>;

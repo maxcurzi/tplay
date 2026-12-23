@@ -10,7 +10,10 @@ use super::{
 };
 use crate::{
     DEFAULT_TERMINAL_SIZE, StringInfo, TimedFrame,
-    common::{errors::MyError, sync::PlaybackClock},
+    common::{
+        errors::MyError,
+        sync::{PlaybackClock, PlaybackStatus},
+    },
     msg::broker::Control as MediaControl,
     pipeline::char_maps::*,
 };
@@ -62,6 +65,8 @@ pub struct Runner {
     /// When the audio clock was last pulled back to the video position, so a
     /// stream that can't keep up doesn't stutter the audio every iteration.
     last_audio_resync: Option<std::time::Instant>,
+    /// Where playback is, for a host program (see `set_status`).
+    status: Option<Arc<PlaybackStatus>>,
     /// Current terminal dimensions in characters (for padding output)
     terminal_cols: u32,
     terminal_rows: u32,
@@ -94,9 +99,6 @@ pub enum Control {
     /// Command to resize the target resolution of the image pipeline.
     /// The arguments represent the new target width and height, respectively.
     Resize(u16, u16),
-    /// Command to set grayscale mode. We always extract rgb+grayscale from image, the
-    /// terminal is responsible for the correct render mode.
-    SetGrayscale(bool),
     /// Command to seek forward or backward by the specified number of seconds.
     /// Positive values seek forward, negative values seek backward.
     Seek(f64),
@@ -158,6 +160,7 @@ impl Runner {
             source_dimensions,
             is_streaming,
             last_audio_resync: None,
+            status: None,
             terminal_cols: DEFAULT_TERMINAL_SIZE.0,
             terminal_rows: DEFAULT_TERMINAL_SIZE.1,
         }
@@ -177,6 +180,9 @@ impl Runner {
         allow_frame_skip: bool,
     ) -> Result<(), MyError> {
         barrier.wait();
+        if let Some(status) = &self.status {
+            status.set_started();
+        }
         let mut time_count = std::time::Instant::now();
         // make sure the first frame is shown immediately
         time_count -= self.target_frame_duration();
@@ -188,12 +194,18 @@ impl Runner {
             let frame_needs_refresh = self.process_control_commands();
             paused_refresh |= frame_needs_refresh;
             paused_refresh &= self.state == State::Paused && self.last_frame.is_some();
+            self.publish_status();
 
-            let (should_process_frame, frames_to_skip) = if self.playback_clock.is_some() {
-                self.should_process_frame_synced()
-            } else {
-                self.should_process_frame(&mut time_count)
-            };
+            // While paused, redraw at once when asked to (a resize, a mode
+            // change, a seek): the clock that paces frames isn't moving.
+            let (should_process_frame, frames_to_skip) =
+                if frame_needs_refresh && self.state == State::Paused {
+                    (true, 0)
+                } else if self.playback_clock.is_some() {
+                    self.should_process_frame_synced()
+                } else {
+                    self.should_process_frame(&mut time_count)
+                };
 
             // Paused, the picture can be a frame ahead of the audio for good, so
             // don't leave the redraw to the clock.
@@ -202,6 +214,13 @@ impl Runner {
                     self.media.skip_frames(frames_to_skip);
                 }
                 let frame = self.get_current_frame();
+                if let Some(status) = self
+                    .status
+                    .as_ref()
+                    .filter(|_| self.state == State::Running)
+                {
+                    status.set_ended(frame.is_none() && self.media.is_at_end());
+                }
 
                 if self.runner_options.loop_playback && frame.is_none() {
                     // make sure the first frame on replay is shown immediately
@@ -453,7 +472,6 @@ impl Runner {
                 Control::SetCharMap(char_map) => {
                     self.set_char_map(char_map);
                 }
-                Control::SetGrayscale(_) => { /* ignore */ }
                 Control::Seek(seconds) => {
                     self.seek_media(seconds);
                 }
@@ -661,6 +679,35 @@ impl Runner {
         (true, frame_diff as usize)
     }
 
+    /// After a seek while paused, decodes the frame there so the picture
+    /// shows the new position (otherwise it stays blank until playback
+    /// resumes).
+    fn show_seek_target_if_paused(&mut self) {
+        if self.state == State::Paused {
+            self.last_frame = self.media.next();
+        }
+    }
+
+    /// Publishes playback state for a host program (scrub bar, play/pause).
+    pub fn set_status(&mut self, status: Arc<PlaybackStatus>) {
+        status.set_duration(self.media.duration_secs());
+        self.status = Some(status);
+    }
+
+    fn publish_status(&self) {
+        let Some(status) = &self.status else {
+            return;
+        };
+        let position = match &self.playback_clock {
+            Some(clock) => clock.get_position(),
+            None => Duration::from_secs_f64(
+                self.media.get_position_frames().max(0) as f64 / self.runner_options.fps.max(1.0),
+            ),
+        };
+        status.set_position(position);
+        status.set_paused(self.state == State::Paused);
+    }
+
     /// When the frame just decoded should appear, by the audio clock.
     ///
     /// Frames are decoded a little ahead; showing each one the moment it is
@@ -742,6 +789,7 @@ impl Runner {
         self.media.seek_to_seconds(seconds, self.runner_options.fps);
         self.last_synced_frame = -1;
         self.last_frame = None;
+        self.show_seek_target_if_paused();
         if self.is_streaming {
             self.resync_audio_to_video(Duration::ZERO);
         }
@@ -758,6 +806,7 @@ impl Runner {
             self.last_synced_frame = -1;
         }
         self.last_frame = None;
+        self.show_seek_target_if_paused();
         if self.is_streaming {
             self.resync_audio_to_video(Duration::ZERO);
         }
