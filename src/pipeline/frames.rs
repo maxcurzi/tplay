@@ -7,7 +7,7 @@ use crate::{
     audio::utils::has_audio,
     common::{errors::*, utils::*},
     downloader::youtube,
-    pipeline::video_decoder::{self, VideoDecoder},
+    pipeline::video_decoder::{self, OpenError, VideoDecoder},
 };
 use either::Either;
 use gif;
@@ -17,6 +17,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     path::Path,
+    time::{Duration, Instant},
 };
 use tempfile::{TempPath, tempdir};
 use url::Url;
@@ -301,7 +302,7 @@ pub fn open_media(path: String, browser: Option<String>) -> Result<MediaData, My
             if domain.ends_with("youtube.com") || domain.ends_with("youtu.be") {
                 // Try streaming first (avoids downloading the entire video)
                 if let Ok(urls) = youtube::get_streaming_url(path.as_str(), browser.as_deref()) {
-                    if let Ok(frame_iter) = open_video_from_url(&urls.video) {
+                    if let Some(frame_iter) = open_fresh_stream(&urls.video) {
                         let fps = frame_iter.source_fps();
                         // Separate audio track when the format isn't muxed;
                         // otherwise MPV plays the audio of the same stream.
@@ -521,6 +522,28 @@ fn open_video(path: &Path) -> Result<FrameIterator, MyError> {
         .ok_or_else(|| MyError::Application(ERROR_OPENING_VIDEO.to_string()))?;
     let decoder = VideoDecoder::open(path_str)?;
     Ok(FrameIterator::Video(decoder))
+}
+
+/// Opens a stream URL that yt-dlp has just handed out.
+///
+/// YouTube answers a freshly issued media URL with 403 Forbidden for the first
+/// few seconds (about 3-4 s when measured), then serves it normally. Giving up
+/// on the first 403 sends playback to the full-download fallback, which on a
+/// long video means minutes before the first frame, so keep trying for a while.
+/// Any other error goes to the fallback straight away.
+fn open_fresh_stream(url: &str) -> Option<FrameIterator> {
+    const GIVE_UP_AFTER: Duration = Duration::from_secs(12);
+    const RETRY_EVERY: Duration = Duration::from_millis(500);
+    let started = Instant::now();
+    loop {
+        match VideoDecoder::try_open(url) {
+            Ok(decoder) => return Some(FrameIterator::Video(decoder)),
+            Err(OpenError::Forbidden) if started.elapsed() + RETRY_EVERY < GIVE_UP_AFTER => {
+                std::thread::sleep(RETRY_EVERY);
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 /// Opens a video from a URL string (HTTP/HTTPS) using ffmpeg's native URL support.

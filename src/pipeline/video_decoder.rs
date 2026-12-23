@@ -14,6 +14,11 @@ use ffmpeg_next::software::scaling::{context::Context as ScalingContext, flag::F
 use ffmpeg_next::util::frame::video::Video as FfmpegFrame;
 
 use std::sync::Once;
+use std::time::{Duration, Instant};
+
+/// How long a seek on a network stream may spend decoding from the keyframe
+/// to the target before giving up and playing from where it got to.
+const STREAM_SEEK_BUDGET: Duration = Duration::from_millis(1500);
 
 static FFMPEG_INIT: Once = Once::new();
 
@@ -85,9 +90,27 @@ pub struct VideoDecoder {
 // moved into exactly one thread). FFmpeg's decoding API is safe for single-threaded use.
 unsafe impl Send for VideoDecoder {}
 
+/// Why a video couldn't be opened.
+pub(crate) enum OpenError {
+    /// The server answered 403 Forbidden.
+    Forbidden,
+    Other(MyError),
+}
+
 impl VideoDecoder {
     /// Opens a video file and prepares the decoder.
     pub fn open(path: &str) -> Result<Self, MyError> {
+        Self::try_open(path).map_err(|e| match e {
+            OpenError::Forbidden => MyError::Application(format!(
+                "{}: {} (HTTP 403 Forbidden)",
+                ERROR_OPENING_VIDEO, path
+            )),
+            OpenError::Other(e) => e,
+        })
+    }
+
+    /// Like `open`, but tells a 403 Forbidden answer apart from other errors.
+    pub(crate) fn try_open(path: &str) -> Result<Self, OpenError> {
         ensure_ffmpeg_init();
 
         let is_streaming = path.starts_with("http://") || path.starts_with("https://");
@@ -100,14 +123,34 @@ impl VideoDecoder {
             opts.set("analyzeduration", "10000000");
             // Increase probe size for better format detection
             opts.set("probesize", "5000000");
+            // YouTube throttles an open-ended request to about the video's
+            // average bitrate (measured: 172 KB/s), so fast-motion scenes,
+            // which need more, stall for seconds. Requests for a bounded
+            // range are served at full speed (measured: 66 MB/s), so ask in
+            // 10 MB pieces, as yt-dlp does. (FFmpeg 8.1 added this option;
+            // older versions ignore it.)
+            if path.contains(".googlevideo.com/") {
+                opts.set("request_size", "10485760");
+            }
             input_with_dictionary(&path, opts)
         } else {
             input(&path)
         }
-        .map_err(|e| {
-            MyError::Application(format!("{}: {} ({:?})", ERROR_OPENING_VIDEO, path, e))
+        .map_err(|e| match e {
+            ffmpeg::Error::HttpForbidden => OpenError::Forbidden,
+            e => OpenError::Other(MyError::Application(format!(
+                "{}: {} ({:?})",
+                ERROR_OPENING_VIDEO, path, e
+            ))),
         })?;
+        Self::with_input(input_ctx, is_streaming).map_err(OpenError::Other)
+    }
 
+    /// Prepares the decoder for an opened input.
+    fn with_input(
+        input_ctx: ffmpeg::format::context::Input,
+        is_streaming: bool,
+    ) -> Result<Self, MyError> {
         let stream = input_ctx.streams().best(Type::Video).ok_or_else(|| {
             MyError::Application(format!("{}: no video stream", ERROR_OPENING_VIDEO))
         })?;
@@ -354,17 +397,17 @@ impl VideoDecoder {
             self.draining = false;
 
             if self.is_streaming {
-                // Decoding forward to the exact frame costs seconds on a
-                // rate-limited network stream (the keyframe seek itself takes
-                // ~0.1s, walking to the target ~3s), and the audio runs away
-                // during the wait. Land on the keyframe and decode a single
-                // frame so `current_frame` reflects where we actually are;
-                // callers resync the audio to that position.
-                self.decode_forward_to(i64::MIN);
+                // Keyframes can be seconds apart, so stopping at the keyframe
+                // makes a short skip ahead land back where playback already
+                // was. Decode forward to the target, but only for so long: on
+                // a rate-limited stream that can take seconds, and playback
+                // then continues from wherever it got to (callers resync the
+                // audio to that position).
+                self.decode_forward_to(stream_ts, Some(Instant::now() + STREAM_SEEK_BUDGET));
             } else {
                 // Decode forward from the keyframe to the exact target
                 // for frame-accurate seeking.
-                self.decode_forward_to(stream_ts);
+                self.decode_forward_to(stream_ts, None);
             }
         }
         result
@@ -373,14 +416,21 @@ impl VideoDecoder {
     /// Decode and discard frames until the next frame's PTS reaches `target_ts`.
     /// Updates `current_frame` from the PTS of the last consumed frame so that
     /// the position counter stays accurate after a seek.
-    fn decode_forward_to(&mut self, target_ts: i64) {
+    ///
+    /// A `deadline` stops it early, but only once a frame has been decoded,
+    /// so the position always reflects where the seek actually landed.
+    fn decode_forward_to(&mut self, target_ts: i64, deadline: Option<Instant>) {
+        let mut decoded_any = false;
         loop {
+            if decoded_any && deadline.is_some_and(|d| Instant::now() >= d) {
+                return;
+            }
             match self.next_video_packet() {
                 Some(packet) => {
                     if self.decoder.send_packet(&packet).is_err() {
                         continue;
                     }
-                    if self.consume_decoded_up_to(target_ts) {
+                    if self.consume_decoded_up_to(target_ts, &mut decoded_any) {
                         return;
                     }
                 }
@@ -390,7 +440,7 @@ impl VideoDecoder {
                     // so flush it before declaring EOF.
                     self.draining = true;
                     let _ = self.decoder.send_eof();
-                    if !self.consume_decoded_up_to(target_ts) {
+                    if !self.consume_decoded_up_to(target_ts, &mut decoded_any) {
                         self.eof = true;
                     }
                     return;
@@ -403,9 +453,11 @@ impl VideoDecoder {
     /// up to date, and stops once one reaches `target_ts`.
     ///
     /// Returns `true` if the target was reached.
-    fn consume_decoded_up_to(&mut self, target_ts: i64) -> bool {
+    /// Sets `decoded_any` once it consumes a frame.
+    fn consume_decoded_up_to(&mut self, target_ts: i64, decoded_any: &mut bool) -> bool {
         let mut decoded = FfmpegFrame::empty();
         while self.decoder.receive_frame(&mut decoded).is_ok() {
+            *decoded_any = true;
             let pts = decoded.pts().unwrap_or(0);
             // Update current_frame from PTS (normalised by offset)
             let secs = pts as f64 * self.time_base.numerator() as f64
@@ -615,6 +667,24 @@ mod tests {
         assert!(!decoder.is_at_end());
         let frame = decoder.next_frame();
         assert!(frame.is_some());
+    }
+
+    #[test]
+    fn test_try_open_invalid_path_is_not_forbidden() {
+        // Only a 403 is retried when a stream opens; anything else isn't.
+        let result = VideoDecoder::try_open("/nonexistent/path/to/video.mp4");
+        assert!(matches!(result, Err(OpenError::Other(_))));
+    }
+
+    #[test]
+    fn test_decode_forward_past_deadline_still_decodes_a_frame() {
+        let tmp = create_test_video();
+        let mut decoder = VideoDecoder::open(tmp.path().to_str().unwrap()).unwrap();
+        decoder.current_frame = -1;
+        // The deadline has already passed: it still decodes a frame, so
+        // the position reflects where the seek landed.
+        decoder.decode_forward_to(i64::MAX, Some(Instant::now()));
+        assert!(decoder.get_position_frames() >= 0);
     }
 
     #[test]
