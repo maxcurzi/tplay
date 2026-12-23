@@ -14,7 +14,7 @@ use crate::{
     msg::broker::Control as MediaControl,
     pipeline::char_maps::*,
 };
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, SendTimeoutError, Sender};
 use crossterm::terminal;
 use image::DynamicImage;
 use std::{sync::Arc, thread, time::Duration};
@@ -181,8 +181,13 @@ impl Runner {
         // make sure the first frame is shown immediately
         time_count -= self.target_frame_duration();
 
+        // A paused picture still has to be redrawn (for a new size or mode).
+        let mut paused_refresh = false;
+
         while self.state != State::Stopped {
             let frame_needs_refresh = self.process_control_commands();
+            paused_refresh |= frame_needs_refresh;
+            paused_refresh &= self.state == State::Paused && self.last_frame.is_some();
 
             let (should_process_frame, frames_to_skip) = if self.playback_clock.is_some() {
                 self.should_process_frame_synced()
@@ -190,7 +195,9 @@ impl Runner {
                 self.should_process_frame(&mut time_count)
             };
 
-            if should_process_frame {
+            // Paused, the picture can be a frame ahead of the audio for good, so
+            // don't leave the redraw to the clock.
+            if should_process_frame || paused_refresh {
                 if frames_to_skip > 0 && allow_frame_skip {
                     self.media.skip_frames(frames_to_skip);
                 }
@@ -218,15 +225,32 @@ impl Runner {
                     self.process_current_frame(frame.as_ref(), frame_needs_refresh)
                 {
                     let due = self.frame_due();
-                    let _ = self
-                        .tx_frames
-                        .send_timeout(Some((string_info, due)), self.frame_handoff_wait());
+                    // Behind the audio: don't wait for a busy terminal, drop the
+                    // frame so the picture can catch up.
+                    let wait = if self.state == State::Running && self.frames_behind() > 1 {
+                        Duration::ZERO
+                    } else {
+                        self.frame_handoff_wait()
+                    };
+                    let sent = self.tx_frames.send_timeout(Some((string_info, due)), wait);
+                    // The terminal was busy: try again. (Not if it is gone.)
+                    paused_refresh &= matches!(sent, Err(SendTimeoutError::Timeout(_)));
+                } else {
+                    paused_refresh = false;
                 }
             } else {
                 thread::yield_now();
             }
         }
         Ok(())
+    }
+
+    /// How many frames the picture is behind the audio clock (0 without audio).
+    fn frames_behind(&self) -> i64 {
+        self.playback_clock.as_ref().map_or(0, |clock| {
+            let target = (clock.get_position().as_secs_f64() * self.runner_options.fps) as i64;
+            (target - self.media.get_position_frames()).max(0)
+        })
     }
 
     /// How long to wait for the terminal to take a frame: two frame periods,
@@ -513,6 +537,10 @@ impl Runner {
         // Have the decoder produce frames at exactly this size.
         self.media
             .set_output_size(target_w, target_h, self.pipeline.smooth_resize);
+        // The last frame (shown again while paused) was scaled for the old size.
+        if self.last_frame.is_some() {
+            self.last_frame = self.media.reconvert_last().or(self.last_frame.take());
+        }
     }
 
     /// Sets the character map for the image pipeline based on the provided index.
@@ -943,6 +971,41 @@ mod tests {
         assert_eq!(cells[5..7].iter().collect::<String>(), rows[1]);
         assert_eq!(&padded_rgb[6..18], &colors[0..12]);
         assert_eq!(&padded_rgb[30..42], &colors[12..24]);
+    }
+
+    #[test]
+    fn test_paused_frame_follows_the_block_mode() {
+        let pipeline = ImagePipeline::new((23, 80), CHARS1.chars().collect(), false);
+        let mut runner = test_runner(pipeline, 30.0);
+        runner.resize_pipeline(40, 20);
+        runner.set_char_map(3); // one pixel per cell
+        let frame = runner.get_current_frame().unwrap();
+        runner.process_current_frame(Some(&frame), false).unwrap();
+        runner.state = State::Paused;
+        let before = runner.get_current_frame().unwrap();
+
+        runner.set_char_map(5); // 2x3 pixels per cell
+        let after = runner.get_current_frame().unwrap();
+        assert_eq!(
+            (after.width(), after.height()),
+            (before.width() * 2, before.height() * 3)
+        );
+        assert_eq!(
+            (after.width(), after.height()),
+            runner.pipeline.target_resolution
+        );
+    }
+
+    #[test]
+    fn test_frames_behind_the_audio_clock() {
+        let pipeline = ImagePipeline::new((23, 80), CHARS1.chars().collect(), false);
+        let mut runner = test_runner(pipeline, 30.0);
+        assert_eq!(runner.frames_behind(), 0); // no audio
+        let clock = Arc::new(PlaybackClock::new()); // paused, so it stays put
+        runner.playback_clock = Some(clock.clone());
+        assert_eq!(runner.frames_behind(), 0);
+        clock.set_position(Duration::from_secs(1));
+        assert_eq!(runner.frames_behind(), 30);
     }
 
     #[test]

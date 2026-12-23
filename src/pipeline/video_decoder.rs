@@ -72,6 +72,8 @@ pub struct VideoDecoder {
     smooth: bool,
     /// Size frames are converted to. `None`: the source size.
     output_size: Option<(u32, u32)>,
+    /// The frame `next_frame` returned last, as decoded (at the source size).
+    last_decoded: Option<FfmpegFrame>,
     /// Total number of frames (estimated from stream metadata, may be 0 if unknown).
     total_frames: i64,
     /// Stream time base as a rational number (for timestamp conversion).
@@ -190,6 +192,7 @@ impl VideoDecoder {
             scaler: Some((key, scaler)),
             smooth: false,
             output_size: None,
+            last_decoded: None,
             total_frames,
             time_base,
             stream_duration,
@@ -250,7 +253,19 @@ impl VideoDecoder {
     /// Decodes and returns the next frame as a `DynamicImage`.
     pub fn next_frame(&mut self) -> Option<DynamicImage> {
         let decoded = self.next_decoded()?;
-        self.convert(&decoded)
+        let image = self.convert(&decoded);
+        self.last_decoded = Some(decoded);
+        image
+    }
+
+    /// Converts the frame `next_frame` returned last again, at the current
+    /// output size. Frames are scaled down as they are converted, so a paused
+    /// picture that has to grow needs this to stay sharp.
+    pub fn reconvert_last(&mut self) -> Option<DynamicImage> {
+        let decoded = self.last_decoded.take()?;
+        let image = self.convert(&decoded);
+        self.last_decoded = Some(decoded);
+        image
     }
 
     /// Decodes the next frame without converting it.
@@ -377,6 +392,7 @@ impl VideoDecoder {
         // Seek to the very beginning
         let _ = self.input_ctx.seek(0, ..i64::MAX);
         self.decoder.flush();
+        self.last_decoded = None;
         self.current_frame = 0;
         self.pts_offset_secs = None;
         self.eof = false;
@@ -424,6 +440,7 @@ impl VideoDecoder {
 
         if result {
             self.decoder.flush();
+            self.last_decoded = None;
             self.eof = false;
             self.draining = false;
 
@@ -709,6 +726,21 @@ mod tests {
         let rgb = frame.to_rgb8();
         let px = rgb.get_pixel(3, 2);
         assert!(px[0] > 200 && px[1] < 50 && px[2] < 50);
+    }
+
+    #[test]
+    fn test_reconvert_last_uses_the_new_size() {
+        let tmp = create_test_video();
+        let mut decoder = VideoDecoder::open(tmp.path().to_str().unwrap()).unwrap();
+        assert!(decoder.reconvert_last().is_none());
+        decoder.set_output_size(4, 2, false);
+        decoder.next_frame().unwrap();
+        let position = decoder.get_position_frames();
+        decoder.set_output_size(12, 8, false);
+        let frame = decoder.reconvert_last().unwrap();
+        assert_eq!((frame.width(), frame.height()), (12, 8));
+        // Same frame: the position hasn't moved.
+        assert_eq!(decoder.get_position_frames(), position);
     }
 
     #[test]

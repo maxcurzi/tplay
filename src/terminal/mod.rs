@@ -80,6 +80,8 @@ pub struct Terminal {
     cells: Vec<char>,
     /// Output buffer, reused between frames.
     out_buf: Vec<u8>,
+    /// Rows the subtitle box covered when it was last drawn.
+    subtitle_rows: usize,
 }
 
 impl Terminal {
@@ -123,6 +125,7 @@ impl Terminal {
             prev_chars: Vec::new(),
             cells: Vec::new(),
             out_buf: Vec::new(),
+            subtitle_rows: 0,
         }
     }
 
@@ -460,11 +463,13 @@ impl Terminal {
 
     fn draw_subtitle(&mut self) -> IOResult<()> {
         if !self.subtitles_enabled {
+            self.subtitle_box_covers(0);
             return Ok(());
         }
 
         let subtitle = self.get_current_subtitle();
         if subtitle.is_empty() {
+            self.subtitle_box_covers(SUBTITLE_LINES as usize);
             let subtitle_y = self.terminal_height.saturating_sub(SUBTITLE_LINES);
             let full_width = self.terminal_width as usize;
             let mut out = stdout();
@@ -500,6 +505,7 @@ impl Terminal {
         let lines_count = wrapped_lines.len();
         let max_visual_lines = (self.terminal_height as usize / 4).max(3);
         let lines_to_draw = lines_count.min(max_visual_lines);
+        self.subtitle_box_covers(lines_to_draw);
 
         // Calculate Y start based on lines to draw
         let subtitle_y = self.terminal_height.saturating_sub(lines_to_draw as u16);
@@ -550,6 +556,16 @@ impl Terminal {
 
         out.flush()?;
         Ok(())
+    }
+
+    /// Records how many rows the subtitle box covers now. If it got smaller, the
+    /// rows it gave back still show the old box: the picture is redrawn in full,
+    /// as delta rendering would skip every cell that hasn't changed underneath.
+    fn subtitle_box_covers(&mut self, rows: usize) {
+        if rows < self.subtitle_rows {
+            self.prev_rgb.clear();
+        }
+        self.subtitle_rows = rows;
     }
 
     fn get_current_subtitle(&self) -> String {
@@ -916,4 +932,32 @@ fn push_sgr(buf: &mut Vec<u8>, fg: Option<&[u8; 3]>, bg: Option<&[u8; 3]>) {
         push_num(buf, color[2] as usize);
     }
     buf.push(b'm');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossbeam_channel::{bounded, unbounded};
+
+    #[test]
+    fn test_smaller_subtitle_box_redraws_the_picture() {
+        let (_tx_frames, rx_frames) = bounded::<Option<TimedFrame>>(1);
+        let (tx_control, _rx_control) = unbounded::<MediaControl>();
+        let mut terminal = Terminal::new(
+            String::new(),
+            false,
+            rx_frames,
+            tx_control,
+            None,
+            None,
+            None,
+        );
+
+        terminal.prev_rgb = vec![1; 6];
+        terminal.subtitle_box_covers(4);
+        terminal.subtitle_box_covers(4);
+        assert!(!terminal.prev_rgb.is_empty()); // same size: nothing uncovered
+        terminal.subtitle_box_covers(1);
+        assert!(terminal.prev_rgb.is_empty());
+    }
 }

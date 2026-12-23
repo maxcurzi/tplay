@@ -86,7 +86,7 @@ struct Args {
     /// Stretch video to fill terminal (ignore aspect ratio)
     #[arg(short, long, default_value = "false")]
     stretch: bool,
-    /// Use smooth (CatmullRom) downscaling instead of nearest-neighbor
+    /// Use smooth (bicubic) scaling
     #[arg(long, default_value = "false")]
     smooth: bool,
 }
