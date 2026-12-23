@@ -205,6 +205,22 @@ impl FrameIterator {
         }
     }
 
+    /// Asks a video to decode straight to this size (images are resized later).
+    pub fn set_output_size(&mut self, width: u32, height: u32, smooth: bool) {
+        if let FrameIterator::Video(video) = self {
+            video.set_output_size(width, height, smooth);
+        }
+    }
+
+    /// The video frame returned last, converted again at the current output
+    /// size. `None` for images, which keep their full size anyway.
+    pub fn reconvert_last(&mut self) -> Option<DynamicImage> {
+        match self {
+            FrameIterator::Video(video) => video.reconvert_last(),
+            _ => None,
+        }
+    }
+
     /// Returns whether the source is a network stream.
     pub fn is_streaming(&self) -> bool {
         matches!(self, FrameIterator::Video(video) if video.is_streaming())

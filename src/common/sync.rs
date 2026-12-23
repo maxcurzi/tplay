@@ -1,10 +1,27 @@
 //! Shared playback synchronization state between audio and video threads.
 //! Audio acts as the master clock and updates the position, video reads it to sync frames.
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::time::Duration;
+//!
+//! The audio thread can only sample the player's position every so often
+//! (~16 ms, and the player's own position moves in audio-buffer steps). Video
+//! at 60 fps needs a new frame every 16.7 ms, so reading those samples
+//! directly makes two frames due at once on some samples and none on others:
+//! frames come in bursts (measured: a few ms apart, then ~50 ms gaps). The
+//! clock therefore runs on its own between samples and is steered gently
+//! toward each new sample; only a large difference (a seek) jumps it.
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+/// A sample further than this from the running clock is a jump (seek,
+/// replay): take it as is instead of steering toward it.
+const JUMP: f64 = 0.25;
+/// Fraction of the difference to a new sample corrected at once. Small enough
+/// that sample noise doesn't show, large enough to follow real drift quickly.
+const STEER: f64 = 0.1;
 
 pub struct PlaybackClock {
-    position_nanos: AtomicU64,
+    /// Position (seconds) at an instant; the clock runs from there.
+    anchor: Mutex<(f64, Instant)>,
     paused: AtomicBool,
     /// Playback speed stored as f32 bits (use f32::to_bits/from_bits).
     speed_bits: AtomicU32,
@@ -13,22 +30,43 @@ pub struct PlaybackClock {
 impl PlaybackClock {
     pub fn new() -> Self {
         Self {
-            position_nanos: AtomicU64::new(0),
+            anchor: Mutex::new((0.0, Instant::now())),
             paused: AtomicBool::new(true),
             speed_bits: AtomicU32::new(1.0_f32.to_bits()),
         }
     }
 
+    /// Takes a sample of the audio position.
     pub fn set_position(&self, pos: Duration) {
-        self.position_nanos
-            .store(pos.as_nanos() as u64, Ordering::Release);
+        let sample = pos.as_secs_f64();
+        let now = Instant::now();
+        let paused = self.is_paused();
+        let speed = self.speed();
+        let Ok(mut anchor) = self.anchor.lock() else {
+            return;
+        };
+        let running = Self::position_at(*anchor, now, paused, speed);
+        let error = sample - running;
+        *anchor = if paused || error.abs() > JUMP {
+            (sample, now)
+        } else {
+            (running + error * STEER, now)
+        };
     }
 
     pub fn get_position(&self) -> Duration {
-        Duration::from_nanos(self.position_nanos.load(Ordering::Acquire))
+        let paused = self.is_paused();
+        let speed = self.speed();
+        let anchor = self
+            .anchor
+            .lock()
+            .map(|a| *a)
+            .unwrap_or((0.0, Instant::now()));
+        Duration::from_secs_f64(Self::position_at(anchor, Instant::now(), paused, speed).max(0.0))
     }
 
     pub fn set_paused(&self, paused: bool) {
+        self.restart_anchor();
         self.paused.store(paused, Ordering::Release);
     }
 
@@ -38,6 +76,7 @@ impl PlaybackClock {
 
     /// Sets the playback speed multiplier.
     pub fn set_speed(&self, speed: f32) {
+        self.restart_anchor();
         self.speed_bits.store(speed.to_bits(), Ordering::Release);
     }
 
@@ -46,10 +85,71 @@ impl PlaybackClock {
     pub fn get_speed(&self) -> f32 {
         f32::from_bits(self.speed_bits.load(Ordering::Acquire))
     }
+
+    fn speed(&self) -> f64 {
+        self.get_speed() as f64
+    }
+
+    /// Moves the anchor to now, so a change of pause or speed applies from now on.
+    fn restart_anchor(&self) {
+        let now = Instant::now();
+        let paused = self.is_paused();
+        let speed = self.speed();
+        if let Ok(mut anchor) = self.anchor.lock() {
+            *anchor = (Self::position_at(*anchor, now, paused, speed), now);
+        }
+    }
+
+    fn position_at((pos, at): (f64, Instant), now: Instant, paused: bool, speed: f64) -> f64 {
+        if paused {
+            pos
+        } else {
+            pos + now.saturating_duration_since(at).as_secs_f64() * speed
+        }
+    }
 }
 
 impl Default for PlaybackClock {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_runs_between_samples() {
+        let clock = PlaybackClock::new();
+        clock.set_paused(false);
+        clock.set_position(Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(30));
+        let pos = clock.get_position().as_secs_f64();
+        assert!((10.025..10.2).contains(&pos), "{pos}");
+    }
+
+    #[test]
+    fn test_jumps_on_seek_and_holds_when_paused() {
+        let clock = PlaybackClock::new();
+        clock.set_paused(false);
+        clock.set_position(Duration::from_secs(10));
+        clock.set_position(Duration::from_secs(40));
+        assert!(clock.get_position().as_secs_f64() >= 40.0);
+        clock.set_paused(true);
+        let held = clock.get_position();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(clock.get_position(), held);
+    }
+
+    #[test]
+    fn test_steers_toward_small_differences() {
+        let clock = PlaybackClock::new();
+        clock.set_paused(false);
+        clock.set_position(Duration::from_secs(10));
+        // A sample 100 ms ahead moves the clock only part of the way.
+        clock.set_position(Duration::from_millis(10_100));
+        let pos = clock.get_position().as_secs_f64();
+        assert!(pos > 10.005 && pos < 10.05, "{pos}");
     }
 }

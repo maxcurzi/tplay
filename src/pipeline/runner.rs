@@ -4,14 +4,17 @@
 //! The `Runner` struct is responsible for handling the image pipeline, processing frames, managing
 //! playback state, and controlling the frame rate. It also handles commands for pausing/continuing,
 //! resizing, and changing character maps during playback.
-use super::{frames::FrameIterator, image_pipeline::ImagePipeline};
+use super::{
+    frames::FrameIterator,
+    image_pipeline::{BlockMode, ImagePipeline},
+};
 use crate::{
-    DEFAULT_TERMINAL_SIZE, StringInfo,
+    DEFAULT_TERMINAL_SIZE, StringInfo, TimedFrame,
     common::{errors::MyError, sync::PlaybackClock},
     msg::broker::Control as MediaControl,
     pipeline::char_maps::*,
 };
-use crossbeam_channel::{Receiver, Sender, select};
+use crossbeam_channel::{Receiver, SendTimeoutError, Sender};
 use crossterm::terminal;
 use image::DynamicImage;
 use std::{sync::Arc, thread, time::Duration};
@@ -39,7 +42,7 @@ pub struct Runner {
     /// The current playback state of the Runner.
     state: State,
     /// A channel for receiving processed frames as strings.
-    tx_frames: Sender<Option<StringInfo>>,
+    tx_frames: Sender<Option<TimedFrame>>,
     /// A channel for sending control commands to the Runner.
     /// A channel for sending control events to the media processing thread.
     rx_controls: Receiver<Control>,
@@ -119,7 +122,7 @@ impl Runner {
     pub fn new(
         pipeline: ImagePipeline,
         media: FrameIterator,
-        tx_frames: Sender<Option<StringInfo>>,
+        tx_frames: Sender<Option<TimedFrame>>,
         rx_controls: Receiver<Control>,
         tx_control: Sender<MediaControl>,
         runner_options: RunnerOptions,
@@ -131,9 +134,10 @@ impl Runner {
             pipeline.char_map.clone(),
             CHARS1.to_string().chars().collect(),
             CHARS2.to_string().chars().collect(),
-            HALFBLOCK.to_string().chars().collect(), // 3: half-block (2x vertical resolution)
-            SOLID.to_string().chars().collect(),
-            DOTTED.to_string().chars().collect(),
+            // 3-5: block modes of rising resolution: one, two and six pixels per cell.
+            SOLID.to_string().chars().collect(), // 3: full block
+            HALFBLOCK.to_string().chars().collect(), // 4: half blocks (1x2 pixels per cell)
+            SEXTANT.to_string().chars().collect(), // 5: sextants (2x3 pixels per cell)
             GRADIENT.to_string().chars().collect(),
             BLACKWHITE.to_string().chars().collect(),
             BW_DOTTED.to_string().chars().collect(),
@@ -177,8 +181,13 @@ impl Runner {
         // make sure the first frame is shown immediately
         time_count -= self.target_frame_duration();
 
+        // A paused picture still has to be redrawn (for a new size or mode).
+        let mut paused_refresh = false;
+
         while self.state != State::Stopped {
             let frame_needs_refresh = self.process_control_commands();
+            paused_refresh |= frame_needs_refresh;
+            paused_refresh &= self.state == State::Paused && self.last_frame.is_some();
 
             let (should_process_frame, frames_to_skip) = if self.playback_clock.is_some() {
                 self.should_process_frame_synced()
@@ -186,7 +195,9 @@ impl Runner {
                 self.should_process_frame(&mut time_count)
             };
 
-            if should_process_frame {
+            // Paused, the picture can be a frame ahead of the audio for good, so
+            // don't leave the redraw to the clock.
+            if should_process_frame || paused_refresh {
                 if frames_to_skip > 0 && allow_frame_skip {
                     self.media.skip_frames(frames_to_skip);
                 }
@@ -205,20 +216,48 @@ impl Runner {
                     continue;
                 }
 
-                // Check if terminal is ready for the next frame
-                select! {
-                    send(self.tx_frames, None) -> _ => {
-                        let string_info = self.process_current_frame(frame.as_ref(), frame_needs_refresh);
-                        // Best effort send. If the buffer is full the frame will be dropped
-                        let _ = self.tx_frames.try_send(string_info);
-                    },
-                    default(Duration::from_millis(5)) => {}
+                // Hand the frame over, waiting for the terminal to take it.
+                // (Dropping it whenever the terminal was still busy with the
+                // previous one made frames go missing at random: visible
+                // judder.) Wait at most two frames, so a terminal that can't
+                // keep up doesn't hold up pause, seek or quit for long.
+                if let Some(string_info) =
+                    self.process_current_frame(frame.as_ref(), frame_needs_refresh)
+                {
+                    let due = self.frame_due();
+                    // Behind the audio: don't wait for a busy terminal, drop the
+                    // frame so the picture can catch up.
+                    let wait = if self.state == State::Running && self.frames_behind() > 1 {
+                        Duration::ZERO
+                    } else {
+                        self.frame_handoff_wait()
+                    };
+                    let sent = self.tx_frames.send_timeout(Some((string_info, due)), wait);
+                    // The terminal was busy: try again. (Not if it is gone.)
+                    paused_refresh &= matches!(sent, Err(SendTimeoutError::Timeout(_)));
+                } else {
+                    paused_refresh = false;
                 }
             } else {
                 thread::yield_now();
             }
         }
         Ok(())
+    }
+
+    /// How many frames the picture is behind the audio clock (0 without audio).
+    fn frames_behind(&self) -> i64 {
+        self.playback_clock.as_ref().map_or(0, |clock| {
+            let target = (clock.get_position().as_secs_f64() * self.runner_options.fps) as i64;
+            (target - self.media.get_position_frames()).max(0)
+        })
+    }
+
+    /// How long to wait for the terminal to take a frame: two frame periods,
+    /// between 20 and 100 ms.
+    fn frame_handoff_wait(&self) -> Duration {
+        let two_frames = 2.0 / self.runner_options.fps.max(1.0);
+        Duration::from_secs_f64(two_frames.clamp(0.020, 0.100))
     }
 
     /// Processes the given frame using the image pipeline and converts the processed image to an
@@ -238,13 +277,23 @@ impl Runner {
         let (width, height) = (rgb_image.width(), rgb_image.height());
         let rgb_info = rgb_image.into_raw();
 
-        if self.pipeline.half_block_mode {
-            let (ascii, rgb_data) = self
-                .pipeline
-                .to_half_blocks_from_rgb(&rgb_info, width, height);
-            let (ascii, rgb_data) =
-                self.pad_to_terminal_halfblock(ascii, rgb_data, width, height / 2);
-            return Ok((ascii, rgb_data));
+        match self.pipeline.block_mode {
+            BlockMode::Half => {
+                let (ascii, rgb_data) = self
+                    .pipeline
+                    .to_half_blocks_from_rgb(&rgb_info, width, height);
+                let (ascii, rgb_data) =
+                    self.pad_to_terminal_halfblock(ascii, rgb_data, width, height / 2);
+                return Ok((ascii, rgb_data));
+            }
+            BlockMode::Sextant => {
+                let (ascii, rgb_data) =
+                    self.pipeline.to_sextants_from_rgb(&rgb_info, width, height);
+                let (ascii, rgb_data) =
+                    self.pad_to_terminal_halfblock(ascii, rgb_data, width / 2, height / 3);
+                return Ok((ascii, rgb_data));
+            }
+            BlockMode::None => {}
         }
 
         let ascii = self.pipeline.to_ascii_from_rgb(&rgb_info, width, height);
@@ -345,7 +394,9 @@ impl Runner {
 
         let mut padded_ascii = String::with_capacity(term_w * term_h);
         let mut padded_rgb = Vec::with_capacity(term_w * term_h * 6);
-        let ascii_chars: Vec<char> = ascii.chars().collect();
+        // Rows are cut at fixed widths, so drop any line breaks (--new-lines);
+        // they have no colors of their own.
+        let ascii_chars: Vec<char> = ascii.chars().filter(|c| *c != '\r' && *c != '\n').collect();
 
         for row in 0..term_h {
             let img_row = row.wrapping_sub(y_offset);
@@ -479,14 +530,17 @@ impl Runner {
             (term_w, term_h)
         };
 
-        // In half-block mode, we need 2x the pixel height since each terminal row
-        // represents 2 vertical pixels
-        let target_h = if self.pipeline.half_block_mode {
-            target_h * 2
-        } else {
-            target_h
-        };
+        // Block modes draw several pixels per cell (1x2 half blocks, 2x3 sextants).
+        let (px_w, px_h) = self.pipeline.block_mode.cell_pixels();
+        let (target_w, target_h) = (target_w * px_w, target_h * px_h);
         let _ = self.pipeline.set_target_resolution(target_w, target_h);
+        // Have the decoder produce frames at exactly this size.
+        self.media
+            .set_output_size(target_w, target_h, self.pipeline.smooth_resize);
+        // The last frame (shown again while paused) was scaled for the old size.
+        if self.last_frame.is_some() {
+            self.last_frame = self.media.reconvert_last().or(self.last_frame.take());
+        }
     }
 
     /// Sets the character map for the image pipeline based on the provided index.
@@ -497,10 +551,14 @@ impl Runner {
     fn set_char_map(&mut self, char_map: u32) {
         let idx = (char_map % self.char_maps.len() as u32) as usize;
         self.pipeline.char_map = self.char_maps[idx].clone();
-        self.pipeline.half_block_mode = idx == 3; // index 3 = HALFBLOCK
+        self.pipeline.block_mode = match idx {
+            4 => BlockMode::Half,
+            5 => BlockMode::Sextant,
+            _ => BlockMode::None,
+        };
         self.pipeline.rebuild_lut();
 
-        // Re-trigger resize so half_block_mode's 2x height is applied (or reverted)
+        // Re-trigger resize so the block mode's pixels per cell are applied (or reverted)
         self.resize_pipeline(self.terminal_cols as u16, self.terminal_rows as u16);
     }
 
@@ -601,6 +659,24 @@ impl Runner {
 
         // Small gap: Skip 'frame_diff' frames.
         (true, frame_diff as usize)
+    }
+
+    /// When the frame just decoded should appear, by the audio clock.
+    ///
+    /// Frames are decoded a little ahead; showing each one the moment it is
+    /// ready would put the varying processing time into the frame timing
+    /// (measured: 27-41 ms between frames at 30 fps), which on a 60 Hz screen
+    /// shows some frames for one refresh and others for three: judder.
+    fn frame_due(&self) -> Option<std::time::Instant> {
+        let clock = self.playback_clock.as_ref()?;
+        if clock.is_paused() || self.state != State::Running {
+            return None;
+        }
+        let shown_at = self.media.get_position_frames() as f64 / self.runner_options.fps;
+        let speed = (clock.get_speed() as f64).max(0.01);
+        let ahead = (shown_at - clock.get_position().as_secs_f64()) / speed;
+        (ahead > 0.0 && ahead < 0.25)
+            .then(|| std::time::Instant::now() + Duration::from_secs_f64(ahead))
     }
 
     fn target_frame_duration(&self) -> Duration {
@@ -774,7 +850,7 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::StringInfo;
+    use crate::TimedFrame;
     use crate::pipeline::{
         char_maps::CHARS1, frames::open_media, image_pipeline::ImagePipeline,
         runner::Control as PipelineControl,
@@ -792,7 +868,7 @@ mod tests {
         let media = media_data.frame_iter;
         let pipeline = ImagePipeline::new((23, 80), CHARS1.chars().collect(), false);
 
-        let (tx_frames, _rx_frames) = bounded::<Option<StringInfo>>(1);
+        let (tx_frames, _rx_frames) = bounded::<Option<TimedFrame>>(1);
         let (_tx_controls_pipeline, rx_controls_pipeline) = unbounded::<PipelineControl>();
         let (tx_control, _rx_controls_media) = unbounded::<MediaControl>();
 
@@ -848,6 +924,107 @@ mod tests {
         assert_eq!(frames_to_skip, 2);
     }
 
+    /// A runner on the test clip, with the given pipeline and frame rate.
+    fn test_runner(pipeline: ImagePipeline, fps: f64) -> Runner {
+        let media = open_media(MEDIA_FILE.to_string(), None).unwrap().frame_iter;
+        let (tx_frames, _rx_frames) = bounded::<Option<TimedFrame>>(1);
+        let (_tx_controls_pipeline, rx_controls_pipeline) = unbounded::<PipelineControl>();
+        let (tx_control, _rx_controls_media) = unbounded::<MediaControl>();
+        Runner::new(
+            pipeline,
+            media,
+            tx_frames,
+            rx_controls_pipeline,
+            tx_control,
+            RunnerOptions {
+                fps,
+                w_mod: 1,
+                loop_playback: false,
+                auto_exit: false,
+                preserve_aspect_ratio: true,
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn test_pad_sextants_with_new_lines() {
+        // 2x2 cells of sextants (4x6 pixels), drawn with line breaks, padded
+        // into a 4x3 terminal.
+        let pipeline = ImagePipeline::new((4, 6), CHARS1.chars().collect(), true);
+        let rgb: Vec<u8> = (0..4 * 6 * 3).map(|i| (i * 11 % 256) as u8).collect();
+        let (glyphs, colors) = pipeline.to_sextants_from_rgb(&rgb, 4, 6);
+        assert!(glyphs.contains("\r\n"));
+        let rows: Vec<String> = glyphs.split("\r\n").map(String::from).collect();
+
+        let mut runner = test_runner(pipeline, 30.0);
+        runner.terminal_cols = 4;
+        runner.terminal_rows = 3;
+        let (padded, padded_rgb) = runner.pad_to_terminal_halfblock(glyphs, colors.clone(), 2, 2);
+
+        assert!(!padded.contains(['\r', '\n']));
+        assert_eq!(padded.chars().count(), 4 * 3);
+        assert_eq!(padded_rgb.len(), 4 * 3 * 6);
+        // Centered: one blank column on the left, the image rows unchanged.
+        let cells: Vec<char> = padded.chars().collect();
+        assert_eq!(cells[1..3].iter().collect::<String>(), rows[0]);
+        assert_eq!(cells[5..7].iter().collect::<String>(), rows[1]);
+        assert_eq!(&padded_rgb[6..18], &colors[0..12]);
+        assert_eq!(&padded_rgb[30..42], &colors[12..24]);
+    }
+
+    #[test]
+    fn test_paused_frame_follows_the_block_mode() {
+        let pipeline = ImagePipeline::new((23, 80), CHARS1.chars().collect(), false);
+        let mut runner = test_runner(pipeline, 30.0);
+        runner.resize_pipeline(40, 20);
+        runner.set_char_map(3); // one pixel per cell
+        let frame = runner.get_current_frame().unwrap();
+        runner.process_current_frame(Some(&frame), false).unwrap();
+        runner.state = State::Paused;
+        let before = runner.get_current_frame().unwrap();
+
+        runner.set_char_map(5); // 2x3 pixels per cell
+        let after = runner.get_current_frame().unwrap();
+        assert_eq!(
+            (after.width(), after.height()),
+            (before.width() * 2, before.height() * 3)
+        );
+        assert_eq!(
+            (after.width(), after.height()),
+            runner.pipeline.target_resolution
+        );
+    }
+
+    #[test]
+    fn test_frames_behind_the_audio_clock() {
+        let pipeline = ImagePipeline::new((23, 80), CHARS1.chars().collect(), false);
+        let mut runner = test_runner(pipeline, 30.0);
+        assert_eq!(runner.frames_behind(), 0); // no audio
+        let clock = Arc::new(PlaybackClock::new()); // paused, so it stays put
+        runner.playback_clock = Some(clock.clone());
+        assert_eq!(runner.frames_behind(), 0);
+        clock.set_position(Duration::from_secs(1));
+        assert_eq!(runner.frames_behind(), 30);
+    }
+
+    #[test]
+    fn test_frame_handoff_wait() {
+        let pipeline = || ImagePipeline::new((23, 80), CHARS1.chars().collect(), false);
+        // Two frame periods...
+        let wait = test_runner(pipeline(), 30.0).frame_handoff_wait();
+        assert!((wait.as_secs_f64() - 2.0 / 30.0).abs() < 1e-6);
+        // ...but never more than 100 ms or less than 20 ms.
+        assert_eq!(
+            test_runner(pipeline(), 5.0).frame_handoff_wait(),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            test_runner(pipeline(), 240.0).frame_handoff_wait(),
+            Duration::from_millis(20)
+        );
+    }
+
     #[test]
     fn test_playback_speed_affects_frame_duration() {
         let fps = 30.0;
@@ -856,7 +1033,7 @@ mod tests {
         let media = media_data.frame_iter;
         let pipeline = ImagePipeline::new((23, 80), CHARS1.chars().collect(), false);
 
-        let (tx_frames, _rx_frames) = bounded::<Option<StringInfo>>(1);
+        let (tx_frames, _rx_frames) = bounded::<Option<TimedFrame>>(1);
         let (_tx_controls_pipeline, rx_controls_pipeline) = unbounded::<PipelineControl>();
         let (tx_control, _rx_controls_media) = unbounded::<MediaControl>();
 
@@ -890,7 +1067,7 @@ mod tests {
         let media = media_data.frame_iter;
         let pipeline = ImagePipeline::new((23, 80), CHARS1.chars().collect(), false);
 
-        let (tx_frames, _rx_frames) = bounded::<Option<StringInfo>>(1);
+        let (tx_frames, _rx_frames) = bounded::<Option<TimedFrame>>(1);
         let (_tx_controls_pipeline, rx_controls_pipeline) = unbounded::<PipelineControl>();
         let (tx_control, _rx_controls_media) = unbounded::<MediaControl>();
 

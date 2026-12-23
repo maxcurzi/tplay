@@ -21,8 +21,30 @@ pub struct ImagePipeline {
     lut: [char; 256],
     /// Use smooth (CatmullRom) downscaling instead of nearest-neighbor
     pub smooth_resize: bool,
-    /// Half-block mode: uses ▀ with fg+bg colors for 2x vertical resolution
-    pub half_block_mode: bool,
+    /// Two-color block rendering (half blocks or sextants), or plain characters.
+    pub block_mode: BlockMode,
+}
+
+/// How many pixels each terminal cell shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockMode {
+    /// One pixel per cell, drawn as a character from the char map.
+    None,
+    /// 1x2 pixels per cell: `▀` with a foreground and a background color.
+    Half,
+    /// 2x3 pixels per cell: a sextant glyph (U+1FB00 block) in two colors.
+    Sextant,
+}
+
+impl BlockMode {
+    /// Pixels per cell (width, height).
+    pub fn cell_pixels(self) -> (u32, u32) {
+        match self {
+            BlockMode::None => (1, 1),
+            BlockMode::Half => (1, 2),
+            BlockMode::Sextant => (2, 3),
+        }
+    }
 }
 
 impl ImagePipeline {
@@ -43,7 +65,7 @@ impl ImagePipeline {
             new_lines,
             lut,
             smooth_resize: false,
-            half_block_mode: false,
+            block_mode: BlockMode::None,
         }
     }
 
@@ -100,6 +122,11 @@ impl ImagePipeline {
     pub fn resize(&self, img: &DynamicImage) -> Result<DynamicImage, MyError> {
         let width = img.width();
         let height = img.height();
+        // Video frames arrive already at the target size (the decoder scales
+        // them): nothing to do.
+        if (width, height) == self.target_resolution && matches!(img, DynamicImage::ImageRgb8(_)) {
+            return Ok(img.clone());
+        }
         let src_image = fr::images::Image::from_vec_u8(
             width,
             height,
@@ -245,6 +272,136 @@ impl ImagePipeline {
 
         (output, rgb_out)
     }
+
+    /// Converts RGB pixel data to sextant cells: 2x3 pixels per cell, each
+    /// cell a glyph from the Unicode sextant block in two colors. `width` and
+    /// `height` are in pixels and should be multiples of 2 and 3.
+    /// Returns (string of glyphs, 6 bytes per cell: fg_rgb + bg_rgb).
+    pub fn to_sextants_from_rgb(
+        &self,
+        rgb_data: &[u8],
+        width: u32,
+        height: u32,
+    ) -> (String, Vec<u8>) {
+        let (w, h) = (width as usize, height as usize);
+        let (cols, rows) = (w / 2, h / 3);
+        // Sextant glyphs take 4 bytes in UTF-8.
+        let mut output = String::with_capacity(cols * rows * 4 + rows * 2);
+        let mut rgb_out = Vec::with_capacity(cols * rows * 6);
+        let mut px = [[0u8; 3]; 6];
+
+        for row in 0..rows {
+            for col in 0..cols {
+                // Pixel order matches the sextant bit order: top-left,
+                // top-right, middle-left, middle-right, bottom-left, bottom-right.
+                for (i, p) in px.iter_mut().enumerate() {
+                    let x = col * 2 + (i & 1);
+                    let y = row * 3 + (i >> 1);
+                    let idx = (y * w + x) * 3;
+                    p.copy_from_slice(&rgb_data[idx..idx + 3]);
+                }
+                let (mask, fg, bg) = split_cell(&px);
+                output.push(sextant_glyph(mask));
+                rgb_out.extend_from_slice(&fg);
+                rgb_out.extend_from_slice(&bg);
+            }
+            if self.new_lines && row + 1 < rows {
+                output.push('\r');
+                output.push('\n');
+            }
+        }
+
+        (output, rgb_out)
+    }
+}
+
+/// Splits a cell's pixels into two colors. Returns the mask of pixels drawn in
+/// the foreground color (bit i = pixel i), the foreground and the background.
+fn split_cell(px: &[[u8; 3]; 6]) -> (u8, [u8; 3], [u8; 3]) {
+    // Cut along the channel with the widest range, at its midpoint.
+    let mut lo = [255u8; 3];
+    let mut hi = [0u8; 3];
+    for p in px {
+        for c in 0..3 {
+            lo[c] = lo[c].min(p[c]);
+            hi[c] = hi[c].max(p[c]);
+        }
+    }
+    let ch = (0..3).max_by_key(|&c| hi[c] - lo[c]).unwrap_or(0);
+    if hi[ch] - lo[ch] < 2 {
+        // Flat cell: one color fills it.
+        let mean = mean_of(px, 0b11_1111);
+        return (0, mean, mean);
+    }
+    let mid = (lo[ch] as u16 + hi[ch] as u16) / 2;
+    let mut mask = 0u8;
+    for (i, p) in px.iter().enumerate() {
+        if p[ch] as u16 > mid {
+            mask |= 1 << i;
+        }
+    }
+    let mut fg = mean_of(px, mask);
+    let mut bg = mean_of(px, !mask & 0b11_1111);
+
+    // One refinement pass: give each pixel to the nearer of the two colors.
+    let mut refined = 0u8;
+    for (i, p) in px.iter().enumerate() {
+        if distance(p, &fg) < distance(p, &bg) {
+            refined |= 1 << i;
+        }
+    }
+    if refined != mask && refined != 0 && refined != 0b11_1111 {
+        mask = refined;
+        fg = mean_of(px, mask);
+        bg = mean_of(px, !mask & 0b11_1111);
+    }
+    (mask, fg, bg)
+}
+
+/// Mean color of the pixels whose bits are set in `mask` (must not be empty).
+fn mean_of(px: &[[u8; 3]; 6], mask: u8) -> [u8; 3] {
+    let mut sum = [0u32; 3];
+    let mut n = 0u32;
+    for (i, p) in px.iter().enumerate() {
+        if mask & (1 << i) != 0 {
+            for c in 0..3 {
+                sum[c] += p[c] as u32;
+            }
+            n += 1;
+        }
+    }
+    let n = n.max(1);
+    [
+        ((sum[0] + n / 2) / n) as u8,
+        ((sum[1] + n / 2) / n) as u8,
+        ((sum[2] + n / 2) / n) as u8,
+    ]
+}
+
+fn distance(a: &[u8; 3], b: &[u8; 3]) -> u32 {
+    (0..3)
+        .map(|c| {
+            let d = a[c] as i32 - b[c] as i32;
+            (d * d) as u32
+        })
+        .sum()
+}
+
+/// The glyph whose foreground covers the pixels in `mask` (bit 0 = top-left,
+/// bit 5 = bottom-right). The sextant block (U+1FB00–U+1FB3B) lists masks
+/// 1–62 in order, minus the two that already exist as half blocks.
+fn sextant_glyph(mask: u8) -> char {
+    match mask & 0b11_1111 {
+        0 => ' ',
+        0b01_0101 => '▌',
+        0b10_1010 => '▐',
+        0b11_1111 => '█',
+        m => {
+            let m = m as u32;
+            let skipped = (m > 0b01_0101) as u32 + (m > 0b10_1010) as u32;
+            char::from_u32(0x1FB00 + m - 1 - skipped).unwrap_or('█')
+        }
+    }
 }
 
 #[cfg(test)]
@@ -265,6 +422,50 @@ mod tests {
 
         let image_data = Cursor::new(response);
         image::load(image_data, image::ImageFormat::Png)
+    }
+
+    #[test]
+    fn test_sextant_glyphs_follow_the_unicode_block() {
+        assert_eq!(sextant_glyph(0), ' ');
+        assert_eq!(sextant_glyph(0b11_1111), '█');
+        assert_eq!(sextant_glyph(0b01_0101), '▌');
+        assert_eq!(sextant_glyph(0b10_1010), '▐');
+        assert_eq!(sextant_glyph(1), '\u{1FB00}'); // SEXTANT-1
+        assert_eq!(sextant_glyph(20), '\u{1FB13}'); // SEXTANT-35
+        assert_eq!(sextant_glyph(22), '\u{1FB14}'); // SEXTANT-235
+        assert_eq!(sextant_glyph(62), '\u{1FB3B}'); // SEXTANT-23456
+        // Every mask maps to a distinct glyph.
+        let glyphs: std::collections::HashSet<char> = (0..64).map(sextant_glyph).collect();
+        assert_eq!(glyphs.len(), 64);
+    }
+
+    #[test]
+    fn test_split_cell_separates_two_colors() {
+        let red = [200, 10, 10];
+        let blue = [10, 10, 200];
+        // Left column red, right column blue.
+        let px = [red, blue, red, blue, red, blue];
+        let (mask, fg, bg) = split_cell(&px);
+        let (fg_px, bg_px) = if fg == red { (red, blue) } else { (blue, red) };
+        assert_eq!((fg, bg), (fg_px, bg_px));
+        for (i, p) in px.iter().enumerate() {
+            assert_eq!(mask & (1 << i) != 0, *p == fg);
+        }
+    }
+
+    #[test]
+    fn test_split_cell_flat_is_one_color() {
+        let px = [[50, 60, 70]; 6];
+        assert_eq!(split_cell(&px), (0, [50, 60, 70], [50, 60, 70]));
+    }
+
+    #[test]
+    fn test_sextant_frame_has_one_glyph_and_six_bytes_per_cell() {
+        let pipeline = ImagePipeline::new((8, 6), vec![' '], false);
+        let rgb: Vec<u8> = (0..8 * 6 * 3).map(|i| (i * 7 % 256) as u8).collect();
+        let (glyphs, colors) = pipeline.to_sextants_from_rgb(&rgb, 8, 6);
+        assert_eq!(glyphs.chars().count(), 4 * 2);
+        assert_eq!(colors.len(), 4 * 2 * 6);
     }
 
     #[test]

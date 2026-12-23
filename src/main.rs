@@ -27,6 +27,8 @@ use subtitle::{SubtitleManager, extract_subtitles};
 use terminal::Terminal;
 
 pub type StringInfo = (String, Vec<u8>);
+/// A frame and when to show it (`None`: as soon as possible).
+pub type TimedFrame = (StringInfo, Option<std::time::Instant>);
 
 const AFTER_HELP: &str = "\
 \x1b[1;4mPlayback controls:\x1b[0m
@@ -84,7 +86,7 @@ struct Args {
     /// Stretch video to fill terminal (ignore aspect ratio)
     #[arg(short, long, default_value = "false")]
     stretch: bool,
-    /// Use smooth (CatmullRom) downscaling instead of nearest-neighbor
+    /// Use smooth (bicubic) scaling
     #[arg(long, default_value = "false")]
     smooth: bool,
 }
@@ -131,7 +133,7 @@ impl MediaProcessor {
         &mut self,
         title: String,
         gray: bool,
-        rx_frames: crossbeam_channel::Receiver<Option<StringInfo>>,
+        rx_frames: crossbeam_channel::Receiver<Option<TimedFrame>>,
         tx_controls: crossbeam_channel::Sender<MediaControl>,
         subtitle_text: Option<Arc<RwLock<String>>>,
         local_subtitles: Option<SubtitleManager>,
@@ -159,7 +161,7 @@ impl MediaProcessor {
         args: &Args,
         media: FrameIterator,
         fps: Option<f64>,
-        tx_frames: crossbeam_channel::Sender<Option<StringInfo>>,
+        tx_frames: crossbeam_channel::Sender<Option<TimedFrame>>,
         rx_controls_pipeline: crossbeam_channel::Receiver<PipelineControl>,
         tx_controls: crossbeam_channel::Sender<MediaControl>,
         playback_clock: Option<Arc<PlaybackClock>>,
@@ -260,7 +262,7 @@ fn main() -> Result<(), MyError> {
 
     let num_threads = if audio.is_some() { 4 } else { 3 };
 
-    let (tx_frames, rx_frames) = bounded::<Option<StringInfo>>(1);
+    let (tx_frames, rx_frames) = bounded::<Option<TimedFrame>>(1);
 
     let (tx_controls, rx_controls) = unbounded::<MediaControl>();
     let (tx_controls_pipeline, rx_controls_pipeline) = unbounded::<PipelineControl>();

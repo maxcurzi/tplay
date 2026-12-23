@@ -8,7 +8,6 @@
 //! * `CHARS2`: 67 characters, ASCII-127 only.
 //! * `CHARS3`: 92 characters, ASCII-255.
 //! * `SOLID`: 1 character, a solid block.
-//! * `DOTTED`: 1 character, a dotted block.
 //! * `GRADIENT`: 5 characters, a gradient of solid blocks.
 //! * `BLACKWHITE`: 2 characters, a solid block and a space.
 //! * `BW_DOTTED`: 2 characters, a dotted block and a space.
@@ -21,7 +20,6 @@ pub const CHARS3: &str = r##" `.-':_,^=;><+!rc*/z?sLTv)J7(|Fi{C}fI31tlu[neoZ5Yxj
 
 // ASCII-255
 pub const SOLID: &str = r#"█"#; // 1 Solid block
-pub const DOTTED: &str = r#"⣿"#; // 1 dotted block
 pub const GRADIENT: &str = r#" ░▒▓█"#; // 5 chars
 pub const BLACKWHITE: &str = r#" █"#; // 2 chars
 pub const BW_DOTTED: &str = r#" ⣿"#; // 2 dotted block
@@ -30,3 +28,6 @@ pub const BRAILLE: &str = r#" ··⣀⣀⣤⣤⣤⣀⡀⢀⠠⠔⠒⠑⠊⠉⠁"
 // Half-block mode marker — used to signal half-block rendering (▀ with fg+bg colors)
 // Doubles vertical resolution by encoding 2 pixel rows per terminal row
 pub const HALFBLOCK: &str = "▀";
+
+// Sextant mode marker: 2x3 pixels per cell with sextant glyphs (U+1FB00 block)
+pub const SEXTANT: &str = "\u{1FB1E}";
