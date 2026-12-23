@@ -17,8 +17,12 @@ use std::sync::Once;
 use std::time::{Duration, Instant};
 
 /// How long a seek on a network stream may spend decoding from the keyframe
-/// to the target before giving up and playing from where it got to.
+/// to the target before giving up and playing from where it got to. Checked
+/// between packets, so a read that waits for the network can exceed it.
 const STREAM_SEEK_BUDGET: Duration = Duration::from_millis(1500);
+/// How long it decodes, from the first frame on, before judging whether it can
+/// get there in time.
+const STREAM_SEEK_TRIAL: Duration = Duration::from_millis(400);
 
 static FFMPEG_INIT: Once = Once::new();
 
@@ -123,6 +127,14 @@ impl VideoDecoder {
             opts.set("analyzeduration", "10000000");
             // Increase probe size for better format detection
             opts.set("probesize", "5000000");
+            // Give up on a read that gets no data for 10 s (without this a
+            // stalled connection hangs playback, seeks included) and carry on
+            // from the same place over a new connection. After waits of 0, 1
+            // and 3 s FFmpeg stops trying. (Not `reconnect_streamed`: a video
+            // of unknown length would start over whenever it ends.)
+            opts.set("rw_timeout", "10000000");
+            opts.set("reconnect", "1");
+            opts.set("reconnect_delay_max", "5");
             // YouTube throttles an open-ended request to about the video's
             // average bitrate (measured: 172 KB/s), so fast-motion scenes,
             // which need more, stall for seconds. Requests for a bounded
@@ -403,7 +415,7 @@ impl VideoDecoder {
                 // a rate-limited stream that can take seconds, and playback
                 // then continues from wherever it got to (callers resync the
                 // audio to that position).
-                self.decode_forward_to(stream_ts, Some(Instant::now() + STREAM_SEEK_BUDGET));
+                self.decode_forward_to(stream_ts, Some(STREAM_SEEK_BUDGET));
             } else {
                 // Decode forward from the keyframe to the exact target
                 // for frame-accurate seeking.
@@ -417,20 +429,29 @@ impl VideoDecoder {
     /// Updates `current_frame` from the PTS of the last consumed frame so that
     /// the position counter stays accurate after a seek.
     ///
-    /// A `deadline` stops it early, but only once a frame has been decoded,
-    /// so the position always reflects where the seek actually landed.
-    fn decode_forward_to(&mut self, target_ts: i64, deadline: Option<Instant>) {
-        let mut decoded_any = false;
+    /// A `budget` stops it early: when it runs out, or as soon as it is clear
+    /// that it won't be enough. Only once a frame has been decoded, though, so
+    /// the position always reflects where the seek actually landed.
+    fn decode_forward_to(&mut self, target_ts: i64, budget: Option<Duration>) {
+        let started = Instant::now();
+        let mut decoded = None;
+        let mut until_first = Duration::ZERO;
         loop {
-            if decoded_any && deadline.is_some_and(|d| Instant::now() >= d) {
-                return;
+            if let (Some(budget), Some((first, last))) = (budget, decoded) {
+                let share = (last - first) as f64 / (target_ts.saturating_sub(first)).max(1) as f64;
+                let since_first = started.elapsed() - until_first;
+                if !worth_decoding_on(until_first, since_first, share, budget) {
+                    return;
+                }
+            } else {
+                until_first = started.elapsed();
             }
             match self.next_video_packet() {
                 Some(packet) => {
                     if self.decoder.send_packet(&packet).is_err() {
                         continue;
                     }
-                    if self.consume_decoded_up_to(target_ts, &mut decoded_any) {
+                    if self.consume_decoded_up_to(target_ts, &mut decoded) {
                         return;
                     }
                 }
@@ -440,7 +461,7 @@ impl VideoDecoder {
                     // so flush it before declaring EOF.
                     self.draining = true;
                     let _ = self.decoder.send_eof();
-                    if !self.consume_decoded_up_to(target_ts, &mut decoded_any) {
+                    if !self.consume_decoded_up_to(target_ts, &mut decoded) {
                         self.eof = true;
                     }
                     return;
@@ -453,12 +474,12 @@ impl VideoDecoder {
     /// up to date, and stops once one reaches `target_ts`.
     ///
     /// Returns `true` if the target was reached.
-    /// Sets `decoded_any` once it consumes a frame.
-    fn consume_decoded_up_to(&mut self, target_ts: i64, decoded_any: &mut bool) -> bool {
+    /// Extends `span`, the PTS of the first and the last frame consumed.
+    fn consume_decoded_up_to(&mut self, target_ts: i64, span: &mut Option<(i64, i64)>) -> bool {
         let mut decoded = FfmpegFrame::empty();
         while self.decoder.receive_frame(&mut decoded).is_ok() {
-            *decoded_any = true;
             let pts = decoded.pts().unwrap_or(0);
+            *span = Some((span.map_or(pts, |(first, _)| first), pts));
             // Update current_frame from PTS (normalised by offset)
             let secs = pts as f64 * self.time_base.numerator() as f64
                 / self.time_base.denominator() as f64;
@@ -484,6 +505,28 @@ impl VideoDecoder {
     }
 }
 
+/// Whether a seek should go on decoding: there is time left and, once it has had
+/// a fair trial, it is on course to arrive within the budget.
+///
+/// `until_first` is how long the first frame took (waiting for the network,
+/// mostly), and `share` (0-1) how much of the way from there to the target it has
+/// decoded in the `since_first` that followed.
+fn worth_decoding_on(
+    until_first: Duration,
+    since_first: Duration,
+    share: f64,
+    budget: Duration,
+) -> bool {
+    if until_first + since_first >= budget {
+        return false;
+    }
+    // With a single frame there is no speed to judge yet.
+    if since_first < STREAM_SEEK_TRIAL || share <= 0.0 {
+        return true;
+    }
+    until_first.as_secs_f64() + since_first.as_secs_f64() / share <= budget.as_secs_f64()
+}
+
 /// Converts an RGB24 FFmpeg frame to a `DynamicImage`.
 fn frame_to_image(frame: &FfmpegFrame) -> Option<DynamicImage> {
     let width = frame.width();
@@ -503,14 +546,14 @@ fn frame_to_image(frame: &FfmpegFrame) -> Option<DynamicImage> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::process::Command;
     use tempfile::NamedTempFile;
 
     /// Creates a tiny synthetic test video (10 frames, 16x16, 10fps, red solid color).
     /// Returns a NamedTempFile that keeps the file alive for the duration of the test.
-    fn create_test_video() -> NamedTempFile {
+    pub(crate) fn create_test_video() -> NamedTempFile {
         let tmp = tempfile::Builder::new()
             .suffix(".mp4")
             .tempfile()
@@ -670,24 +713,6 @@ mod tests {
     }
 
     #[test]
-    fn test_try_open_invalid_path_is_not_forbidden() {
-        // Only a 403 is retried when a stream opens; anything else isn't.
-        let result = VideoDecoder::try_open("/nonexistent/path/to/video.mp4");
-        assert!(matches!(result, Err(OpenError::Other(_))));
-    }
-
-    #[test]
-    fn test_decode_forward_past_deadline_still_decodes_a_frame() {
-        let tmp = create_test_video();
-        let mut decoder = VideoDecoder::open(tmp.path().to_str().unwrap()).unwrap();
-        decoder.current_frame = -1;
-        // The deadline has already passed: it still decodes a frame, so
-        // the position reflects where the seek landed.
-        decoder.decode_forward_to(i64::MAX, Some(Instant::now()));
-        assert!(decoder.get_position_frames() >= 0);
-    }
-
-    #[test]
     fn test_reset_after_eof() {
         let tmp = create_test_video();
         let mut decoder = VideoDecoder::open(tmp.path().to_str().unwrap()).unwrap();
@@ -701,5 +726,42 @@ mod tests {
         assert_eq!(decoder.get_position_frames(), 0);
         let frame = decoder.next_frame();
         assert!(frame.is_some());
+    }
+
+    #[test]
+    fn test_try_open_invalid_path_is_not_forbidden() {
+        // Only a 403 is retried when a stream opens; anything else isn't.
+        let result = VideoDecoder::try_open("/nonexistent/path/to/video.mp4");
+        assert!(matches!(result, Err(OpenError::Other(_))));
+    }
+
+    #[test]
+    fn test_decode_forward_without_time_still_decodes_a_frame() {
+        let tmp = create_test_video();
+        let mut decoder = VideoDecoder::open(tmp.path().to_str().unwrap()).unwrap();
+        decoder.current_frame = -1;
+        // There is no time at all: it still decodes a frame, so
+        // the position reflects where the seek landed.
+        decoder.decode_forward_to(i64::MAX, Some(Duration::ZERO));
+        assert!(decoder.get_position_frames() >= 0);
+    }
+
+    #[test]
+    fn test_seek_stops_early_when_it_cannot_arrive_in_time() {
+        let ms = Duration::from_millis;
+        let go_on = |first, since, share| worth_decoding_on(ms(first), ms(since), share, ms(1500));
+        // On course: half way after 500 ms.
+        assert!(go_on(0, 500, 0.5));
+        // A tenth of the way after 500 ms: hopeless.
+        assert!(!go_on(0, 500, 0.1));
+        // Too early to tell, however long the first frame took.
+        assert!(go_on(700, 100, 0.01));
+        // A slow start leaves less time, but doesn't count as slow decoding.
+        assert!(go_on(700, 500, 0.7));
+        assert!(!go_on(700, 500, 0.5));
+        // One frame so far.
+        assert!(go_on(0, 500, 0.0));
+        // Out of time, however close.
+        assert!(!go_on(1000, 500, 0.99));
     }
 }

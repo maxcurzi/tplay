@@ -42,7 +42,7 @@ pub enum Control {
     SeekPercent(f64),
     /// Command to move audio (the master clock) to the video's actual position.
     /// Sent by the pipeline when the video can't be placed exactly where the
-    /// audio is — seeking a network stream lands on a keyframe, not a frame.
+    /// audio is — seeking a slow network stream can stop short of the target.
     ResyncAudio(f64),
     /// Command to cycle through available subtitle tracks.
     CycleSubtitle,
