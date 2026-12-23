@@ -7,7 +7,7 @@ use crate::{
     audio::utils::has_audio,
     common::{errors::*, utils::*},
     downloader::youtube,
-    pipeline::video_decoder::{self, VideoDecoder},
+    pipeline::video_decoder::{self, OpenError, VideoDecoder},
 };
 use either::Either;
 use gif;
@@ -17,6 +17,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     path::Path,
+    time::{Duration, Instant},
 };
 use tempfile::{TempPath, tempdir};
 use url::Url;
@@ -300,18 +301,17 @@ pub fn open_media(path: String, browser: Option<String>) -> Result<MediaData, My
             // handle YouTube domains specially
             if domain.ends_with("youtube.com") || domain.ends_with("youtu.be") {
                 // Try streaming first (avoids downloading the entire video)
-                if let Ok(urls) = youtube::get_streaming_url(path.as_str(), browser.as_deref()) {
-                    if let Ok(frame_iter) = open_video_from_url(&urls.video) {
-                        let fps = frame_iter.source_fps();
-                        // Separate audio track when the format isn't muxed;
-                        // otherwise MPV plays the audio of the same stream.
-                        let audio = urls.audio.unwrap_or(urls.video);
-                        return Ok(MediaData {
-                            frame_iter,
-                            fps,
-                            audio_path: Some(Either::Right(audio)),
-                        });
-                    }
+                let get_urls =
+                    || youtube::get_streaming_url(path.as_str(), browser.as_deref()).ok();
+                if let Some((decoder, audio)) = open_youtube_stream(get_urls, YOUTUBE_GIVE_UP_AFTER)
+                {
+                    let frame_iter = FrameIterator::Video(decoder);
+                    let fps = frame_iter.source_fps();
+                    return Ok(MediaData {
+                        frame_iter,
+                        fps,
+                        audio_path: Some(Either::Right(audio)),
+                    });
                 }
                 // Fall back to full download
                 let video = youtube::download_video(path.as_str(), browser.as_deref())?;
@@ -521,6 +521,81 @@ fn open_video(path: &Path) -> Result<FrameIterator, MyError> {
         .ok_or_else(|| MyError::Application(ERROR_OPENING_VIDEO.to_string()))?;
     let decoder = VideoDecoder::open(path_str)?;
     Ok(FrameIterator::Video(decoder))
+}
+
+/// How long to keep trying for YouTube URLs that work before downloading.
+const YOUTUBE_GIVE_UP_AFTER: Duration = Duration::from_secs(15);
+
+/// Opens a YouTube video for streaming. Returns its decoder and the URL of its
+/// audio, or `None` if it can't be streamed and has to be downloaded.
+///
+/// YouTube answers some of the URLs it hands out with 403 Forbidden: some only
+/// for the first few seconds, others for good. Giving up on a 403 means
+/// downloading the whole video, minutes on a long one. So after a 403 this asks
+/// `get_urls` for another pair (which takes yt-dlp a few seconds), and tries that
+/// and then the refused ones again, until `give_up_after` has passed. A pair that
+/// fails in any other way is dropped; when no refused pair is left, there is
+/// nothing to wait for.
+fn open_youtube_stream(
+    mut get_urls: impl FnMut() -> Option<youtube::StreamUrls>,
+    give_up_after: Duration,
+) -> Option<(VideoDecoder, String)> {
+    const MAX_PAIRS: usize = 5;
+    const RETRY_EVERY: Duration = Duration::from_millis(500);
+    // Newest first.
+    let mut pairs = vec![get_urls()?];
+    let mut asked = 1;
+    let started = Instant::now();
+    loop {
+        let mut refused = Vec::new();
+        for (i, urls) in pairs.into_iter().enumerate() {
+            // However late it is, the newest pair gets its chance.
+            if i > 0 && started.elapsed() > give_up_after {
+                return None;
+            }
+            match open_pair(&urls) {
+                Ok(opened) => return Some(opened),
+                Err(OpenError::Forbidden) => refused.push(urls),
+                Err(OpenError::Other(_)) => {}
+            }
+        }
+        if refused.is_empty() || started.elapsed() > give_up_after {
+            return None;
+        }
+        pairs = refused;
+        let new_pair = if asked < MAX_PAIRS { get_urls() } else { None };
+        asked += 1;
+        match new_pair {
+            Some(urls) => pairs.insert(0, urls),
+            None => std::thread::sleep(RETRY_EVERY),
+        }
+    }
+}
+
+/// Opens the video of a pair of URLs, if its audio can be played as well: MPV
+/// stays silent on a URL it can't open, and without audio the playback clock
+/// never moves, so the picture would freeze.
+fn open_pair(urls: &youtube::StreamUrls) -> Result<(VideoDecoder, String), OpenError> {
+    // Separate audio track when the format isn't muxed; otherwise MPV plays the
+    // audio of the same stream.
+    let audio = urls.audio.as_ref().unwrap_or(&urls.video);
+    check_served(audio)?;
+    Ok((VideoDecoder::try_open(&urls.video)?, audio.clone()))
+}
+
+/// Checks that the server answers a normal (open-ended) request for this URL,
+/// as MPV will make. Only the headers are read.
+fn check_served(url: &str) -> Result<(), OpenError> {
+    let other = |e: reqwest::Error| OpenError::Other(MyError::Application(e.to_string()));
+    let response = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .and_then(|client| client.get(url).header("Range", "bytes=0-").send())
+        .map_err(other)?;
+    if response.status() == reqwest::StatusCode::FORBIDDEN {
+        return Err(OpenError::Forbidden);
+    }
+    response.error_for_status().map(|_| ()).map_err(other)
 }
 
 /// Opens a video from a URL string (HTTP/HTTPS) using ffmpeg's native URL support.
@@ -780,5 +855,155 @@ mod tests {
         // Image without content (consumed) is at end
         let frame_iter = FrameIterator::Image(None);
         assert!(frame_iter.is_at_end());
+    }
+
+    /// Serves the decoder's test video on localhost and returns its base URL.
+    /// `/ok/..` serves it, `/refused/..` always answers 403, `/later/..` answers
+    /// 403 to the first four requests, and `/missing/..` answers 404.
+    fn serve_test_video() -> String {
+        use std::io::{BufRead, BufReader};
+        use std::sync::{Arc, Mutex};
+
+        let file = video_decoder::tests::create_test_video();
+        let video = Arc::new(std::fs::read(file.path()).unwrap());
+        let later = Arc::new(Mutex::new(0));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (video, later) = (video.clone(), later.clone());
+                std::thread::spawn(move || {
+                    let mut lines = BufReader::new(&stream).lines().map_while(Result::ok);
+                    let request = lines.next().unwrap_or_default();
+                    let mut from = 0;
+                    for line in lines.take_while(|l| !l.is_empty()) {
+                        if let Some(range) = line.to_lowercase().strip_prefix("range: bytes=") {
+                            from = range.split('-').next().unwrap().parse().unwrap_or(0);
+                        }
+                    }
+                    let served = if request.starts_with("GET /later/") {
+                        let mut requests = later.lock().unwrap();
+                        *requests += 1;
+                        *requests > 4
+                    } else {
+                        request.starts_with("GET /ok/")
+                    };
+                    let mut out = &stream;
+                    let _ = if served {
+                        let body = &video[from.min(video.len())..];
+                        write!(
+                            out,
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\n\
+                             Content-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\n\
+                             Connection: close\r\n\r\n",
+                            from,
+                            video.len() - 1,
+                            video.len(),
+                            body.len()
+                        )
+                        .and_then(|_| out.write_all(body))
+                    } else {
+                        let status = if request.starts_with("GET /missing/") {
+                            "404 Not Found"
+                        } else {
+                            "403 Forbidden"
+                        };
+                        write!(
+                            out,
+                            "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    };
+                });
+            }
+        });
+        base
+    }
+
+    /// Runs `open_youtube_stream` on (video, audio) paths handed out in turn, and
+    /// nothing after that. Returns the audio path it chose and how many times it
+    /// asked for URLs.
+    fn open_from(pairs: &[(&str, &str)], give_up_after: Duration) -> (Option<String>, usize) {
+        let base = serve_test_video();
+        let mut asked = 0;
+        let get_urls = || {
+            asked += 1;
+            let (video, audio) = pairs.get(asked - 1)?;
+            Some(youtube::StreamUrls {
+                video: format!("{base}/{video}"),
+                audio: Some(format!("{base}/{audio}")),
+            })
+        };
+        let opened = open_youtube_stream(get_urls, give_up_after);
+        (
+            opened.map(|(_, audio)| audio.replace(&format!("{base}/"), "")),
+            asked,
+        )
+    }
+
+    const PLENTY: Duration = Duration::from_secs(30);
+
+    #[test]
+    fn test_youtube_stream_opens_the_first_good_pair() {
+        assert_eq!(
+            open_from(&[("ok/v", "ok/a")], PLENTY),
+            (Some("ok/a".into()), 1)
+        );
+    }
+
+    #[test]
+    fn test_youtube_stream_replaces_refused_urls() {
+        // Refused audio, then refused video, then a good pair.
+        let pairs = [
+            ("ok/v1", "refused/a1"),
+            ("refused/v2", "ok/a2"),
+            ("ok/v3", "ok/a3"),
+        ];
+        assert_eq!(open_from(&pairs, PLENTY), (Some("ok/a3".into()), 3));
+    }
+
+    #[test]
+    fn test_youtube_stream_waits_for_urls_that_start_working() {
+        // The other pairs are refused for good or broken, and then yt-dlp has no
+        // more: it keeps trying the first pair, which starts working.
+        let pairs = [
+            ("ok/v1", "later/a1"),
+            ("ok/v2", "refused/a2"),
+            ("missing/v3", "ok/a3"),
+        ];
+        assert_eq!(open_from(&pairs, PLENTY).0, Some("later/a1".into()));
+        assert_eq!(open_from(&pairs[..1], PLENTY).0, Some("later/a1".into()));
+    }
+
+    #[test]
+    fn test_youtube_stream_gives_up() {
+        // Refused for good: when the time is up.
+        let refused = [("refused/v", "ok/a"); 20];
+        let (opened, asked) = open_from(&refused, Duration::from_millis(700));
+        assert_eq!(opened, None);
+        assert!(asked <= 5, "{asked}");
+        // Any other error, in the video or in the audio: at once.
+        assert_eq!(open_from(&[("missing/v", "ok/a")], PLENTY), (None, 1));
+        assert_eq!(open_from(&[("ok/v", "missing/a")], PLENTY), (None, 1));
+        // No URLs at all: at once.
+        assert_eq!(open_from(&[], PLENTY), (None, 1));
+    }
+
+    #[test]
+    fn test_youtube_stream_out_of_time_still_tries_the_newest_pair() {
+        let pairs = [("ok/v1", "refused/a1"), ("ok/v2", "ok/a2")];
+        let base = serve_test_video();
+        let mut asked = 0;
+        let get_urls = || {
+            asked += 1;
+            if asked == 2 {
+                std::thread::sleep(Duration::from_millis(400)); // a slow yt-dlp
+            }
+            let (video, audio) = pairs[asked - 1];
+            Some(youtube::StreamUrls {
+                video: format!("{base}/{video}"),
+                audio: Some(format!("{base}/{audio}")),
+            })
+        };
+        assert!(open_youtube_stream(get_urls, Duration::from_millis(300)).is_some());
     }
 }

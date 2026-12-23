@@ -690,7 +690,7 @@ impl Runner {
     /// Moves the audio clock to the video's current position.
     ///
     /// Audio is the master clock, but it can't always be followed: seeking a
-    /// network stream lands on a keyframe rather than an exact frame, and a
+    /// slow network stream can stop short of the target, and a
     /// rate-limited source can't be decoded faster than realtime, so a video
     /// that falls behind can never catch up by skipping. In both cases the
     /// audio is moved to the video instead. Rate-limited so repeated calls
