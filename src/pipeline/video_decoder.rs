@@ -50,13 +50,28 @@ pub fn is_stream_url(path: &str) -> bool {
     STREAM_SCHEMES.iter().any(|scheme| path.starts_with(scheme))
 }
 
+/// What a scaler was built for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ScalerKey {
+    format: Pixel,
+    src: (u32, u32),
+    dst: (u32, u32),
+    smooth: bool,
+}
+
 /// An FFmpeg-based video decoder providing frame iteration, seeking, and position tracking.
 #[allow(dead_code)]
 pub struct VideoDecoder {
     input_ctx: ffmpeg::format::context::Input,
     video_stream_index: usize,
     decoder: ffmpeg::decoder::Video,
-    scaler: ScalingContext,
+    /// Converts decoded frames to RGB at `output_size`, built on first use and
+    /// rebuilt when the source format or the output size changes.
+    scaler: Option<(ScalerKey, ScalingContext)>,
+    /// Bicubic (sharper) scaling instead of area averaging / bilinear.
+    smooth: bool,
+    /// Size frames are converted to. `None`: the source size.
+    output_size: Option<(u32, u32)>,
     /// Total number of frames (estimated from stream metadata, may be 0 if unknown).
     total_frames: i64,
     /// Stream time base as a rational number (for timestamp conversion).
@@ -144,13 +159,21 @@ impl VideoDecoder {
             }
         };
 
+        // Build the converter for the source size now, so a format FFmpeg
+        // can't convert is reported here rather than ending playback silently.
+        let key = ScalerKey {
+            format: decoder.format(),
+            src: (decoder.width(), decoder.height()),
+            dst: (decoder.width(), decoder.height()),
+            smooth: false,
+        };
         let scaler = ScalingContext::get(
-            decoder.format(),
-            decoder.width(),
-            decoder.height(),
+            key.format,
+            key.src.0,
+            key.src.1,
             Pixel::RGB24,
-            decoder.width(),
-            decoder.height(),
+            key.dst.0,
+            key.dst.1,
             Flags::BILINEAR,
         )
         .map_err(|e| {
@@ -164,7 +187,9 @@ impl VideoDecoder {
             input_ctx,
             video_stream_index,
             decoder,
-            scaler,
+            scaler: Some((key, scaler)),
+            smooth: false,
+            output_size: None,
             total_frames,
             time_base,
             stream_duration,
@@ -209,8 +234,27 @@ impl VideoDecoder {
         None
     }
 
+    /// Sets the size frames are converted to. Scaling inside the color
+    /// conversion is far cheaper than converting at the source size and
+    /// shrinking afterwards: a 1080p frame is ~6 MB of RGB, the terminal
+    /// needs a few hundred KB.
+    ///
+    /// `smooth` scales with a bicubic filter, like `--smooth` does for images.
+    pub fn set_output_size(&mut self, width: u32, height: u32, smooth: bool) {
+        if width > 0 && height > 0 {
+            self.output_size = Some((width, height));
+        }
+        self.smooth = smooth;
+    }
+
     /// Decodes and returns the next frame as a `DynamicImage`.
     pub fn next_frame(&mut self) -> Option<DynamicImage> {
+        let decoded = self.next_decoded()?;
+        self.convert(&decoded)
+    }
+
+    /// Decodes the next frame without converting it.
+    fn next_decoded(&mut self) -> Option<FfmpegFrame> {
         if self.eof {
             return None;
         }
@@ -249,9 +293,40 @@ impl VideoDecoder {
         }
     }
 
-    /// Receive a decoded frame from the decoder and convert to DynamicImage.
+    /// Converts a decoded frame to RGB at the output size.
+    fn convert(&mut self, decoded: &FfmpegFrame) -> Option<DynamicImage> {
+        let (src_w, src_h) = (decoded.width(), decoded.height());
+        let (dst_w, dst_h) = self.output_size.unwrap_or((src_w, src_h));
+        let key = ScalerKey {
+            format: decoded.format(),
+            src: (src_w, src_h),
+            dst: (dst_w, dst_h),
+            smooth: self.smooth,
+        };
+        if self.scaler.as_ref().is_none_or(|(k, _)| *k != key) {
+            // Area averaging when shrinking: every source pixel counts, so
+            // fine detail doesn't shimmer the way it does when sampling.
+            let flags = if key.smooth {
+                Flags::BICUBIC
+            } else if dst_w < src_w || dst_h < src_h {
+                Flags::AREA
+            } else {
+                Flags::BILINEAR
+            };
+            let scaler =
+                ScalingContext::get(key.format, src_w, src_h, Pixel::RGB24, dst_w, dst_h, flags)
+                    .ok()?;
+            self.scaler = Some((key, scaler));
+        }
+        let (_, scaler) = self.scaler.as_mut()?;
+        let mut rgb_frame = FfmpegFrame::empty();
+        scaler.run(decoded, &mut rgb_frame).ok()?;
+        frame_to_image(&rgb_frame)
+    }
+
+    /// Receives a decoded frame from the decoder.
     /// Updates `current_frame` from PTS for accurate position tracking after seeks.
-    fn receive_frame(&mut self) -> Option<DynamicImage> {
+    fn receive_frame(&mut self) -> Option<FfmpegFrame> {
         let mut decoded = FfmpegFrame::empty();
         if self.decoder.receive_frame(&mut decoded).is_ok() {
             // Update position from PTS (accurate after seeks)
@@ -265,9 +340,7 @@ impl VideoDecoder {
             } else {
                 self.current_frame += 1;
             }
-            let mut rgb_frame = FfmpegFrame::empty();
-            self.scaler.run(&decoded, &mut rgb_frame).ok()?;
-            frame_to_image(&rgb_frame)
+            Some(decoded)
         } else {
             None
         }
@@ -292,7 +365,8 @@ impl VideoDecoder {
     /// Skips `n` frames by decoding (and discarding) them.
     pub fn skip_frames(&mut self, n: usize) {
         for _ in 0..n {
-            if self.next_frame().is_none() {
+            // Skipped frames are never shown: don't convert them.
+            if self.next_decoded().is_none() {
                 break;
             }
         }
@@ -615,6 +689,38 @@ mod tests {
         assert!(!decoder.is_at_end());
         let frame = decoder.next_frame();
         assert!(frame.is_some());
+    }
+
+    #[test]
+    fn test_open_builds_scaler() {
+        let tmp = create_test_video();
+        let decoder = VideoDecoder::open(tmp.path().to_str().unwrap()).unwrap();
+        assert!(decoder.scaler.is_some());
+    }
+
+    #[test]
+    fn test_set_output_size_scales_frames() {
+        let tmp = create_test_video();
+        let mut decoder = VideoDecoder::open(tmp.path().to_str().unwrap()).unwrap();
+        decoder.set_output_size(8, 4, false);
+        let frame = decoder.next_frame().unwrap();
+        assert_eq!((frame.width(), frame.height()), (8, 4));
+        // Still solid red after scaling.
+        let rgb = frame.to_rgb8();
+        let px = rgb.get_pixel(3, 2);
+        assert!(px[0] > 200 && px[1] < 50 && px[2] < 50);
+    }
+
+    #[test]
+    fn test_set_output_size_smooth_rebuilds_scaler() {
+        let tmp = create_test_video();
+        let mut decoder = VideoDecoder::open(tmp.path().to_str().unwrap()).unwrap();
+        decoder.set_output_size(8, 8, true);
+        let frame = decoder.next_frame().unwrap();
+        assert_eq!((frame.width(), frame.height()), (8, 8));
+        let (key, _) = decoder.scaler.as_ref().unwrap();
+        assert!(key.smooth);
+        assert_eq!(key.dst, (8, 8));
     }
 
     #[test]

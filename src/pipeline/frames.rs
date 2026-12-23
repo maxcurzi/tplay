@@ -204,6 +204,13 @@ impl FrameIterator {
         }
     }
 
+    /// Asks a video to decode straight to this size (images are resized later).
+    pub fn set_output_size(&mut self, width: u32, height: u32, smooth: bool) {
+        if let FrameIterator::Video(video) = self {
+            video.set_output_size(width, height, smooth);
+        }
+    }
+
     /// Returns whether the source is a network stream.
     pub fn is_streaming(&self) -> bool {
         matches!(self, FrameIterator::Video(video) if video.is_streaming())

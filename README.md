@@ -274,7 +274,7 @@ tplay rtmp://live.server.com/app/stream_key
 ```
 
 # Playback commands
-- `0-9` - change character map
+- `0-9` - change character map (`3`, `4`, `5`: full-block, half-block and sextant color modes, one, two and six pixels per character)
 - `space` - toggle pause/unpause
 - `g` - toggle grayscale/color
 - `m` - toggle mute/unmute

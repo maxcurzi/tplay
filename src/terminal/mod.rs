@@ -2,7 +2,7 @@
 //! the terminal and handling user input events such as pausing/continuing,
 //! resizing, and changing character maps.
 use crate::{
-    StringInfo,
+    StringInfo, TimedFrame,
     common::{errors::*, sync::PlaybackClock},
     msg::broker::Control as MediaControl,
     subtitle::SubtitleManager,
@@ -57,7 +57,7 @@ pub struct Terminal {
     /// The current playback state of the Terminal.
     state: State,
     /// The channel for receiving the processed frames from the media processing thread.
-    rx_buffer: Receiver<Option<StringInfo>>,
+    rx_buffer: Receiver<Option<TimedFrame>>,
     /// The channel for sending control events to the media processing thread.
     tx_control: Sender<MediaControl>,
     /// Whether to use grayscale colors.
@@ -70,6 +70,16 @@ pub struct Terminal {
     playback_clock: Option<Arc<PlaybackClock>>,
     /// Previous frame's RGB data for delta rendering (only redraw changed cells)
     prev_rgb: Vec<u8>,
+    /// When the frame being drawn should appear.
+    due: Option<std::time::Instant>,
+    /// How long writes take (s, smoothed).
+    write_time: f64,
+    /// Glyph shown in each cell, for two-color delta rendering.
+    prev_chars: Vec<char>,
+    /// Scratch: the frame's glyphs, reused between frames.
+    cells: Vec<char>,
+    /// Output buffer, reused between frames.
+    out_buf: Vec<u8>,
 }
 
 impl Terminal {
@@ -87,7 +97,7 @@ impl Terminal {
     pub fn new(
         title: String,
         use_grayscale: bool,
-        rx_buffer: Receiver<Option<StringInfo>>,
+        rx_buffer: Receiver<Option<TimedFrame>>,
         tx_control: Sender<MediaControl>,
         subtitle_text: Option<Arc<RwLock<String>>>,
         local_subtitles: Option<SubtitleManager>,
@@ -108,6 +118,11 @@ impl Terminal {
             local_subtitles,
             playback_clock,
             prev_rgb: Vec::new(),
+            due: None,
+            write_time: 0.0,
+            prev_chars: Vec::new(),
+            cells: Vec::new(),
+            out_buf: Vec::new(),
         }
     }
 
@@ -134,24 +149,26 @@ impl Terminal {
         // Begin drawing and event loop
         while self.state != State::Stopped {
             // Poll and handle events
-            if event::poll(Duration::from_millis(0))? {
+            if event::poll(Duration::ZERO)? {
                 let ev = event::read()?;
                 self.handle_event(ev)?;
             }
 
-            // Fetch next frame or detect pipeline shutdown.
-            match self.rx_buffer.try_recv() {
-                Ok(Some(s)) => {
+            // Wait briefly for the next frame (returns as soon as one arrives)
+            // instead of spinning a core at 100%.
+            match self.rx_buffer.recv_timeout(Duration::from_millis(4)) {
+                Ok(Some((s, due))) => {
+                    self.due = due;
                     self.draw(&s)?;
                     self.draw_subtitle()?;
                 }
                 Ok(None) => {
                     // Pipeline heartbeat: nothing to draw.
                 }
-                Err(crossbeam_channel::TryRecvError::Empty) => {
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                     // No frame available right now.
                 }
-                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                     // Producer dropped: exit gracefully.
                     self.state = State::Stopped;
                 }
@@ -221,8 +238,9 @@ impl Terminal {
         let is_halfblock = char_count > 0 && rgb_data.len() == char_count * 6;
 
         if is_halfblock {
-            return self.draw_halfblock(string, rgb_data);
+            return self.draw_two_color(string, rgb_data);
         }
+        self.wait_until_due();
 
         let can_delta = self.prev_rgb.len() == rgb_data.len() && !rgb_data.is_empty();
 
@@ -269,14 +287,18 @@ impl Terminal {
                 if use_color {
                     buf.push_str("\x1b[0m");
                 }
-                let mut out = stdout();
+                let mut out = stdout().lock();
+                out.write_all(SYNC_BEGIN)?;
                 out.write_all(buf.as_bytes())?;
+                out.write_all(SYNC_END)?;
                 out.flush()?;
             }
         } else if self.use_grayscale {
             // Full grayscale redraw (first frame or after invalidation)
             let mut out = stdout();
+            out.write_all(SYNC_BEGIN)?;
             execute!(out, MoveTo(0, 0), Print(string), MoveTo(0, 0))?;
+            out.write_all(SYNC_END)?;
             out.flush()?;
         } else {
             // Full color redraw with adjacent-color dedup
@@ -298,7 +320,9 @@ impl Terminal {
             }
             colored_string.push_str("\x1b[0m");
             let mut out = stdout();
+            out.write_all(SYNC_BEGIN)?;
             execute!(out, MoveTo(0, 0), Print(&colored_string), MoveTo(0, 0))?;
+            out.write_all(SYNC_END)?;
             out.flush()?;
         }
 
@@ -309,109 +333,129 @@ impl Terminal {
         Ok(())
     }
 
-    /// Draws a half-block frame with foreground + background colors per cell.
+    /// Draws a frame of two-color cells (half blocks or sextants): each cell is
+    /// a glyph with a foreground and a background color.
     /// RGB data format: 6 bytes per cell (fg_r, fg_g, fg_b, bg_r, bg_g, bg_b).
-    fn draw_halfblock(&mut self, string: &str, rgb_data: &[u8]) -> IOResult<()> {
-        use std::fmt::Write;
-
-        let term_w = self.terminal_width as usize;
-        let can_delta = self.prev_rgb.len() == rgb_data.len() && !rgb_data.is_empty();
-
-        if can_delta {
-            // Delta render for half-block — mirrors the original delta renderer's
-            // cursor_at pattern for proven performance characteristics
-            let mut buf = String::with_capacity(string.len() * 8);
-            let mut last_fg: Option<[u8; 3]> = None;
-            let mut last_bg: Option<[u8; 3]> = None;
-            let mut cursor_at: Option<usize> = None;
-
-            for (i, _c) in string
-                .chars()
-                .filter(|c| *c != '\r' && *c != '\n')
-                .enumerate()
-            {
-                let rgb_off = i * 6;
-                if rgb_off + 5 >= rgb_data.len() {
-                    break;
-                }
-
-                let fg = &rgb_data[rgb_off..rgb_off + 3];
-                let bg = &rgb_data[rgb_off + 3..rgb_off + 6];
-                let prev_fg = &self.prev_rgb[rgb_off..rgb_off + 3];
-                let prev_bg = &self.prev_rgb[rgb_off + 3..rgb_off + 6];
-
-                if fg == prev_fg && bg == prev_bg {
-                    continue;
-                }
-
-                // Position cursor if not already there, or at row boundary
-                if cursor_at != Some(i) || (term_w > 0 && i % term_w == 0) {
-                    let _ = write!(buf, "\x1b[{};{}H", i / term_w + 1, i % term_w + 1);
-                    last_fg = None;
-                    last_bg = None;
-                }
-
-                let fg_color = [fg[0], fg[1], fg[2]];
-                let bg_color = [bg[0], bg[1], bg[2]];
-
-                if last_fg != Some(fg_color) || last_bg != Some(bg_color) {
-                    let _ = write!(
-                        buf,
-                        "\x1b[38;2;{};{};{};48;2;{};{};{}m▀",
-                        fg[0], fg[1], fg[2], bg[0], bg[1], bg[2]
-                    );
-                    last_fg = Some(fg_color);
-                    last_bg = Some(bg_color);
-                } else {
-                    buf.push('▀');
-                }
-
-                cursor_at = Some(i + 1);
-            }
-
-            if !buf.is_empty() {
-                buf.push_str("\x1b[0m");
-                let mut out = stdout();
-                out.write_all(buf.as_bytes())?;
-                out.flush()?;
-            }
-        } else {
-            // Full redraw for half-block
-            let mut colored = String::with_capacity(string.len() * 30);
-            let mut cell_idx = 0;
-
-            for c in string.chars() {
-                if c == '\r' || c == '\n' {
-                    continue;
-                }
-
-                let rgb_off = cell_idx * 6;
-                if rgb_off + 5 >= rgb_data.len() {
-                    break;
-                }
-
-                let _ = write!(
-                    colored,
-                    "\x1b[38;2;{};{};{};48;2;{};{};{}m▀",
-                    rgb_data[rgb_off],
-                    rgb_data[rgb_off + 1],
-                    rgb_data[rgb_off + 2],
-                    rgb_data[rgb_off + 3],
-                    rgb_data[rgb_off + 4],
-                    rgb_data[rgb_off + 5]
-                );
-                cell_idx += 1;
-            }
-
-            colored.push_str("\x1b[0m");
-            let mut out = stdout();
-            execute!(out, MoveTo(0, 0), Print(&colored), MoveTo(0, 0))?;
-            out.flush()?;
+    ///
+    /// The terminal's parsing speed limits the frame rate (iTerm2 in
+    /// particular), so this sends as few bytes as it can: cells that barely
+    /// changed are left alone, a color close to the one in effect is reused,
+    /// only colors a glyph shows are compared and sent, and the cursor jumps
+    /// over unchanged runs with short relative moves.
+    fn draw_two_color(&mut self, string: &str, rgb_data: &[u8]) -> IOResult<()> {
+        self.cells.clear();
+        self.cells
+            .extend(string.chars().filter(|c| *c != '\r' && *c != '\n'));
+        let n = self.cells.len().min(rgb_data.len() / 6);
+        let full = self.prev_rgb.len() != n * 6 || self.prev_chars.len() != n;
+        if full {
+            self.prev_rgb.clear();
+            self.prev_rgb.resize(n * 6, 0);
+            self.prev_chars.clear();
+            self.prev_chars.resize(n, '\0');
         }
 
-        self.prev_rgb.clear();
-        self.prev_rgb.extend_from_slice(rgb_data);
+        let mut buf = std::mem::take(&mut self.out_buf);
+        buf.clear();
+        buf.extend_from_slice(SYNC_BEGIN);
+        let header = buf.len();
+        self.encode_cells(rgb_data, n, full, COLOR_TOLERANCE, &mut buf);
+
+        if buf.len() > header {
+            buf.extend_from_slice(b"\x1b[0m");
+            buf.extend_from_slice(SYNC_END);
+            // The frame is ready. The terminal shows it once it has read all
+            // of it, and that takes a while: start early by about as long as
+            // recent writes took, so it *finishes* arriving when it is due.
+            self.wait_until_due_minus(Duration::from_secs_f64(self.write_time));
+            let write_started = std::time::Instant::now();
+            let mut out = stdout().lock();
+            out.write_all(&buf)?;
+            out.flush()?;
+            drop(out);
+            let took = write_started.elapsed().as_secs_f64();
+            self.write_time = self.write_time * 0.8 + took * 0.2;
+        }
+        self.out_buf = buf;
         Ok(())
+    }
+
+    /// Appends the escape sequences for the cells that differ (by more than
+    /// `tol` per channel) from what the terminal shows, and records the new
+    /// state in `prev_rgb` / `prev_chars`.
+    fn encode_cells(&mut self, rgb_data: &[u8], n: usize, full: bool, tol: i16, buf: &mut Vec<u8>) {
+        let term_w = (self.terminal_width as usize).max(1);
+        // Where the cursor is (cell index), and the colors in effect.
+        let mut cursor: Option<usize> = None;
+        let mut cur_fg: Option<[u8; 3]> = None;
+        let mut cur_bg: Option<[u8; 3]> = None;
+
+        for i in 0..n {
+            let c = self.cells[i];
+            let off = i * 6;
+            let fg = [rgb_data[off], rgb_data[off + 1], rgb_data[off + 2]];
+            let bg = [rgb_data[off + 3], rgb_data[off + 4], rgb_data[off + 5]];
+            // A space shows only its background, a full block only its foreground.
+            let shows_fg = c != ' ';
+            let shows_bg = c != '█';
+
+            if !full && self.prev_chars[i] == c {
+                let p = &self.prev_rgb[off..off + 6];
+                let same_fg = !shows_fg || close(&fg, &p[0..3], tol);
+                let same_bg = !shows_bg || close(&bg, &p[3..6], tol);
+                if same_fg && same_bg {
+                    continue;
+                }
+            }
+
+            if cursor != Some(i) || i % term_w == 0 {
+                let (row, col) = (i / term_w, i % term_w);
+                match cursor {
+                    // Same row, not waiting to wrap: a short relative move.
+                    Some(p) if p < i && p / term_w == row && p % term_w != 0 => {
+                        push_cursor_forward(buf, i - p);
+                    }
+                    _ => push_cursor_to(buf, row + 1, col + 1),
+                }
+            }
+
+            let need_fg = shows_fg && !cur_fg.is_some_and(|f| close(&fg, &f, tol));
+            let need_bg = shows_bg && !cur_bg.is_some_and(|b| close(&bg, &b, tol));
+            if need_fg || need_bg {
+                push_sgr(buf, need_fg.then_some(&fg), need_bg.then_some(&bg));
+                if need_fg {
+                    cur_fg = Some(fg);
+                }
+                if need_bg {
+                    cur_bg = Some(bg);
+                }
+            }
+
+            let mut utf8 = [0u8; 4];
+            buf.extend_from_slice(c.encode_utf8(&mut utf8).as_bytes());
+            cursor = Some(i + 1);
+
+            // Remember what the terminal now shows in this cell.
+            self.prev_chars[i] = c;
+            self.prev_rgb[off..off + 3].copy_from_slice(&cur_fg.unwrap_or(fg));
+            self.prev_rgb[off + 3..off + 6].copy_from_slice(&cur_bg.unwrap_or(bg));
+        }
+    }
+
+    /// Sleeps until the current frame is due, if it is.
+    fn wait_until_due(&mut self) {
+        self.wait_until_due_minus(Duration::ZERO);
+    }
+
+    /// Sleeps until `lead` before the current frame is due.
+    fn wait_until_due_minus(&mut self, lead: Duration) {
+        if let Some(due) = self.due.take() {
+            let start = due.checked_sub(lead).unwrap_or(due);
+            let wait = start.saturating_duration_since(std::time::Instant::now());
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
+        }
     }
 
     fn draw_subtitle(&mut self) -> IOResult<()> {
@@ -812,4 +856,64 @@ impl Terminal {
             .send(control)
             .map_err(|e| MyError::Terminal(format!("{error}: {e:?}", error = ERROR_CHANNEL, e = e)))
     }
+}
+
+/// Start and end of a synchronized update (DEC mode 2026): the terminal shows
+/// the frame once it is complete, so it never tears. Terminals without it
+/// ignore the sequence.
+const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+const SYNC_END: &[u8] = b"\x1b[?2026l";
+
+/// How far each channel may drift before a cell or color counts as changed.
+/// Video noise changes nearly every cell a little every frame; ignoring
+/// changes this small cuts the bytes sent several times over with no visible
+/// difference.
+const COLOR_TOLERANCE: i16 = 4;
+
+fn close(a: &[u8], b: &[u8], tolerance: i16) -> bool {
+    (0..3).all(|c| (a[c] as i16 - b[c] as i16).abs() <= tolerance)
+}
+
+fn push_num(buf: &mut Vec<u8>, n: usize) {
+    if n >= 10 {
+        push_num(buf, n / 10);
+    }
+    buf.push(b'0' + (n % 10) as u8);
+}
+
+/// Cursor to (row, col), both 1-based.
+fn push_cursor_to(buf: &mut Vec<u8>, row: usize, col: usize) {
+    buf.extend_from_slice(b"\x1b[");
+    push_num(buf, row);
+    buf.push(b';');
+    push_num(buf, col);
+    buf.push(b'H');
+}
+
+fn push_cursor_forward(buf: &mut Vec<u8>, n: usize) {
+    buf.extend_from_slice(b"\x1b[");
+    if n > 1 {
+        push_num(buf, n);
+    }
+    buf.push(b'C');
+}
+
+/// One SGR sequence setting the given 24-bit foreground and/or background.
+fn push_sgr(buf: &mut Vec<u8>, fg: Option<&[u8; 3]>, bg: Option<&[u8; 3]>) {
+    buf.extend_from_slice(b"\x1b[");
+    let mut first = true;
+    for (code, color) in [(b"38;2;", fg), (b"48;2;", bg)] {
+        let Some(color) = color else { continue };
+        if !first {
+            buf.push(b';');
+        }
+        first = false;
+        buf.extend_from_slice(code);
+        push_num(buf, color[0] as usize);
+        buf.push(b';');
+        push_num(buf, color[1] as usize);
+        buf.push(b';');
+        push_num(buf, color[2] as usize);
+    }
+    buf.push(b'm');
 }
