@@ -44,6 +44,11 @@ impl MpvAudioPlayer {
 
         mpv.set_property("keep-open", "yes")
             .map_err(|err| MyError::Audio(format!("Failed to set keep-open: {:?}", err)))?;
+        // mpv only plays the sound, but on a network stream it would read
+        // (and download) up to an hour ahead, video included, and take the
+        // bandwidth the picture needs. A short buffer is plenty for sound.
+        let _ = mpv.set_property("cache-secs", 20);
+        let _ = mpv.set_property("demuxer-max-bytes", "64MiB");
         mpv.command("loadfile", &[input_path])
             .map_err(|err| MyError::Audio(format!("Failed to load audio file: {:?}", err)))?;
         mpv.set_property("pause", true)
