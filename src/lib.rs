@@ -509,7 +509,14 @@ impl Player {
     }
     /// Seeks to a fraction of the length (0.0 start, 1.0 end): for a scrub bar.
     pub fn seek_to_fraction(&self, fraction: f64) {
-        self.send(MediaControl::SeekPercent(fraction.clamp(0.0, 1.0)));
+        let fraction = fraction.clamp(0.0, 1.0);
+        // One position in seconds for both picture and sound: a percentage
+        // each of its own length (mpv's and the video stream's differ a
+        // little) put them seconds apart.
+        match self.status.duration() {
+            Some(d) => self.send(MediaControl::SeekAbsolute(d.as_secs_f64() * fraction)),
+            None => self.send(MediaControl::SeekPercent(fraction)),
+        }
     }
     /// Sets the volume in percent (100: the media's own level).
     pub fn set_volume(&self, percent: f64) {

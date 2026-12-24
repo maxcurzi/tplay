@@ -196,14 +196,16 @@ impl AudioPlayerControls for MpvAudioPlayer {
     fn seek(&mut self, seconds: f64) -> Result<(), MyError> {
         let seek_arg = format!("{}", seconds);
         self.mpv
-            .command("seek", &[&seek_arg, "relative"])
+            // Exact: mpv otherwise lands on a nearby keyframe, away from
+            // where the picture goes.
+            .command("seek", &[&seek_arg, "relative+exact"])
             .map_err(|err| MyError::Audio(format!("Seek failed: {:?}", err)))
     }
 
     fn seek_absolute(&mut self, seconds: f64) -> Result<(), MyError> {
         let seek_arg = format!("{}", seconds);
         self.mpv
-            .command("seek", &[&seek_arg, "absolute"])
+            .command("seek", &[&seek_arg, "absolute+exact"])
             .map_err(|err| MyError::Audio(format!("Seek absolute failed: {:?}", err)))
     }
 
@@ -211,7 +213,7 @@ impl AudioPlayerControls for MpvAudioPlayer {
         let percent = (pct * 100.0).clamp(0.0, 100.0);
         let seek_arg = format!("{}", percent);
         self.mpv
-            .command("seek", &[&seek_arg, "absolute-percent"])
+            .command("seek", &[&seek_arg, "absolute-percent+exact"])
             .map_err(|err| MyError::Audio(format!("Seek percent failed: {:?}", err)))
     }
 
