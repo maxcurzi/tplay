@@ -5,7 +5,7 @@
 //! functions to open and process media files, as well as downloading and opening YouTube videos.
 use crate::{
     audio::utils::has_audio,
-    common::{errors::*, utils::*},
+    common::{errors::*, sync::Cancel, utils::*},
     downloader::youtube,
     pipeline::video_decoder::{self, OpenError, VideoDecoder},
 };
@@ -281,16 +281,21 @@ impl FrameIterator {
 /// # Arguments
 ///
 /// * `path` - A reference to a path or a URL of the media file.
+/// * `cancel` - Gives up opening it when set.
 ///
 /// # Returns
 ///
 /// A `Result` containing a `FrameData` struct if the media file is successfully opened, or a
 /// `MyError` if an error occurs.
-pub fn open_media(path: String, browser: Option<String>) -> Result<MediaData, MyError> {
+pub fn open_media(
+    path: String,
+    browser: Option<String>,
+    cancel: &Cancel,
+) -> Result<MediaData, MyError> {
     // Check for streaming protocol URLs (RTSP, RTMP, SRT, UDP, etc.)
     // These go directly to FFmpeg without downloading or domain checks.
     if video_decoder::is_stream_url(&path) && !path.starts_with("http") {
-        let frame_iter = open_video_from_url(&path)?;
+        let frame_iter = open_video_from_url(&path, cancel)?;
         let fps = extract_fps(&path);
         let audio = if has_audio(&path).unwrap_or(false) {
             Some(Either::Right(path))
@@ -306,13 +311,15 @@ pub fn open_media(path: String, browser: Option<String>) -> Result<MediaData, My
 
     // Check if the path is a URL
     if let Ok(url) = Url::parse(path.as_str()) {
-        if let Some(domain) = url.domain() {
+        // (Not `domain`: that is `None` for an IP address.)
+        if let Some(domain) = url.host_str() {
             // handle YouTube domains specially
             if domain.ends_with("youtube.com") || domain.ends_with("youtu.be") {
                 // Try streaming first (avoids downloading the entire video)
                 let get_urls =
-                    || youtube::get_streaming_url(path.as_str(), browser.as_deref()).ok();
-                if let Some((decoder, audio)) = open_youtube_stream(get_urls, YOUTUBE_GIVE_UP_AFTER)
+                    || youtube::get_streaming_url(path.as_str(), browser.as_deref(), cancel).ok();
+                if let Some((decoder, audio)) =
+                    open_youtube_stream(get_urls, YOUTUBE_GIVE_UP_AFTER, cancel)
                 {
                     let frame_iter = FrameIterator::Video(decoder);
                     let fps = frame_iter.source_fps();
@@ -323,7 +330,7 @@ pub fn open_media(path: String, browser: Option<String>) -> Result<MediaData, My
                     });
                 }
                 // Fall back to full download
-                let video = youtube::download_video(path.as_str(), browser.as_deref())?;
+                let video = youtube::download_video(path.as_str(), browser.as_deref(), cancel)?;
                 let fps = extract_fps(video.as_os_str().to_str().unwrap_or(""));
                 let video_open = open_video(&video)?;
                 return Ok(MediaData {
@@ -359,7 +366,7 @@ pub fn open_media(path: String, browser: Option<String>) -> Result<MediaData, My
                 let is_streaming_manifest = matches!(ext, Some("m3u8") | Some("mpd"));
 
                 if !is_image {
-                    match open_video_from_url(&url_str) {
+                    match open_video_from_url(&url_str, cancel) {
                         Ok(frame_iter) => {
                             let fps = frame_iter.source_fps().or_else(|| extract_fps(&url_str));
                             let audio = if has_audio(&url_str).unwrap_or(false) {
@@ -373,7 +380,8 @@ pub fn open_media(path: String, browser: Option<String>) -> Result<MediaData, My
                                 audio_path: audio,
                             });
                         }
-                        Err(e) if is_streaming_manifest => return Err(e),
+                        // (Nor after a stop: that interrupts it, and nobody wants it.)
+                        Err(e) if is_streaming_manifest || cancel.is_cancelled() => return Err(e),
                         Err(_) => {} // fall through to download for regular files
                     }
                 }
@@ -381,7 +389,7 @@ pub fn open_media(path: String, browser: Option<String>) -> Result<MediaData, My
                 // Fall back to downloading the file
                 let tmp = tempdir()?;
                 let p = tmp.path().join(name);
-                download_url_to_file(p.as_path(), url)?;
+                download_url_to_file(p.as_path(), url, cancel)?;
                 open_media_from_path(p.as_os_str().to_str().unwrap_or(""), p.as_path())
             }
         } else {
@@ -468,29 +476,37 @@ fn open_media_from_path(path_str: &str, path: &Path) -> Result<MediaData, MyErro
 ///
 /// * `path` - A path to the file to be written
 /// * `url` - The url from which to download the file content
+/// * `cancel` - Gives up downloading when set.
 ///
 /// # Returns
 ///
 /// A `Result`
 /// `MyError` if an error occurs.
-fn download_url_to_file(path: &Path, url: Url) -> Result<(), MyError> {
-    let tmp_file = File::create(path)?;
-    let mut tmp_file = std::io::BufWriter::new(tmp_file);
-    tmp_file
-        .write_all(
-            reqwest::blocking::get(url)
-                .and_then(|resp| resp.bytes())
-                .map_err(|err| {
-                    MyError::Application(format!(
-                        "{error}: {err:?}",
-                        error = ERROR_DOWNLOADING_RESOURCE
-                    ))
-                })?
-                .as_ref(),
-        )
-        .map_err(|err| {
-            MyError::Application(format!("{error}: {err:?}", error = ERROR_OPENING_RESOURCE))
-        })
+fn download_url_to_file(path: &Path, url: Url, cancel: &Cancel) -> Result<(), MyError> {
+    let mut file = File::create(path)?;
+    // Some servers refuse clients that don't say what they are.
+    let mut response = reqwest::blocking::Client::builder()
+        .user_agent(concat!("tplay/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .and_then(|client| client.get(url).send())
+        .and_then(|response| response.error_for_status())
+        .map_err(|err| MyError::Application(format!("{ERROR_DOWNLOADING_RESOURCE}: {err}")))?;
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        if cancel.is_cancelled() {
+            return Err(MyError::Application("stopped".to_string()));
+        }
+        match response.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(n) => file.write_all(&chunk[..n])?,
+            Err(err) => {
+                return Err(MyError::Application(format!(
+                    "{error}: {err:?}",
+                    error = ERROR_DOWNLOADING_RESOURCE
+                )));
+            }
+        }
+    }
 }
 
 /// Opens the specified image file and returns a `FrameIterator`.
@@ -548,6 +564,7 @@ const YOUTUBE_GIVE_UP_AFTER: Duration = Duration::from_secs(15);
 fn open_youtube_stream(
     mut get_urls: impl FnMut() -> Option<youtube::StreamUrls>,
     give_up_after: Duration,
+    cancel: &Cancel,
 ) -> Option<(VideoDecoder, String)> {
     const MAX_PAIRS: usize = 5;
     const RETRY_EVERY: Duration = Duration::from_millis(500);
@@ -562,13 +579,13 @@ fn open_youtube_stream(
             if i > 0 && started.elapsed() > give_up_after {
                 return None;
             }
-            match open_pair(&urls) {
+            match open_pair(&urls, cancel) {
                 Ok(opened) => return Some(opened),
                 Err(OpenError::Forbidden) => refused.push(urls),
                 Err(OpenError::Other(_)) => {}
             }
         }
-        if refused.is_empty() || started.elapsed() > give_up_after {
+        if refused.is_empty() || started.elapsed() > give_up_after || cancel.is_cancelled() {
             return None;
         }
         pairs = refused;
@@ -584,12 +601,15 @@ fn open_youtube_stream(
 /// Opens the video of a pair of URLs, if its audio can be played as well: MPV
 /// stays silent on a URL it can't open, and without audio the playback clock
 /// never moves, so the picture would freeze.
-fn open_pair(urls: &youtube::StreamUrls) -> Result<(VideoDecoder, String), OpenError> {
+fn open_pair(
+    urls: &youtube::StreamUrls,
+    cancel: &Cancel,
+) -> Result<(VideoDecoder, String), OpenError> {
     // Separate audio track when the format isn't muxed; otherwise MPV plays the
     // audio of the same stream.
     let audio = urls.audio.as_ref().unwrap_or(&urls.video);
     check_served(audio)?;
-    Ok((VideoDecoder::try_open(&urls.video)?, audio.clone()))
+    Ok((VideoDecoder::try_open(&urls.video, cancel)?, audio.clone()))
 }
 
 /// Checks that the server answers a normal (open-ended) request for this URL,
@@ -608,8 +628,8 @@ fn check_served(url: &str) -> Result<(), OpenError> {
 }
 
 /// Opens a video from a URL string (HTTP/HTTPS) using ffmpeg's native URL support.
-fn open_video_from_url(url: &str) -> Result<FrameIterator, MyError> {
-    let decoder = VideoDecoder::open(url)?;
+fn open_video_from_url(url: &str, cancel: &Cancel) -> Result<FrameIterator, MyError> {
+    let decoder = VideoDecoder::open_cancellable(url, cancel)?;
     Ok(FrameIterator::Video(decoder))
 }
 
@@ -942,7 +962,7 @@ mod tests {
                 audio: Some(format!("{base}/{audio}")),
             })
         };
-        let opened = open_youtube_stream(get_urls, give_up_after);
+        let opened = open_youtube_stream(get_urls, give_up_after, &Cancel::default());
         (
             opened.map(|(_, audio)| audio.replace(&format!("{base}/"), "")),
             asked,
@@ -950,6 +970,24 @@ mod tests {
     }
 
     const PLENTY: Duration = Duration::from_secs(30);
+
+    #[test]
+    fn test_download_reports_what_the_server_said() {
+        let base = serve_test_video();
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("file");
+        let get = |what: &str, cancel: &Cancel| {
+            let url = Url::parse(&format!("{base}/{what}")).unwrap();
+            download_url_to_file(&path, url, cancel).map_err(|e| e.to_string())
+        };
+        get("ok/file", &Cancel::default()).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > 0);
+        let error = get("refused/file", &Cancel::default()).unwrap_err();
+        assert!(error.contains("403"), "{error}");
+        let stopped = Cancel::default();
+        stopped.cancel();
+        assert!(get("ok/file", &stopped).is_err());
+    }
 
     #[test]
     fn test_youtube_stream_opens_the_first_good_pair() {
@@ -1013,6 +1051,8 @@ mod tests {
                 audio: Some(format!("{base}/{audio}")),
             })
         };
-        assert!(open_youtube_stream(get_urls, Duration::from_millis(300)).is_some());
+        assert!(
+            open_youtube_stream(get_urls, Duration::from_millis(300), &Cancel::default()).is_some()
+        );
     }
 }

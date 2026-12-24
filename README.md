@@ -9,7 +9,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Aur](https://img.shields.io/aur/version/tplay-git)](https://aur.archlinux.org/packages/tplay-git)
 
-View images, videos (files or YouTube links), webcam, etc directly in the terminal as ASCII. All images you see [below](#features) are just made by characters on the terminal command line, drawn really fast.
+View images, videos (files or YouTube links), webcam, etc directly in the terminal, as ASCII art or as colored blocks that come close to real video. All images you see [below](#features) are just made by characters on the terminal command line, drawn really fast.
 
 <details>
   <summary><b>Table of Contents</b></summary>
@@ -39,9 +39,10 @@ View images, videos (files or YouTube links), webcam, etc directly in the termin
   - [Feature flags](#feature-flags)
 - [Usage](#usage)
 - [Playback commands](#playback-commands)
-- [Use as a library](#use-as-a-library)
+  - [Picture modes](#picture-modes)
 - [Playback Speed Control](#playback-speed-control)
 - [Subtitle Support](#subtitle-support)
+- [Use as a library](#use-as-a-library)
 - [Known Issues](#known-issues)
 - [Alternatives](#alternatives)
 - [Contributing](#contributing)
@@ -62,12 +63,14 @@ This crate is still in early development, but it already has a lot of features. 
 - [x] Supports images/gifs/videos/webcam, **YouTube** links, and **streaming protocols** (RTSP, RTMP, SRT, UDP, TCP, RTP, MMS, HLS)
 - [x] Any resolution, aspect ratio, and framerate
 - [x] Use any character set as supported by your terminal
+- [x] Color blocks with up to six pixels per character ([picture modes](#picture-modes))
 - [x] Handy pause/unpause and char map selection [controls](#playback-commands)
 - [x] RGB Colors (on terminals that support RGB colors)
 - [x] Play sounds
 - [x] Spark joy
-- [x] Full media controls (forward, backwards, etc)
+- [x] Full media controls (forward, backwards, speed, volume, etc)
 - [x] Subtitles
+- [x] Play inside your own program ([library](#use-as-a-library))
 - [ ] Replace a fully-fledged media player
 
 ## RGB Colors
@@ -89,14 +92,14 @@ This crate is still in early development, but it already has a lot of features. 
 These instructions will get you a copy of the project up and running on your local machine for development and testing purposes.
 
 # Prerequisites
-Being a Rust crate, you will need to have Rust installed on your system. You can find the installation instructions [here](https://www.rust-lang.org/tools/install).
+Being a Rust crate, you will need to have Rust 1.88 or later installed on your system. You can find the installation instructions [here](https://www.rust-lang.org/tools/install).
 
 The following dependencies are also required:
-- [FFmpeg](https://ffmpeg.org/download.html) (development libraries) — Tested with FFmpeg 6.1 and 7.1 (Linux) and 9.x (macOS/Homebrew). YouTube videos play without stalling in fast-motion scenes with FFmpeg 8.1 or later; older versions play them, but YouTube's throttling can pause playback in places
-- [libmpv-dev](https://mpv.io/installation/) (development libraries for audio playback and subtitles)
-- Optional dependency for YouTube playback support: [yt-dlp](https://github.com/yt-dlp/yt-dlp/wiki/installation)
+- [FFmpeg](https://ffmpeg.org/download.html) (development libraries) — Tested with FFmpeg 6.1, 7.1 and 8.x (Linux) and 9.x (macOS/Homebrew, Windows/MSYS2). YouTube videos play without stalling in fast-motion scenes with FFmpeg 8.1 or later; older versions play them, but YouTube's throttling can pause playback in places
+- [libmpv](https://mpv.io/installation/) 0.35 or later (development libraries for audio playback)
+- Optional dependency for YouTube playback support: [yt-dlp](https://github.com/yt-dlp/yt-dlp/wiki/installation). Keep it up to date: YouTube changes often, and an old version stops working
 
-They can be simply installed on Linux with your package manager. See [below](#prerequisites-installation-on-linux) for more details.
+They can all be installed with a package manager; see below for Ubuntu, macOS and Windows.
 
 ## Prerequisites Installation on Ubuntu Linux
 If you're on Linux (Ubuntu), you can install all dependencies with your package manager. First install Rust:
@@ -109,7 +112,14 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 Then install `tplay`'s prerequisite dependencies:
 
 ```bash
-sudo apt install libssl-dev ffmpeg libavfilter-dev libavdevice-dev libavformat-dev libavcodec-dev libswscale-dev libasound2-dev yt-dlp libmpv-dev clang
+sudo apt install libssl-dev ffmpeg libavfilter-dev libavdevice-dev libavformat-dev libavcodec-dev libswscale-dev libasound2-dev libmpv-dev clang
+```
+
+For YouTube, install the current `yt-dlp` (Ubuntu's own package is usually too old for YouTube):
+
+```bash
+sudo curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp
+sudo chmod a+rx /usr/local/bin/yt-dlp
 ```
 
 ## Prerequisites Installation on macOS (Homebrew)
@@ -149,7 +159,41 @@ PKG_CONFIG_PATH="$(brew --prefix ffmpeg@7)/lib/pkgconfig:$PKG_CONFIG_PATH" cargo
 ```
 
 ## Prerequisites installation on Windows
-The crate can run on Windows and all prerequisites (ffmpeg) can be installed with vcpkg. However, the installation/setup process is lengthy and prone to errors. Performance is also very poor. Save yourself a headache: use WSL and follow the [Linux instructions](#prerequisites-installation-on-linux).
+[MSYS2](https://www.msys2.org) has everything ready-made (Rust, FFmpeg, mpv and yt-dlp), so nothing has to be compiled but `tplay` itself. Install it, open **MSYS2 UCRT64** from the Start menu, and run:
+
+```bash
+# 1) Update MSYS2 (if it closes the window, open it and run this again)
+pacman -Syu
+```
+
+```bash
+# 2) Install dependencies
+pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,rust,clang,pkgconf,ffmpeg,mpv,yt-dlp}
+```
+
+```bash
+# 3) Session-only settings for the FFmpeg bindings: where Clang is, and headers it can't handle
+export LIBCLANG_PATH="$(cygpath -m /ucrt64/bin)"
+export BINDGEN_EXTRA_CLANG_ARGS="-D__IMMINTRIN_H -D__X86INTRIN_H"
+```
+
+```bash
+# 4) Install / update
+cargo install tplay         # fresh install
+# or
+cargo install tplay --force # update existing
+```
+
+`tplay` needs the MSYS2 libraries when it runs. Add them, and Cargo's programs, to your `Path` once, in PowerShell:
+
+```powershell
+$dirs = "C:\msys64\ucrt64\bin;$HOME\.cargo\bin"
+[Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path", "User") + ";$dirs", "User")
+```
+
+Then open a new [Windows Terminal](https://learn.microsoft.com/windows/terminal/install) window and run `tplay <media>` there (not in the MSYS2 window).
+
+Using WSL with the [Linux instructions](#prerequisites-installation-on-ubuntu-linux) works as well.
 
 # Installation
 
@@ -163,7 +207,11 @@ paru -S tplay-git
 ```
 ### NixOS
 
-https://search.nixos.org/packages?channel=24.05&show=tplay&from=0&size=50&sort=relevance&type=packages&query=tplay
+`tplay` is in [nixpkgs](https://search.nixos.org/packages?channel=unstable&query=tplay):
+
+```bash
+nix-shell -p tplay
+```
 
 ### Other Distros
 
@@ -171,7 +219,7 @@ With your contribution and support it can be made available on other distros as 
 
 ### Install Using Cargo
 
-You can install the `tplay` command line tool by running the following command:
+With the [prerequisites](#prerequisites) in place, you can install the `tplay` command line tool by running the following command:
 
 ```bash
 # Install the tplay command line tool
@@ -202,14 +250,9 @@ cargo run --release -- <media> [options]
 ```
 
 ## Feature flags
-By default, the crate uses MPV (`libmpv-dev`) for audio playback and subtitles.
+By default, the crate uses MPV (`libmpv`) for audio playback.
 
-For MPV 0.34 instead of 0.35+:
-```bash
-cargo build --release --no-default-features --features mpv_0_34
-```
-
-Alternative rodio backend (no playback speed control or pitch preserving):
+Alternative rodio backend, which doesn't need MPV (changing the speed also changes the pitch, and it can't show subtitles of network streams):
 ```bash
 cargo build --release --no-default-features --features cli,rodio_audio
 ```
@@ -223,15 +266,16 @@ it out (see [Use as a library](#use-as-a-library)).
 | Argument | Description |
 |--------|-------------|
 | `media` | Name of the file or stream to be processed (required). |
-| `-f`, `--fps` | Forces a specific frame rate (--fps 23.976). |
-| `-c`, `--char-map` | Custom lookup character table to use for the output. |
+| `-f`, `--fps` | Forces a specific frame rate (`--fps 23.976`). |
+| `-c`, `--char-map` | Custom characters to draw with, from darkest to brightest. |
 | `-g`, `--gray` | Start in grayscale mode |
-| `-w`, `--w-mod` | Experimental width modifier for certain characters such as emojis (default: 1). Use a value of 2 if your char_map is composed of emojis. |
+| `-w`, `--w-mod` | Columns per character of `--char-map` (default: 1). Use a value of 2 if it is composed of emojis. |
 | `-a`, `--allow-frame-skip` | Experimental frame skip flag. Try to use it if the playback is too slow. |
-| `-n`, `--new-lines` | Experimental flag. Adds newline and carriage return `\n\r` at the end of each line (except the last). Terminals wrap around and don't need new lines, but if you want to copy-paste the text outside the terminal you may want them. The output would be a single long string otherwise. Uses more CPU. |
+| `-n`, `--new-lines` | No longer needed: text copied from the terminal has its line breaks with or without it. |
 | `-l`, `--loop-playback` | Loop video/gif forever (default: do not loop - play once) |
 | `-x`, `--auto-exit` | Exit automatically when the media ends (default: keep displaying the last frame) |
 | `-s`, `--stretch` | Stretch video to fill terminal (ignore aspect ratio) |
+| `--smooth` | Smoother scaling (bicubic) |
 | `-b`, `--browser` | Browser passed to yt-dlp `cookies-from-browser` for YouTube (default: `firefox`; use `none` to disable). Supported browsers are: brave, chrome, chromium, edge, firefox, opera, safari, vivaldi, whale |
 
 Substitute `tplay` with `cargo run --release --` if you plan to run from source.
@@ -259,7 +303,7 @@ tplay https://media.developer.dolby.com/Atmos/MP4/shattered-3Mb.mp4
 tplay https://www.youtube.com/watch?v=fShlVhCfHig --char-map " ░▒▓█"
 
 # Example: YouTube video, with different char maps (use w-mod to adjust width when using emoji-based char maps)
-tplay https://www.youtube.com/watch?v=FtutLA63Cp8 --char-map "🍎🍏❤️😊" --w-mod 2
+tplay https://www.youtube.com/watch?v=FtutLA63Cp8 --char-map "🌑🌒🌓🌔🌕" --w-mod 2
 
 # Example: webcam on Linux (YMMV on other OSes)
 tplay /dev/video0
@@ -278,19 +322,34 @@ tplay rtmp://live.server.com/app/stream_key
 ```
 
 # Playback commands
-- `0-9` - change character map (`3`, `4`, `5`: full-block, half-block and sextant color modes, one, two and six pixels per character; sextants need a terminal or font that has the Unicode sextant glyphs)
+- `0-9` - change the [picture mode](#picture-modes)
 - `space` - toggle pause/unpause
 - `g` - toggle grayscale/color
 - `m` - toggle mute/unmute
 - `←` / `→` - seek backward/forward 5 seconds
 - `↑` / `↓` - increase/decrease the audio volume
 - `j` / `l` - seek backward/forward 10 seconds
+- `Shift+1` to `Shift+9` - jump to 10% to 90% (US keyboard layout)
 - `[` / `]` - decrease/increase playback speed by 0.25x
 - `,` / `.` - decrease/increase playback speed by 0.1x (fine control)
 - `\` - reset playback speed to 1.0x
 - `c` - cycle through subtitle tracks
 - `C` (Shift+c) - toggle subtitles on/off
-- `q` - quit
+- `q`, `Esc` or `Ctrl+C` - quit
+
+## Picture modes
+| Key | Picture |
+|-----|---------|
+| `0` | The characters of `--char-map` (default: 92 ASCII characters) |
+| `1`, `2` | 10 or 67 ASCII characters |
+| `3` | Color blocks, one pixel per character |
+| `4` | Half blocks, two pixels per character |
+| `5` | Sextants, six pixels per character: the sharpest. Needs a terminal or font with the Unicode sextant glyphs (kitty, Ghostty, iTerm2, Alacritty and Windows Terminal have them) |
+| `6` | Shaded blocks (`░▒▓█`) |
+| `7`, `8` | Black and white, in blocks or in dots |
+| `9` | Braille patterns |
+
+The smaller the font, the finer the picture. In mode `5` and with small characters it comes close to real video.
 
 # Playback Speed Control
 Speed range: 0.5x to 2.0x with pitch-preserving audio.
@@ -298,12 +357,12 @@ Speed range: 0.5x to 2.0x with pitch-preserving audio.
 - `,` / `.` - 0.1x fine adjustments  
 - `\` - reset to 1.0x
 
-**Note:** Requires MPV backend (default). Rodio backend does not support speed control.
+**Note:** The pitch is preserved with the MPV backend (default). With the rodio backend it changes with the speed.
 
 # Subtitle Support
 Subtitles appear at the bottom of the terminal. Use `c` to cycle tracks and `Shift+C` to toggle visibility.
 
-**Note:** Requires MPV backend (default). Rodio backend does not support subtitles.
+**Note:** Subtitles of network streams require the MPV backend (default).
 
 # Use as a library
 tplay is also a Rust library, so a TUI can play media in part of its screen and drive it.
@@ -329,8 +388,7 @@ let status = player.status(); // state, position and duration, for a scrub bar
 The host owns the terminal and the keyboard: it draws everything outside the video's
 rectangle (holding `player.output_lock()` while it writes), declares popups drawn over the
 video with `set_overlays`, and calls `set_viewport` (then `redraw` after repainting) when its
-layout changes. The `tplay`
-command itself is such a host. See the crate docs and `examples/play.rs`, which draws a
+layout changes. The `tplay` command itself is such a host. See the crate docs and `examples/play.rs`, which draws a
 scrub bar and a help popup around the video:
 
 ```bash
@@ -339,7 +397,7 @@ cargo run --release --example play -- <file or URL>
 
 # Known Issues
 - Videos played through the Konsole terminal may have reduced performance. This is due to the way Konsole handles terminal output. If you experience this issue, try using a different terminal emulator. I recommend [Alacritty](https://alacritty.org/) for great performance.
-- Media playback is CPU-intensive. To improve performance, increase the font size, reduce the terminal window size, or run with the `-a` / `--allow-frame-skip` flag.
+- A very large picture (a small font in a big window) can be too much for some terminals, which then skip frames. To improve performance, increase the font size, reduce the terminal window size, or run with the `-a` / `--allow-frame-skip` flag.
 
 # Alternatives
 This is my ASCII media player: _there are many like it, but this one is mine._

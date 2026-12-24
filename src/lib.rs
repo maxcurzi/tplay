@@ -63,7 +63,7 @@ use std::thread;
 use subtitle::{SubtitleManager, extract_subtitles};
 use terminal::Terminal;
 
-use common::sync::{PlaybackClock, PlaybackStatus};
+use common::sync::{Cancel, PlaybackClock, PlaybackStatus};
 use crossbeam_channel::Sender;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -99,7 +99,7 @@ pub struct Options {
     /// Browser to read YouTube cookies from (`"firefox"`, `"chrome"`, ...),
     /// or `None` for none.
     pub browser: Option<String>,
-    /// Play at this frame rate instead of the media's own.
+    /// Play at this frame rate instead of the media's own (above 0).
     pub fps: Option<f64>,
     /// Start over when the media ends.
     pub loop_playback: bool,
@@ -111,11 +111,13 @@ pub struct Options {
     pub start_at: Option<f64>,
     /// Start in grayscale.
     pub gray: bool,
-    /// Width modifier (2 for char maps of double-width characters such as emoji).
+    /// Columns per character of [`Options::char_map`] (2 for double-width
+    /// characters such as emoji).
     pub w_mod: u32,
     /// Skip frames to keep up when processing falls behind.
     pub allow_frame_skip: bool,
-    /// Put newlines in the output (for copying it).
+    /// No longer makes a difference: rows are drawn one by one, so copied text has
+    /// its line breaks anyway.
     pub new_lines: bool,
     /// Return when the media ends, instead of waiting for the viewer to quit.
     pub auto_exit: bool,
@@ -147,6 +149,36 @@ impl Default for Options {
 
 use std::sync::Barrier;
 use std::thread::JoinHandle;
+
+/// Ends playback when the thread that holds it ends, for whatever reason: the
+/// others would otherwise play on, or wait for it, without end.
+struct EndPlayback(Sender<MediaControl>);
+
+impl Drop for EndPlayback {
+    fn drop(&mut self) {
+        let _ = self.0.send(MediaControl::Exit);
+    }
+}
+
+/// Waits for a message, but returns `None` as soon as `cancel` is set.
+fn wait_unless_cancelled<T>(
+    rx: &crossbeam_channel::Receiver<T>,
+    cancel: &Cancel,
+) -> Option<Result<T, crossbeam_channel::RecvError>> {
+    loop {
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(message) => return Some(Ok(message)),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                return Some(Err(crossbeam_channel::RecvError));
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                if cancel.is_cancelled() {
+                    return None;
+                }
+            }
+        }
+    }
+}
 
 struct MediaProcessor {
     handles: Vec<JoinHandle<Result<(), MyError>>>,
@@ -189,11 +221,14 @@ impl MediaProcessor {
         local_subtitles: Option<SubtitleManager>,
         playback_clock: Option<Arc<PlaybackClock>>,
         embed: terminal::Embed,
+        w_mod: u32,
     ) -> Result<(), MyError> {
         let barrier = Arc::clone(&self.barrier);
         let handle = thread::spawn(move || -> Result<(), MyError> {
+            let _end = EndPlayback(tx_controls.clone());
             let mut term = Terminal::new(
                 gray,
+                w_mod,
                 rx_frames,
                 tx_controls,
                 subtitle_text,
@@ -235,6 +270,7 @@ impl MediaProcessor {
         let smooth = options.smooth;
         let preserve_aspect_ratio = !options.stretch;
         let handle = thread::spawn(move || -> Result<(), MyError> {
+            let _end = EndPlayback(tx_controls.clone());
             let mut pipeline = ImagePipeline::new(DEFAULT_TERMINAL_SIZE, cmaps, new_lines);
             pipeline.smooth_resize = smooth;
             let mut runner = pipeline::runner::Runner::new(
@@ -259,17 +295,28 @@ impl MediaProcessor {
         Ok(())
     }
 
+    /// Opens the sound and starts its thread. Returns whether it could be
+    /// opened: if not, the thread has ended with the error, and the others must
+    /// not be started (they would wait for it at the barrier).
     pub fn launch_audio_thread(
         &mut self,
         file_path: String,
         start_at: Option<f64>,
+        tx_controls: crossbeam_channel::Sender<MediaControl>,
         rx_controls_audio: crossbeam_channel::Receiver<AudioControl>,
         subtitle_text: Option<Arc<RwLock<String>>>,
         playback_clock: Option<Arc<PlaybackClock>>,
-    ) -> Result<(), MyError> {
+        cancel: &Cancel,
+    ) -> bool {
         let barrier = Arc::clone(&self.barrier);
+        // No buffer: it is sent only if somebody is still waiting for it.
+        let (tx_ready, rx_ready) = bounded::<()>(0);
         let handle = thread::spawn(move || -> Result<(), MyError> {
             let player = audio::player::AudioPlayer::new(&file_path, start_at)?;
+            let _end = EndPlayback(tx_controls);
+            if tx_ready.send(()).is_err() {
+                return Ok(()); // stopped meanwhile
+            }
             let mut runner = audio::runner::Runner::new(
                 player,
                 rx_controls_audio,
@@ -278,8 +325,13 @@ impl MediaProcessor {
             );
             runner.run(barrier)
         });
-        self.handles.push(handle);
-        Ok(())
+        let opened = wait_unless_cancelled(&rx_ready, cancel);
+        // Stopped: the thread ends by itself once it is done opening.
+        if opened.is_some() {
+            self.handles.push(handle);
+        }
+        // Without a message, it ended (or panicked) while opening.
+        matches!(opened, Some(Ok(())))
     }
 
     /// Waits for every thread; returns the first error any of them hit.
@@ -303,6 +355,7 @@ struct Wiring {
     rx_controls: crossbeam_channel::Receiver<MediaControl>,
     embed: terminal::Embed,
     status: Arc<PlaybackStatus>,
+    cancel: Cancel,
 }
 
 /// Opens the media and plays it until playback ends.
@@ -312,12 +365,33 @@ fn run_playback(input: &str, options: &Options, wiring: Wiring) -> Result<(), My
         rx_controls,
         embed,
         status,
+        cancel,
     } = wiring;
+    let valid = |fps: &f64| fps.is_finite() && *fps > 0.0;
+    if let Some(fps) = options.fps.filter(|fps| !valid(fps)) {
+        return Err(MyError::Application(format!("invalid frame rate: {fps}")));
+    }
     let title = input.to_string();
-    let media_data = open_media(input.to_string(), options.browser.clone())?;
+    // Opened on a thread of its own: some of it can't be interrupted (ffprobe,
+    // plain downloads), and stopping shouldn't have to wait for that.
+    let (tx_media, rx_media) = bounded(0);
+    {
+        let (input, browser, cancel) = (title.clone(), options.browser.clone(), cancel.clone());
+        thread::spawn(move || tx_media.send(open_media(input, browser, &cancel)));
+    }
+    let media_data = match wait_unless_cancelled(&rx_media, &cancel) {
+        // Stopped while it was opening: that's no failure. But the program may
+        // exit next, so leave the thread a moment to end yt-dlp.
+        _ if cancel.is_cancelled() => {
+            let _ = rx_media.recv_timeout(Duration::from_millis(500));
+            return Ok(());
+        }
+        Some(Ok(opened)) => opened?,
+        _ => return Err(MyError::Application("opening the media failed".into())),
+    };
     let mut media = media_data.frame_iter;
-    let fps = media_data.fps;
-    let start_at = options.start_at.filter(|s| *s > 0.0);
+    let fps = media_data.fps.filter(valid);
+    let start_at = options.start_at.filter(|s| s.is_finite() && *s > 0.0);
     if let Some(at) = start_at {
         media.seek_to_seconds(at, fps.unwrap_or(30.0));
     }
@@ -351,16 +425,34 @@ fn run_playback(input: &str, options: &Options, wiring: Wiring) -> Result<(), My
         audio.is_some().then(|| Arc::new(PlaybackClock::new()));
 
     let mut media_processor = MediaProcessor::new(num_threads);
+    if let Some(audio) = &audio {
+        let file_path = match audio.as_ref() {
+            Either::Left(audio_track) => String::from(audio_track.to_str().unwrap_or(&title)),
+            Either::Right(path_string) => path_string.clone(),
+        };
+        if !media_processor.launch_audio_thread(
+            file_path,
+            start_at,
+            tx_controls.clone(),
+            rx_controls_audio,
+            subtitle_text.clone(),
+            playback_clock.clone(),
+            &cancel,
+        ) {
+            return media_processor.join_threads();
+        }
+    }
     media_processor.launch_broker_thread(rx_controls, tx_controls_pipeline, tx_controls_audio)?;
 
     media_processor.launch_terminal_thread(
         options.gray,
         rx_frames,
         tx_controls.clone(),
-        subtitle_text.clone(),
+        subtitle_text,
         local_subtitles,
         playback_clock.clone(),
         embed,
+        options.w_mod,
     )?;
 
     media_processor.launch_pipeline_thread(
@@ -370,29 +462,22 @@ fn run_playback(input: &str, options: &Options, wiring: Wiring) -> Result<(), My
         tx_frames,
         rx_controls_pipeline,
         tx_controls,
-        playback_clock.clone(),
+        playback_clock,
         status,
     )?;
 
-    if let Some(audio) = &audio {
-        let file_path = match audio.as_ref() {
-            Either::Left(audio_track) => String::from(audio_track.to_str().unwrap_or(&title)),
-            Either::Right(path_string) => path_string.clone(),
-        };
-        media_processor.launch_audio_thread(
-            file_path,
-            start_at,
-            rx_controls_audio,
-            subtitle_text,
-            playback_clock,
-        )?;
+    let result = media_processor.join_threads();
+    // What goes wrong while it is being stopped is no failure.
+    if cancel.is_cancelled() {
+        Ok(())
+    } else {
+        result
     }
-
-    media_processor.join_threads()
 }
 
 /// Where playback is, as [`Player::status`] reports it.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum State {
     /// Opening the media (for a YouTube link, asking yt-dlp: a few seconds).
     Loading,
@@ -412,6 +497,7 @@ pub enum State {
 /// A snapshot for a host's display: state, and position and length for a
 /// scrub bar.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Status {
     /// Where playback is.
     pub state: State,
@@ -425,11 +511,33 @@ pub struct Status {
 #[derive(Default)]
 struct Lifecycle {
     finished: AtomicBool,
-    error: Mutex<Option<String>>,
+    error: Mutex<Option<MyError>>,
+}
+
+impl Lifecycle {
+    fn fail(&self, error: MyError) {
+        if let Ok(mut slot) = self.error.lock() {
+            slot.get_or_insert(error);
+        }
+    }
+}
+
+/// Marks playback as finished when its thread ends, even by a panic.
+struct Finish(Arc<Lifecycle>);
+
+impl Drop for Finish {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            let message = "the playback thread panicked".to_string();
+            self.0.fail(MyError::Application(message));
+        }
+        self.0.finished.store(true, Ordering::Release);
+    }
 }
 
 /// Plays media into a rectangle of the terminal and takes transport
-/// commands. Dropping it stops playback.
+/// commands. Dropping it stops playback (so, as with [`Player::stop`], not while
+/// holding the output lock).
 pub struct Player {
     controls: Sender<MediaControl>,
     commands: Sender<terminal::Command>,
@@ -437,6 +545,7 @@ pub struct Player {
     layout: Arc<Mutex<terminal::Layout>>,
     status: Arc<PlaybackStatus>,
     lifecycle: Arc<Lifecycle>,
+    cancel: Cancel,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -456,6 +565,7 @@ impl Player {
         }));
         let status = Arc::new(PlaybackStatus::default());
         let lifecycle = Arc::new(Lifecycle::default());
+        let cancel = Cancel::default();
         // Start in the requested mode, as if its key had been pressed.
         if let Some(mode) = options.start_mode {
             let _ = tx_controls.send(MediaControl::SetCharMap(mode));
@@ -469,19 +579,17 @@ impl Player {
                 output_lock: Arc::clone(&output_lock),
             },
             status: Arc::clone(&status),
+            cancel: cancel.clone(),
         };
         let thread = {
             let input = input.to_string();
             let options = options.clone();
             let lifecycle = Arc::clone(&lifecycle);
             thread::spawn(move || {
-                if let (Err(error), Ok(mut slot)) = (
-                    run_playback(&input, &options, wiring),
-                    lifecycle.error.lock(),
-                ) {
-                    *slot = Some(error.to_string());
+                let lifecycle = Finish(lifecycle);
+                if let Err(error) = run_playback(&input, &options, wiring) {
+                    lifecycle.0.fail(error);
                 }
-                lifecycle.finished.store(true, Ordering::Release);
             })
         };
         Player {
@@ -491,6 +599,7 @@ impl Player {
             layout,
             status,
             lifecycle,
+            cancel,
             thread: Some(thread),
         }
     }
@@ -509,26 +618,29 @@ impl Player {
     }
     /// Pauses (does nothing when already paused).
     pub fn pause(&self) {
-        if !self.status.is_paused() {
-            self.toggle_pause();
-        }
+        self.send(MediaControl::SetPaused(true));
     }
     /// Resumes (does nothing when already playing).
     pub fn resume(&self) {
-        if self.status.is_paused() {
-            self.toggle_pause();
-        }
+        self.send(MediaControl::SetPaused(false));
     }
     /// Seeks forward (positive) or back (negative) by `seconds`.
     pub fn seek_by(&self, seconds: f64) {
-        self.send(MediaControl::Seek(seconds));
+        if seconds.is_finite() {
+            self.send(MediaControl::Seek(seconds));
+        }
     }
     /// Seeks to `seconds` from the start.
     pub fn seek_to(&self, seconds: f64) {
-        self.send(MediaControl::SeekAbsolute(seconds.max(0.0)));
+        if seconds.is_finite() {
+            self.send(MediaControl::SeekAbsolute(seconds.max(0.0)));
+        }
     }
     /// Seeks to a fraction of the length (0.0 start, 1.0 end): for a scrub bar.
     pub fn seek_to_fraction(&self, fraction: f64) {
+        if fraction.is_nan() {
+            return;
+        }
         let fraction = fraction.clamp(0.0, 1.0);
         // One position in seconds for both picture and sound: a percentage
         // each of its own length (mpv's and the video stream's differ a
@@ -540,7 +652,9 @@ impl Player {
     }
     /// Sets the volume in percent (100: the media's own level).
     pub fn set_volume(&self, percent: f64) {
-        self.send(MediaControl::SetVolume(percent));
+        if percent.is_finite() {
+            self.send(MediaControl::SetVolume(percent));
+        }
     }
     /// Raises the volume a step.
     pub fn volume_up(&self) {
@@ -556,7 +670,9 @@ impl Player {
     }
     /// Changes the speed by `delta` (for example 0.25 faster, -0.1 slower).
     pub fn adjust_speed(&self, delta: f64) {
-        self.send(MediaControl::AdjustSpeed(delta));
+        if delta.is_finite() {
+            self.send(MediaControl::AdjustSpeed(delta));
+        }
     }
     /// Plays at normal speed again.
     pub fn reset_speed(&self) {
@@ -632,7 +748,7 @@ impl Player {
         let finished = self.lifecycle.finished.load(Ordering::Acquire);
         let error = self.lifecycle.error.lock().ok().and_then(|e| e.clone());
         let state = if let Some(error) = error {
-            State::Failed(error)
+            State::Failed(error.to_string())
         } else if finished {
             State::Finished
         } else if self.status.has_ended() {
@@ -644,10 +760,13 @@ impl Player {
         } else {
             State::Playing
         };
+        let duration = self.status.duration();
+        // The clock can run a little past the end.
+        let position = self.status.position();
         Status {
             state,
-            position: self.status.position(),
-            duration: self.status.duration(),
+            position: duration.map_or(position, |end| position.min(end)),
+            duration,
         }
     }
 
@@ -658,8 +777,10 @@ impl Player {
 
     /// Stops playback. Returns at once, and nothing more is drawn after it
     /// returns, so the host can reuse the screen (or start another player)
-    /// straight away; [`Player::wait`] waits for the threads to end.
+    /// straight away; [`Player::wait`] waits for the threads to end. While the
+    /// media is still opening, it gives that up (and ends yt-dlp).
     pub fn stop(&self) {
+        self.cancel.cancel();
         self.update_layout(|layout| layout.stopped = true);
         self.send(MediaControl::Exit);
     }
@@ -670,7 +791,7 @@ impl Player {
             let _ = thread.join();
         }
         match self.lifecycle.error.lock().ok().and_then(|e| e.clone()) {
-            Some(error) => Err(MyError::Application(error)),
+            Some(error) => Err(error),
             None => Ok(()),
         }
     }
@@ -679,5 +800,50 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_invalid_frame_rate_fails() {
+        for fps in [0.0, -5.0, f64::NAN, f64::INFINITY] {
+            let options = Options {
+                fps: Some(fps),
+                ..Default::default()
+            };
+            let player = Player::start("video.mp4", &options, Rect::default());
+            let error = player.wait().unwrap_err().to_string();
+            assert!(error.contains("invalid frame rate"), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_panic_finishes_playback_with_an_error() {
+        let lifecycle = Arc::new(Lifecycle::default());
+        let finish = Finish(Arc::clone(&lifecycle));
+        let thread = thread::spawn(move || {
+            let _finish = finish;
+            panic!("on purpose");
+        });
+        assert!(thread.join().is_err());
+        assert!(lifecycle.finished.load(Ordering::Acquire));
+        assert!(lifecycle.error.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn test_missing_file_fails_once() {
+        let player = Player::start("/no/such/file.mp4", &Options::default(), Rect::default());
+        while !player.is_finished() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let State::Failed(message) = player.status().state else {
+            panic!("{:?}", player.status());
+        };
+        // The reason, without the kind of error repeated in front of it.
+        assert_eq!(message.matches("Application error").count(), 1, "{message}");
+        assert_eq!(player.wait().unwrap_err().to_string(), message);
     }
 }

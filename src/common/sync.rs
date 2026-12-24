@@ -8,8 +8,22 @@
 //! frames come in bursts (measured: a few ms apart, then ~50 ms gaps). The
 //! clock therefore runs on its own between samples and is steered gently
 //! toward each new sample; only a large difference (a seek) jumps it.
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Tells work that can block for long (yt-dlp, opening a network stream) that
+/// playback was stopped, so it gives up instead of finishing first.
+#[derive(Clone, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
 
 /// What a host program shows about playback (scrub bar, play/pause state),
 /// published by the video thread.

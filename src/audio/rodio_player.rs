@@ -19,6 +19,8 @@ pub struct RodioAudioPlayer {
     /// Note: Rodio's speed control does affect pitch. For pitch-preserving
     /// playback, use the MPV backend instead.
     current_speed: f64,
+    /// Where in the media the sink last started from.
+    started_from: Duration,
 }
 
 impl RodioAudioPlayer {
@@ -27,11 +29,12 @@ impl RodioAudioPlayer {
     /// # Arguments
     ///
     /// * input_path - The path to the audio file to be played.
+    /// * start_at - Where to start (seconds), if not at the top.
     ///
     /// # Returns
     ///
     /// A new AudioPlayer instance.
-    pub(crate) fn new(input_path: &str, _start_at: Option<f64>) -> Result<Self, MyError> {
+    pub(crate) fn new(input_path: &str, start_at: Option<f64>) -> Result<Self, MyError> {
         let (_stream, stream_handle) = rodio::OutputStream::try_default().map_err(|err| {
             MyError::Audio(format!("Failed to initialize audio stream: {:?}", err))
         })?;
@@ -56,17 +59,23 @@ impl RodioAudioPlayer {
         sink.append(decoder);
         sink.pause(); // Start paused
 
-        Ok(Self {
+        let mut player = Self {
             sink,
             _stream,
             stream_handle,
             content,
             volume: 1.0,
             current_speed: 1.0,
-        })
+            started_from: Duration::ZERO,
+        };
+        if let Some(at) = start_at {
+            player.seek_absolute(at)?;
+        }
+        Ok(player)
     }
 
-    /// Rebuild the audio pipeline at a given position
+    /// Rebuild the audio pipeline at a given position. (The sink keeps its volume,
+    /// so what is muted stays muted.)
     fn rebuild_at_position(&mut self, target_position: Duration) -> Result<(), MyError> {
         let was_paused = self.sink.is_paused();
 
@@ -78,13 +87,16 @@ impl RodioAudioPlayer {
             MyError::Audio(format!("Failed to decode audio for rebuild: {:?}", err))
         })?;
 
+        // Seek to target position, at normal speed: rodio multiplies it otherwise.
+        self.sink.set_speed(1.0);
         self.sink.append(decoder);
-
-        // Seek to target position
-        let _ = self.sink.try_seek(target_position);
-
-        // Restore volume
-        self.sink.set_volume(self.volume);
+        let seeked = self.sink.try_seek(target_position);
+        self.started_from = if seeked.is_ok() {
+            target_position
+        } else {
+            Duration::ZERO
+        };
+        self.sink.set_speed(self.current_speed as f32);
 
         // Restore pause state
         if was_paused {
@@ -93,7 +105,7 @@ impl RodioAudioPlayer {
             self.sink.play();
         }
 
-        Ok(())
+        seeked.map_err(|err| MyError::Audio(format!("Failed to seek: {err:?}")))
     }
 }
 
@@ -126,19 +138,6 @@ impl AudioPlayerControls for RodioAudioPlayer {
     /// A `Result` indicating success or an `MyError::Audio` error.
     fn rewind(&mut self) -> Result<(), MyError> {
         self.rebuild_at_position(Duration::ZERO)
-    }
-
-    /// Toggles the playback state (play/pause) of the audio.
-    ///
-    /// # Returns
-    ///
-    /// A `Result` indicating success or an `MyError::Audio` error.
-    fn toggle_play(&mut self) -> Result<(), MyError> {
-        if self.sink.is_paused() {
-            self.resume()
-        } else {
-            self.pause()
-        }
     }
 
     // Decreases the volume of the audio
@@ -219,7 +218,7 @@ impl AudioPlayerControls for RodioAudioPlayer {
     ///
     /// A `Result` indicating success or an `MyError::Audio` error.
     fn seek(&mut self, seconds: f64) -> Result<(), MyError> {
-        let current_pos = self.sink.get_pos();
+        let current_pos = self.get_position();
         let target_secs = (current_pos.as_secs_f64() + seconds).max(0.0);
         let target_duration = Duration::from_secs_f64(target_secs);
 
@@ -248,8 +247,11 @@ impl AudioPlayerControls for RodioAudioPlayer {
         None
     }
 
+    /// rodio counts the time it has played, not how far it got: at double speed,
+    /// a second of playing is two seconds of the media.
     fn get_position(&self) -> Duration {
-        self.sink.get_pos()
+        let played = self.sink.get_pos().saturating_sub(self.started_from);
+        self.started_from + played.mul_f64(self.current_speed)
     }
 
     /// Sets the playback speed multiplier.
@@ -264,10 +266,11 @@ impl AudioPlayerControls for RodioAudioPlayer {
     ///
     /// A `Result` indicating success or an `MyError::Audio` error.
     fn set_speed(&mut self, speed: f64) -> Result<(), MyError> {
-        let clamped_speed = speed.clamp(0.5, 2.0);
-        self.sink.set_speed(clamped_speed as f32);
-        self.current_speed = clamped_speed;
-        Ok(())
+        // Start over from here: rodio's count is only right from the last seek on
+        // if the speed stays the same.
+        let position = self.get_position();
+        self.current_speed = speed.clamp(0.5, 2.0);
+        self.rebuild_at_position(position)
     }
 
     /// Gets the current playback speed multiplier.

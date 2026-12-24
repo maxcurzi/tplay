@@ -28,7 +28,6 @@ pub trait AudioPlayerControls {
     fn pause(&mut self) -> Result<(), MyError>;
     fn resume(&mut self) -> Result<(), MyError>;
     fn stop(&mut self) -> Result<(), MyError>;
-    fn toggle_play(&mut self) -> Result<(), MyError>;
     fn mute(&mut self) -> Result<(), MyError>;
     fn volume_up(&mut self) -> Result<(), MyError>;
     fn volume_down(&mut self) -> Result<(), MyError>;
@@ -44,6 +43,10 @@ pub trait AudioPlayerControls {
     fn toggle_subtitle(&mut self) -> Result<(), MyError>;
     fn get_subtitle_text(&self) -> Option<String>;
     fn get_position(&self) -> Duration;
+    /// Whether there is nothing to play (any more): the sound couldn't be opened.
+    fn has_nothing_to_play(&self) -> bool {
+        false
+    }
     /// Sets the playback speed multiplier (pitch-preserving).
     /// Speed is clamped to range 0.5 to 2.0.
     fn set_speed(&mut self, speed: f64) -> Result<(), MyError>;

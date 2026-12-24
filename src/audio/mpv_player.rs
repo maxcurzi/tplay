@@ -27,7 +27,8 @@ impl MpvAudioPlayer {
     ///
     /// A new AudioPlayer instance.
     pub(crate) fn new(input_path: &str, start_at: Option<f64>) -> Result<Self, MyError> {
-        let mpv = Mpv::new().expect("Failed to init MPV builder");
+        let mpv =
+            Mpv::new().map_err(|err| MyError::Audio(format!("Failed to start mpv: {err:?}")))?;
 
         mpv.set_property("vid", "no")
             .map_err(|err| MyError::Audio(format!("Failed to set no-video property: {:?}", err)))?;
@@ -89,20 +90,6 @@ impl AudioPlayerControls for MpvAudioPlayer {
         self.mpv
             .set_property("pause", false)
             .map_err(|err| MyError::Audio(format!("{:?}", err)))
-    }
-
-    /// Toggles the playback state (play/pause) of the audio.
-    ///
-    /// # Returns
-    ///
-    /// A `Result` indicating success or an `MyError::Audio` error.
-    fn toggle_play(&mut self) -> Result<(), MyError> {
-        let paused = self
-            .mpv
-            .get_property("pause")
-            .map_err(|err| MyError::Audio(format!("{:?}", err)))?;
-
-        if paused { self.resume() } else { self.pause() }
     }
 
     /// Mutes the audio playback.
@@ -274,5 +261,11 @@ impl AudioPlayerControls for MpvAudioPlayer {
     fn get_position(&self) -> Duration {
         let pos: f64 = self.mpv.get_property("time-pos").unwrap_or(self.start_at);
         Duration::from_secs_f64(pos.max(0.0))
+    }
+
+    /// mpv opens the file after `loadfile` has returned, and goes idle if it
+    /// can't. (At the end of a file it doesn't: `keep-open`.)
+    fn has_nothing_to_play(&self) -> bool {
+        self.mpv.get_property("idle-active").unwrap_or(false)
     }
 }

@@ -17,13 +17,15 @@ const SEEK_STEP_LARGE_SECONDS: f64 = 10.0;
 
 const AFTER_HELP: &str = "\
 \x1b[1;4mPlayback controls:\x1b[0m
-  0-9           Change character map
+  0-9           Change picture mode (3, 4, 5: ever sharper color blocks)
   space         Toggle pause/unpause
   g             Toggle grayscale/color
   m             Toggle mute/unmute
   ← / →         Seek backward/forward 5 seconds
-  j / l           Seek backward/forward 10 seconds
-  q             Quit
+  j / l         Seek backward/forward 10 seconds
+  Shift+1-9     Jump to 10%-90%
+  ↑ / ↓         Volume up/down
+  q, Esc        Quit
 
 \x1b[1;4mSubtitle controls:\x1b[0m
   c             Cycle through subtitle tracks
@@ -50,19 +52,19 @@ struct Args {
     /// Loop playing of video/gif
     #[arg(short, long, default_value = "false")]
     loop_playback: bool,
-    /// Custom lookup char table
+    /// Custom characters to draw with, from darkest to brightest
     #[arg(short, long, default_value = DEFAULT_CHAR_MAP)]
     char_map: String,
     /// Grayscale mode
     #[arg(short, long, default_value = "false")]
     gray: bool,
-    /// Experimental width modifier (emojis have 2x width)
+    /// Columns per character of the char map (2 for emojis)
     #[arg(short, long, default_value = "1")]
     w_mod: u32,
     /// Experimental frame skip flag
     #[arg(short, long, default_value = "false")]
     allow_frame_skip: bool,
-    /// Experimental flag to add newlines
+    /// No longer needed: copied text has its line breaks without it
     #[arg(short, long, default_value = "false")]
     new_lines: bool,
     /// Exit automatically when the media ends

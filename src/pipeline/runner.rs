@@ -67,9 +67,14 @@ pub struct Runner {
     last_audio_resync: Option<std::time::Instant>,
     /// Where playback is, for a host program (see `set_status`).
     status: Option<Arc<PlaybackStatus>>,
-    /// Current terminal dimensions in characters (for padding output)
+    /// Size of the area to draw into, in columns and rows.
+    area: (u16, u16),
+    /// Its size in characters (for padding output): fewer than its columns with
+    /// a custom char map of wide characters (`w_mod`).
     terminal_cols: u32,
     terminal_rows: u32,
+    /// Index of the char map in use (0: the custom one).
+    char_map_index: usize,
 }
 
 pub struct RunnerOptions {
@@ -89,6 +94,8 @@ pub struct RunnerOptions {
 pub enum Control {
     /// Command to toggle between pause and continue playback.
     PauseContinue,
+    /// Command to pause (true) or resume (false), whatever the state is now.
+    SetPaused(bool),
     /// Replay the image pipeline
     Replay,
     /// Command to stop the playback and exit the Runner.
@@ -161,8 +168,13 @@ impl Runner {
             is_streaming,
             last_audio_resync: None,
             status: None,
+            area: (
+                DEFAULT_TERMINAL_SIZE.0 as u16,
+                DEFAULT_TERMINAL_SIZE.1 as u16,
+            ),
             terminal_cols: DEFAULT_TERMINAL_SIZE.0,
             terminal_rows: DEFAULT_TERMINAL_SIZE.1,
+            char_map_index: 0,
         }
     }
 
@@ -267,8 +279,10 @@ impl Runner {
     /// How many frames the picture is behind the audio clock (0 without audio).
     fn frames_behind(&self) -> i64 {
         self.playback_clock.as_ref().map_or(0, |clock| {
-            let target = (clock.get_position().as_secs_f64() * self.runner_options.fps) as i64;
-            (target - self.media.get_position_frames()).max(0)
+            // In seconds first, as `should_process_frame_synced` does.
+            let behind = clock.get_position().as_secs_f64()
+                - self.media.position_secs(self.runner_options.fps);
+            (behind * self.runner_options.fps).max(0.0) as i64
         })
     }
 
@@ -317,22 +331,6 @@ impl Runner {
 
         let ascii = self.pipeline.to_ascii_from_rgb(&rgb_info, width, height);
 
-        // Add newlines to the rgb_info to match the ascii string These are not
-        // really needed, but it's important if you want to copy/paste the
-        // output and preserve the aspect.
-        if self.pipeline.new_lines {
-            let mut rgb_info_newline =
-                Vec::with_capacity(rgb_info.len() + 6 * self.pipeline.target_resolution.0 as usize);
-
-            for (i, pixel) in rgb_info.chunks(3).enumerate() {
-                rgb_info_newline.extend_from_slice(pixel);
-                if (i + 1) % self.pipeline.target_resolution.0 as usize == 0 {
-                    rgb_info_newline.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
-                }
-            }
-            return Ok((ascii, rgb_info_newline));
-        }
-
         let (ascii, rgb_info) = self.pad_to_terminal(ascii, rgb_info);
         Ok((ascii, rgb_info))
     }
@@ -357,7 +355,9 @@ impl Runner {
 
         let mut padded_ascii = String::with_capacity(term_w * term_h);
         let mut padded_rgb = Vec::with_capacity(term_w * term_h * 3);
-        let ascii_chars: Vec<char> = ascii.chars().collect();
+        // Rows are cut at fixed widths, so drop any line breaks (--new-lines);
+        // they have no colors of their own.
+        let ascii_chars: Vec<char> = ascii.chars().filter(|c| *c != '\r' && *c != '\n').collect();
 
         for row in 0..term_h {
             let img_row = row.wrapping_sub(y_offset);
@@ -461,7 +461,8 @@ impl Runner {
         while let Ok(control) = self.rx_controls.recv_timeout(Duration::from_millis(1)) {
             needs_refresh = true;
             match control {
-                Control::PauseContinue => self.toggle_pause(),
+                Control::PauseContinue => self.set_paused(self.state == State::Running),
+                Control::SetPaused(paused) => self.set_paused(paused),
                 Control::Exit => self.state = State::Stopped,
                 Control::Resize(width, height) => {
                     self.resize_pipeline(width, height);
@@ -488,12 +489,14 @@ impl Runner {
         needs_refresh
     }
 
-    /// Toggles the playback state of the Runner between `Running` and `Paused`.
-    fn toggle_pause(&mut self) {
-        match self.state {
-            State::Running => self.state = State::Paused,
-            State::Paused => self.state = State::Running,
-            _ => {}
+    /// Pauses or resumes, unless stopped.
+    fn set_paused(&mut self, paused: bool) {
+        if self.state != State::Stopped {
+            self.state = if paused {
+                State::Paused
+            } else {
+                State::Running
+            };
         }
     }
 
@@ -520,14 +523,23 @@ impl Runner {
     }
 
     fn resize_pipeline(&mut self, width: u16, height: u16) {
-        let term_w = (width / self.runner_options.w_mod as u16) as u32;
+        self.area = (width, height);
+        // The width modifier is for the custom char map; the built-in ones are
+        // all one column wide.
+        let char_width = if self.char_map_index == 0 {
+            self.runner_options.w_mod.max(1)
+        } else {
+            1
+        };
+        let term_w = width as u32 / char_width;
         let term_h = height as u32;
         self.terminal_cols = term_w;
         self.terminal_rows = term_h;
 
         let (target_w, target_h) = if self.runner_options.preserve_aspect_ratio {
             if let Some((src_w, src_h)) = self.source_dimensions {
-                let char_ar = Self::char_aspect_ratio();
+                // Wide characters are less tall for their width.
+                let char_ar = Self::char_aspect_ratio() / char_width as f64;
                 let src_w = src_w as f64;
                 let src_h = src_h as f64;
                 let tw = term_w as f64;
@@ -568,6 +580,7 @@ impl Runner {
     /// * `char_map` - The index of the character map to use.
     fn set_char_map(&mut self, char_map: u32) {
         let idx = (char_map % self.char_maps.len() as u32) as usize;
+        self.char_map_index = idx;
         self.pipeline.char_map = self.char_maps[idx].clone();
         self.pipeline.block_mode = match idx {
             4 => BlockMode::Half,
@@ -577,7 +590,7 @@ impl Runner {
         self.pipeline.rebuild_lut();
 
         // Re-trigger resize so the block mode's pixels per cell are applied (or reverted)
-        self.resize_pipeline(self.terminal_cols as u16, self.terminal_rows as u16);
+        self.resize_pipeline(self.area.0, self.area.1);
     }
 
     /// Determines if a frame should be processed based on the current time and the Runner's state.
@@ -690,12 +703,14 @@ impl Runner {
         (true, frame_diff as usize)
     }
 
-    /// After a seek while paused, decodes the frame there so the picture
-    /// shows the new position (otherwise it stays blank until playback
-    /// resumes).
+    /// After a seek, forgets the last frame. While paused, decodes the frame
+    /// there instead, so the picture shows the new position (otherwise it stays
+    /// as it was until playback resumes). Past the end there is none: the old one
+    /// stays, to be drawn again after a resize.
     fn show_seek_target_if_paused(&mut self) {
+        let previous = self.last_frame.take();
         if self.state == State::Paused {
-            self.last_frame = self.media.next();
+            self.last_frame = self.media.next().or(previous);
         }
     }
 
@@ -797,7 +812,6 @@ impl Runner {
     fn seek_media_absolute(&mut self, seconds: f64) {
         self.media.seek_to_seconds(seconds, self.runner_options.fps);
         self.last_synced_frame = -1;
-        self.last_frame = None;
         self.show_seek_target_if_paused();
         if self.is_streaming {
             self.resync_audio_to_video(Duration::ZERO);
@@ -814,7 +828,6 @@ impl Runner {
             self.media.seek_seconds(seconds, self.runner_options.fps);
             self.last_synced_frame = -1;
         }
-        self.last_frame = None;
         self.show_seek_target_if_paused();
         if self.is_streaming {
             self.resync_audio_to_video(Duration::ZERO);
@@ -909,6 +922,7 @@ impl Runner {
 mod tests {
     use super::*;
     use crate::TimedFrame;
+    use crate::common::sync::Cancel;
     use crate::pipeline::{
         char_maps::CHARS1, frames::open_media, image_pipeline::ImagePipeline,
         runner::Control as PipelineControl,
@@ -922,7 +936,7 @@ mod tests {
     fn test_time_to_send_next_frame() {
         let fps = 23.976;
         let loop_playback = false;
-        let media_data = open_media(MEDIA_FILE.to_string(), None).unwrap();
+        let media_data = open_media(MEDIA_FILE.to_string(), None, &Cancel::default()).unwrap();
         let media = media_data.frame_iter;
         let pipeline = ImagePipeline::new((23, 80), CHARS1.chars().collect(), false);
 
@@ -984,7 +998,9 @@ mod tests {
 
     /// A runner on the test clip, with the given pipeline and frame rate.
     fn test_runner(pipeline: ImagePipeline, fps: f64) -> Runner {
-        let media = open_media(MEDIA_FILE.to_string(), None).unwrap().frame_iter;
+        let media = open_media(MEDIA_FILE.to_string(), None, &Cancel::default())
+            .unwrap()
+            .frame_iter;
         let (tx_frames, _rx_frames) = bounded::<Option<TimedFrame>>(1);
         let (_tx_controls_pipeline, rx_controls_pipeline) = unbounded::<PipelineControl>();
         let (tx_control, _rx_controls_media) = unbounded::<MediaControl>();
@@ -1055,6 +1071,79 @@ mod tests {
     }
 
     #[test]
+    fn test_width_modifier_is_for_the_custom_char_map() {
+        let pipeline = ImagePipeline::new((23, 80), CHARS1.chars().collect(), false);
+        let mut runner = test_runner(pipeline, 30.0);
+        runner.runner_options.w_mod = 2;
+        runner.resize_pipeline(80, 24);
+        assert_eq!((runner.terminal_cols, runner.terminal_rows), (40, 24));
+        runner.set_char_map(4);
+        assert_eq!((runner.terminal_cols, runner.terminal_rows), (80, 24));
+        // Switching back and forth doesn't shrink it any further.
+        runner.set_char_map(0);
+        runner.set_char_map(0);
+        assert_eq!((runner.terminal_cols, runner.terminal_rows), (40, 24));
+        runner.runner_options.w_mod = 0;
+        runner.resize_pipeline(80, 24);
+        assert_eq!(runner.terminal_cols, 80);
+    }
+
+    #[test]
+    fn test_wide_characters_keep_the_shape_of_the_picture() {
+        let pipeline = ImagePipeline::new((23, 80), CHARS1.chars().collect(), false);
+        let mut runner = test_runner(pipeline, 30.0);
+        runner.source_dimensions = Some((1600, 900));
+        runner.resize_pipeline(80, 60);
+        let (narrow_w, narrow_h) = runner.pipeline.target_resolution;
+        runner.runner_options.w_mod = 2;
+        runner.resize_pipeline(80, 60);
+        // Half as many characters across, on as many rows.
+        assert_eq!(runner.pipeline.target_resolution, (narrow_w / 2, narrow_h));
+    }
+
+    #[test]
+    fn test_new_lines_frames_fill_the_area() {
+        let pipeline = ImagePipeline::new((23, 80), CHARS1.chars().collect(), true);
+        let mut runner = test_runner(pipeline, 30.0);
+        for mode in [0, 4, 5] {
+            runner.resize_pipeline(50, 24);
+            runner.set_char_map(mode);
+            let frame = runner.get_current_frame().unwrap();
+            let (text, rgb) = runner.process_frame(&frame).unwrap();
+            let cells = text.chars().filter(|c| !"\r\n".contains(*c)).count();
+            assert_eq!(cells, 50 * 24, "mode {mode}");
+            assert_eq!(rgb.len(), cells * if mode == 0 { 3 } else { 6 });
+        }
+    }
+
+    #[test]
+    fn test_pausing_twice_stays_paused() {
+        let pipeline = ImagePipeline::new((23, 80), CHARS1.chars().collect(), false);
+        let mut runner = test_runner(pipeline, 30.0);
+        runner.set_paused(true);
+        runner.set_paused(true);
+        assert!(runner.state == State::Paused);
+        runner.set_paused(false);
+        assert!(runner.state == State::Running);
+        runner.state = State::Stopped;
+        runner.set_paused(false);
+        assert!(runner.state == State::Stopped);
+    }
+
+    #[test]
+    fn test_paused_seek_past_the_end_keeps_a_picture() {
+        let pipeline = ImagePipeline::new((23, 80), CHARS1.chars().collect(), false);
+        let mut runner = test_runner(pipeline, 30.0);
+        runner.last_frame = runner.media.next();
+        runner.state = State::Paused;
+        runner.seek_media_absolute(1e6);
+        assert!(runner.last_frame.is_some());
+        runner.state = State::Running;
+        runner.seek_media_absolute(0.0);
+        assert!(runner.last_frame.is_none());
+    }
+
+    #[test]
     fn test_frames_behind_the_audio_clock() {
         let pipeline = ImagePipeline::new((23, 80), CHARS1.chars().collect(), false);
         let mut runner = test_runner(pipeline, 30.0);
@@ -1087,7 +1176,7 @@ mod tests {
     fn test_playback_speed_affects_frame_duration() {
         let fps = 30.0;
         let loop_playback = false;
-        let media_data = open_media(MEDIA_FILE.to_string(), None).unwrap();
+        let media_data = open_media(MEDIA_FILE.to_string(), None, &Cancel::default()).unwrap();
         let media = media_data.frame_iter;
         let pipeline = ImagePipeline::new((23, 80), CHARS1.chars().collect(), false);
 
@@ -1121,7 +1210,7 @@ mod tests {
     fn test_playback_speed_clamping() {
         let fps = 30.0;
         let loop_playback = false;
-        let media_data = open_media(MEDIA_FILE.to_string(), None).unwrap();
+        let media_data = open_media(MEDIA_FILE.to_string(), None, &Cancel::default()).unwrap();
         let media = media_data.frame_iter;
         let pipeline = ImagePipeline::new((23, 80), CHARS1.chars().collect(), false);
 

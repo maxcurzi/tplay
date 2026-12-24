@@ -26,6 +26,8 @@ pub enum Control {
     VolumeDown,
     /// Command to set the volume, in percent.
     SetVolume(f64),
+    /// Command to pause (true) or resume (false), whatever the state is now.
+    SetPaused(bool),
     /// Command to set the character map used by the image pipeline.
     /// The argument represents the index of the desired character map.
     SetCharMap(u32),
@@ -115,6 +117,14 @@ impl MessageBroker {
                             }
                             if let Some(tx) = &self.tx_channel_audio {
                                 let _ = tx.send(AudioControl::PauseContinue);
+                            }
+                        }
+                        Ok(BrokerControl::SetPaused(paused)) => {
+                            if let Some(tx) = &self.tx_channel_pipeline {
+                                let _ = tx.send(PipelineControl::SetPaused(paused));
+                            }
+                            if let Some(tx) = &self.tx_channel_audio {
+                                let _ = tx.send(AudioControl::SetPaused(paused));
                             }
                         }
                         Ok(BrokerControl::Replay) => {

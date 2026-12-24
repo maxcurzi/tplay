@@ -3,12 +3,12 @@
 //! Provides frame-by-frame video decoding, seeking, and position tracking
 //! using the `ffmpeg-next` crate (Rust bindings to libavformat/libavcodec/libswscale).
 
-use crate::common::errors::*;
+use crate::common::{errors::*, sync::Cancel};
 use image::{DynamicImage, ImageBuffer, Rgb};
 
 use ffmpeg_next as ffmpeg;
 use ffmpeg_next::Dictionary;
-use ffmpeg_next::format::{Pixel, input, input_with_dictionary};
+use ffmpeg_next::format::{Pixel, input_with_interrupt, input_with_interrupt_and_dictionary};
 use ffmpeg_next::media::Type;
 use ffmpeg_next::software::scaling::{context::Context as ScalingContext, flag::Flags};
 use ffmpeg_next::util::frame::video::Video as FfmpegFrame;
@@ -35,7 +35,6 @@ fn ensure_ffmpeg_init() {
     });
 }
 
-/// Returns true if the path looks like a streaming URL that FFmpeg can open directly.
 /// Whether an http(s) URL points at this computer.
 fn is_loopback(url: &str) -> bool {
     let rest = url.split("://").nth(1).unwrap_or_default();
@@ -52,6 +51,7 @@ fn is_loopback(url: &str) -> bool {
     host == "localhost" || host == "::1" || host.starts_with("127.")
 }
 
+/// Returns true if the path looks like a streaming URL that FFmpeg can open directly.
 pub fn is_stream_url(path: &str) -> bool {
     const STREAM_SCHEMES: &[&str] = &[
         "http://",
@@ -142,7 +142,13 @@ pub(crate) enum OpenError {
 impl VideoDecoder {
     /// Opens a video file and prepares the decoder.
     pub fn open(path: &str) -> Result<Self, MyError> {
-        Self::try_open(path).map_err(|e| match e {
+        Self::open_cancellable(path, &Cancel::default())
+    }
+
+    /// Like `open`, but setting `cancel` interrupts reading from the network,
+    /// now and during playback.
+    pub fn open_cancellable(path: &str, cancel: &Cancel) -> Result<Self, MyError> {
+        Self::try_open(path, cancel).map_err(|e| match e {
             OpenError::Forbidden => MyError::Application(format!(
                 "{}: {} (HTTP 403 Forbidden)",
                 ERROR_OPENING_VIDEO, path
@@ -151,8 +157,9 @@ impl VideoDecoder {
         })
     }
 
-    /// Like `open`, but tells a 403 Forbidden answer apart from other errors.
-    pub(crate) fn try_open(path: &str) -> Result<Self, OpenError> {
+    /// Like `open_cancellable`, but tells a 403 Forbidden answer apart from
+    /// other errors.
+    pub(crate) fn try_open(path: &str, cancel: &Cancel) -> Result<Self, OpenError> {
         ensure_ffmpeg_init();
 
         let is_network = path.starts_with("http://") || path.starts_with("https://");
@@ -186,9 +193,11 @@ impl VideoDecoder {
             if path.contains(".googlevideo.com/") {
                 opts.set("request_size", "10485760");
             }
-            input_with_dictionary(&path, opts)
+            let cancel = cancel.clone();
+            input_with_interrupt_and_dictionary(&path, move || cancel.is_cancelled(), opts)
         } else {
-            input(&path)
+            let cancel = cancel.clone();
+            input_with_interrupt(&path, move || cancel.is_cancelled())
         }
         .map_err(|e| match e {
             ffmpeg::Error::HttpForbidden => OpenError::Forbidden,
@@ -924,7 +933,7 @@ pub(crate) mod tests {
     #[test]
     fn test_try_open_invalid_path_is_not_forbidden() {
         // Only a 403 is retried when a stream opens; anything else isn't.
-        let result = VideoDecoder::try_open("/nonexistent/path/to/video.mp4");
+        let result = VideoDecoder::try_open("/nonexistent/path/to/video.mp4", &Cancel::default());
         assert!(matches!(result, Err(OpenError::Other(_))));
     }
 
