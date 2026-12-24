@@ -4,7 +4,7 @@ checks what ends up on the screen.
 
     python3 tests/playback.py target/release/tplay [check ...]
 
-Needs ffmpeg; on Windows also `pip install pywinpty`. Works without a sound
+Needs ffmpeg (or the path of one in FFMPEG) with libx264; on Windows also `pip install pywinpty`. Works without a sound
 card and without a network. The clips are generated, nothing is downloaded.
 """
 
@@ -318,6 +318,18 @@ def modes_5_to_9():
 
 
 @check
+def starts_in_a_mode():
+    shown = Run(["-s", "--mode", "5", CLIP], seconds=2).screen()
+    sextants = sum(1 for row in shown.cells for cell in row if "\U0001fb00" <= cell[0] <= "\U0001fb3b")
+    assert sextants > 100, f"--mode 5: {sextants} sextants on the screen"
+    shown = Run(["-s", CLIP], seconds=2).screen()
+    letters = sum(1 for row in shown.cells for cell in row if cell[0].isascii() and cell[0].strip())
+    assert letters > 1000, f"by default: {letters} ASCII characters on the screen"
+    run = Run(["--mode", "10", CLIP], seconds=5, from_start=True)
+    assert run.exit == 2, f"--mode 10: exit code {run.exit}"
+
+
+@check
 def options_that_change_the_picture():
     for options in (["-s"], ["-s", "-n"], ["-n"], ["-s", "--smooth"], ["-s", "-a"], ["-s", "-c", " .:#"]):
         run = Run([*options, CLIP], seconds=3)
@@ -450,7 +462,8 @@ def quits_while_opening_youtube():
 
 def make_clips():
     def ffmpeg(*arguments):
-        subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, arguments)], check=True)
+        program = os.environ.get("FFMPEG", "ffmpeg")
+        subprocess.run([program, "-v", "error", "-y", *map(str, arguments)], check=True)
 
     for number, text in enumerate(("First track", "Second track")):
         (FOLDER / f"{number}.srt").write_text(f"1\n00:00:00,000 --> 00:00:30,000\n{text}\n")
