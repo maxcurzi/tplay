@@ -1,0 +1,93 @@
+# Builds tplay-windows-x64.zip and plays clips with it. For a version tag it also
+# drafts the GitHub release with the zip attached: check the notes, then publish.
+name: Windows zip
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - packaging/**
+      - .github/workflows/windows-zip.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-zip-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build and play
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The tag has to be the version in Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [[ $GITHUB_REF_NAME == "v$version" ]] || { echo "::error::tag $GITHUB_REF_NAME, but Cargo.toml has $version"; exit 1; }
+      - id: msys2
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-rust
+            mingw-w64-ucrt-x86_64-clang
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-ffmpeg
+            mingw-w64-ucrt-x86_64-mpv
+      - name: Build
+        shell: msys2 {0}
+        run: ./packaging/windows/build.sh
+      - name: Unpack it and play, with nothing but Windows around
+        shell: pwsh
+        run: |
+          py -3 -m pip install --quiet pywinpty
+          $python = py -3 -c "import sys; print(sys.executable)"
+          Expand-Archive target/windows/tplay-windows-x64.zip "$env:RUNNER_TEMP/unpacked"
+          # Only for making the clips: the ffmpeg in the zip has no H.264 encoder.
+          $env:FFMPEG = "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin\ffmpeg.exe"
+          $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
+          & $python tests/playback.py "$env:RUNNER_TEMP/unpacked/tplay/tplay.exe"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tplay-windows-x64
+          path: target/windows/tplay-windows-x64.zip
+          if-no-files-found: error
+
+  draft:
+    name: Draft the release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tplay-windows-x64
+      - name: Draft, or add the zip to the release if there is one
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          sha256sum tplay-windows-x64.zip | tee -a "$GITHUB_STEP_SUMMARY"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" tplay-windows-x64.zip
+          else
+            gh release create "$TAG" tplay-windows-x64.zip --verify-tag --draft --title "$TAG" --generate-notes
+          fi
