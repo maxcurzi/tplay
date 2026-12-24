@@ -625,6 +625,7 @@ impl VideoDecoder {
     }
 
     /// Seeks to a specific frame index (0-based).
+    #[cfg(test)]
     pub fn seek_to_frame(&mut self, target_frame: usize) {
         let target_secs = target_frame as f64 / self.fps;
         self.seek_to_seconds(target_secs);

@@ -24,9 +24,13 @@ use std::{
 /// Where on the screen to draw, in character cells (0-based).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Viewport {
+    /// Column of the left edge.
     pub x: u16,
+    /// Row of the top edge.
     pub y: u16,
+    /// Width in columns.
     pub width: u16,
+    /// Height in rows.
     pub height: u16,
 }
 
@@ -841,14 +845,7 @@ mod tests {
     fn test_smaller_subtitle_box_redraws_the_picture() {
         let (_tx_frames, rx_frames) = bounded::<Option<TimedFrame>>(1);
         let (tx_control, _rx_control) = unbounded::<MediaControl>();
-        let mut terminal = Terminal::new(
-            false,
-            rx_frames,
-            tx_control,
-            None,
-            None,
-            None,
-        );
+        let mut terminal = Terminal::new(false, rx_frames, tx_control, None, None, None);
 
         terminal.prev_rgb = vec![1; 6];
         terminal.subtitle_box_covers(4);

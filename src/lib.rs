@@ -25,7 +25,21 @@
 //! [`Player::set_viewport`], repaint your screen (for ratatui,
 //! `terminal.clear()` and draw), then call [`Player::redraw`] so the video
 //! draws in full again. The `tplay` command is such a host: see
-//! `src/main.rs`.
+//! `src/main.rs`, and `examples/play.rs` for a small one with a scrub bar.
+//!
+//! # Adding it to a program
+//!
+//! ```toml
+//! [dependencies]
+//! tplay = { version = "0.12", default-features = false, features = ["mpv"] }
+//! ```
+//!
+//! `default-features = false` leaves out what only the `tplay` command needs
+//! (the `cli` feature); `mpv` plays the sound (`rodio_audio` instead uses
+//! rodio). Like the command, the library needs FFmpeg and mpv installed
+//! (see the README), and yt-dlp for YouTube links.
+
+#![warn(missing_docs)]
 mod audio;
 mod common;
 mod downloader;
@@ -382,7 +396,9 @@ fn run_playback(input: &str, options: &Options, wiring: Wiring) -> Result<(), My
 pub enum State {
     /// Opening the media (for a YouTube link, asking yt-dlp: a few seconds).
     Loading,
+    /// Playing.
     Playing,
+    /// Paused (see [`Player::toggle_pause`]).
     Paused,
     /// Played to the end; the last frame stays up until [`Player::stop`]
     /// (or, with [`Options::auto_exit`], playback finishes on its own).
@@ -397,7 +413,9 @@ pub enum State {
 /// scrub bar.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Status {
+    /// Where playback is.
     pub state: State,
+    /// How far into the media playback is.
     pub position: Duration,
     /// `None` when not known (live streams).
     pub duration: Option<Duration>,
@@ -489,11 +507,13 @@ impl Player {
     pub fn toggle_pause(&self) {
         self.send(MediaControl::PauseContinue);
     }
+    /// Pauses (does nothing when already paused).
     pub fn pause(&self) {
         if !self.status.is_paused() {
             self.toggle_pause();
         }
     }
+    /// Resumes (does nothing when already playing).
     pub fn resume(&self) {
         if self.status.is_paused() {
             self.toggle_pause();
@@ -522,12 +542,15 @@ impl Player {
     pub fn set_volume(&self, percent: f64) {
         self.send(MediaControl::SetVolume(percent));
     }
+    /// Raises the volume a step.
     pub fn volume_up(&self) {
         self.send(MediaControl::VolumeUp);
     }
+    /// Lowers the volume a step.
     pub fn volume_down(&self) {
         self.send(MediaControl::VolumeDown);
     }
+    /// Mutes, or unmutes.
     pub fn toggle_mute(&self) {
         self.send(MediaControl::MuteUnmute);
     }
@@ -535,6 +558,7 @@ impl Player {
     pub fn adjust_speed(&self, delta: f64) {
         self.send(MediaControl::AdjustSpeed(delta));
     }
+    /// Plays at normal speed again.
     pub fn reset_speed(&self) {
         self.send(MediaControl::ResetSpeed);
     }
@@ -542,12 +566,15 @@ impl Player {
     pub fn set_mode(&self, mode: u32) {
         self.send(MediaControl::SetCharMap(mode));
     }
+    /// Draws in grayscale, or in color.
     pub fn set_gray(&self, gray: bool) {
         self.command(terminal::Command::SetGrayscale(gray));
     }
+    /// Shows or hides subtitles.
     pub fn toggle_subtitles(&self) {
         self.command(terminal::Command::ToggleSubtitles);
     }
+    /// Switches to the next subtitle track.
     pub fn cycle_subtitles(&self) {
         self.command(terminal::Command::CycleSubtitles);
     }
@@ -600,6 +627,7 @@ impl Player {
         Arc::clone(&self.output_lock)
     }
 
+    /// Where playback is: state, position and length (for a scrub bar).
     pub fn status(&self) -> Status {
         let finished = self.lifecycle.finished.load(Ordering::Acquire);
         let error = self.lifecycle.error.lock().ok().and_then(|e| e.clone());

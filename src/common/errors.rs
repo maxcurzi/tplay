@@ -12,15 +12,19 @@ use thiserror::Error;
 /// * `Audio`: Audio-related errors with a string description.
 #[derive(Error, Debug)]
 pub enum MyError {
+    /// Opening or running the media (a file, a link, FFmpeg).
     #[error("Application error: {0}")]
     Application(String),
 
+    /// Turning frames into characters or pixels.
     #[error("Image pipeline error: {0}")]
     Pipeline(String),
 
+    /// Writing to the terminal.
     #[error("Terminal error: {0}")]
     Terminal(String),
 
+    /// Playing the sound.
     #[error("Audio error: {0}")]
     Audio(String),
 }

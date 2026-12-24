@@ -32,7 +32,8 @@ default-run = "tplay"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-clap = { version = "4.2", features = ["derive"] }
+# The `tplay` command only (the `cli` feature).
+clap = { version = "4.2", features = ["derive"], optional = true }
 crossterm = "0.28"
 gif = "0.13.1"
 gif-dispose = "5.0.0-beta.2"
@@ -60,6 +61,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "tplay"
 path = "src/main.rs"
+required-features = ["cli"]
 
 [package.metadata.deb]
 maintainer = "Max Curzi <massimiliano.curzi@gmail.com>"
@@ -70,6 +72,9 @@ mpv = []
 rodio_audio = []
 
 [features]
-default = ["mpv"]
+# `cli` builds the `tplay` command; a program using the library can leave
+# it out with `default-features = false` (keeping `mpv` for sound).
+default = ["mpv", "cli"]
+cli = ["dep:clap"]
 mpv = ["libmpv"]
 rodio_audio = ["rodio"]

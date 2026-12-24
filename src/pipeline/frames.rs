@@ -176,21 +176,6 @@ impl FrameIterator {
         }
     }
 
-    pub fn seek_to_frame(&mut self, target_frame: usize) {
-        match self {
-            FrameIterator::Image(_) => {}
-            FrameIterator::Video(video) => {
-                video.seek_to_frame(target_frame);
-            }
-            FrameIterator::AnimatedImage {
-                current_frame,
-                frames,
-            } => {
-                *current_frame = target_frame.min(frames.len().saturating_sub(1));
-            }
-        }
-    }
-
     /// Returns the frame rate reported by the source, if it knows one.
     ///
     /// Avoids a second `ffprobe` pass over the media, which for a network

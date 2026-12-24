@@ -211,8 +211,11 @@ cargo build --release --no-default-features --features mpv_0_34
 
 Alternative rodio backend (no playback speed control or pitch preserving):
 ```bash
-cargo build --release --no-default-features --features rodio_audio
+cargo build --release --no-default-features --features cli,rodio_audio
 ```
+
+`cli` (on by default) builds the `tplay` command; programs using tplay as a library can leave
+it out (see [Use as a library](#use-as-a-library)).
 
 # Usage
 `tplay <media> [options]`
@@ -303,7 +306,15 @@ Subtitles appear at the bottom of the terminal. Use `c` to cycle tracks and `Shi
 **Note:** Requires MPV backend (default). Rodio backend does not support subtitles.
 
 # Use as a library
-tplay is also a Rust library, so a TUI can play media in part of its screen and drive it:
+tplay is also a Rust library, so a TUI can play media in part of its screen and drive it.
+Add it without the command-line parts (the `cli` feature, on by default for `cargo install`):
+
+```toml
+[dependencies]
+tplay = { version = "0.12", default-features = false, features = ["mpv"] }
+```
+
+It needs the same FFmpeg and mpv as the command (see Prerequisites), and yt-dlp for YouTube.
 
 ```rust
 use tplay::{Options, Player, Rect, modes};
