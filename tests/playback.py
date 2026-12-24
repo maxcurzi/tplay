@@ -8,6 +8,7 @@ Needs ffmpeg; on Windows also `pip install pywinpty`. Works without a sound
 card and without a network. The clips are generated, nothing is downloaded.
 """
 
+import codecs
 import concurrent.futures
 import os
 import pathlib
@@ -19,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 
 WINDOWS = os.name == "nt"
 WIDTH, HEIGHT = 80, 24
@@ -101,6 +103,7 @@ class Screen:
         self.width, self.height = width, height
         self.x = self.y = 0
         self.fg = self.bg = None
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.rest = ""
         self.clear()
 
@@ -108,7 +111,7 @@ class Screen:
         self.cells = [[(" ", None, None)] * self.width for _ in range(self.height)]
 
     def feed(self, data):
-        text, self.rest = self.rest + data.decode("utf-8", "replace"), ""
+        text, self.rest = self.rest + self.decoder.decode(data), ""
         last = text.rfind("\x1b")
         if last >= 0 and not COMPLETE.match(text[last:]):
             text, self.rest = text[:last], text[last:]
@@ -119,15 +122,32 @@ class Screen:
             elif command == "H":
                 row, column = ((parameters or "1;1").split(";") + ["1"])[:2]
                 self.y, self.x = int(row or 1) - 1, int(column or 1) - 1
-            elif command == "C":
-                self.x += int(parameters or 1)
+            elif command and command in "ABCDG":
+                self.move(command, int(parameters or 1))
             elif command == "J":
-                self.clear()
-            elif command == "K" and self.y < self.height:
-                for x in range(min(self.x, self.width), self.width):
-                    self.cells[self.y][x] = (" ", None, self.bg)
+                if parameters in ("2", "3"):
+                    self.clear()
+                else:
+                    self.erase_row(self.y, self.x)
+                    for y in range(self.y + 1, self.height):
+                        self.erase_row(y, 0)
+            elif command == "K":
+                self.erase_row(self.y, self.x)
             elif command == "m":
                 self.style([int(n or 0) for n in parameters.split(";")])
+
+    def move(self, direction, by):
+        if direction == "G":
+            self.x = by - 1
+        elif direction in "CD":
+            self.x = max(self.x + (by if direction == "C" else -by), 0)
+        else:
+            self.y = min(max(self.y + (by if direction == "B" else -by), 0), self.height - 1)
+
+    def erase_row(self, y, start):
+        if y < self.height:
+            for x in range(min(start, self.width), self.width):
+                self.cells[y][x] = (" ", None, self.bg)
 
     def put(self, character):
         if character == "\r":
@@ -135,11 +155,14 @@ class Screen:
         elif character == "\n":
             self.y = min(self.y + 1, self.height - 1)
         elif character >= " ":
-            if self.x >= self.width:
+            columns = 2 if unicodedata.east_asian_width(character) in "WF" else 1
+            if self.x + columns > self.width:
                 self.x, self.y = 0, min(self.y + 1, self.height - 1)
             if self.y < self.height:
-                self.cells[self.y][self.x] = (character, self.fg, self.bg)
-            self.x += 1
+                # The second half of a wide character shows nothing of its own.
+                for i, half in enumerate((character, "")[:columns]):
+                    self.cells[self.y][self.x + i] = (half, self.fg, self.bg)
+            self.x += columns
 
     def style(self, codes):
         i = 0
@@ -186,6 +209,7 @@ class Run:
         threading.Thread(target=read, daemon=True).start()
         started = time.monotonic()
         zero = started if from_start else None
+        received = 0
         self.chunks, self.exit, self.ended = [], None, None
         keys = sorted(keys, key=lambda key: key[0])
         while True:
@@ -203,7 +227,8 @@ class Run:
             try:
                 at, data = output.get(timeout=0.01)
                 self.chunks.append([at, data])
-                if zero is None and len(data) > 1000:
+                received += len(data)
+                if zero is None and received > 1500:  # more than preparing the screen takes
                     zero = at
             except queue.Empty:
                 self.exit = terminal.exit_code()
@@ -229,9 +254,19 @@ class Run:
         return screen
 
     def updates(self, start, end):
-        """How many times a second the picture changes, up to 20."""
-        busy = {int(at * 20) for at, data in self.chunks if start <= at < end and len(data) > 40}
-        return len(busy) / (end - start)
+        """How many times a second the picture changes, up to 20. Without the last
+        row, which subtitles use."""
+        screen, changes, shown, slice_ = Screen(), 0, None, None
+        for at, data in [*self.chunks, (end, b"")]:
+            if at > end:
+                break
+            if int(at * 20) != slice_:
+                slice_ = int(at * 20)
+                now = [list(row) for row in screen.cells[:-1]]
+                changes += at > start and now != shown
+                shown = now
+            screen.feed(data)
+        return changes / (end - start)
 
     def drawn(self, start, end=1e9):
         """Bytes sent to the terminal."""
@@ -294,6 +329,7 @@ def options_that_change_the_picture():
 def wide_characters():
     run = Run(["-s", "-w", "2", "-c", EMOJI, CLIP], seconds=3)
     moving(run, 1, 3, "--w-mod 2")
+    full(run.screen(), "--w-mod 2")
     # The same shape as with narrow characters (16:9: most of the rows).
     shown = Run(["-w", "2", "-c", EMOJI, CLIP], seconds=2).screen()
     rows = sum(1 for y in range(HEIGHT) if shown.row(y))
@@ -433,10 +469,11 @@ def make_clips():
 def attempt(name):
     """How a check went. It has failed if it fails twice: a busy machine can spoil
     one attempt."""
+    problem = ""
     for _ in range(2):
         try:
             CHECKS[name]()
-            return "ok", ""
+            return "ok", problem and f"on the second attempt; the first: {problem}"
         except Skipped as reason:
             return "skip", str(reason)
         except AssertionError as error:
