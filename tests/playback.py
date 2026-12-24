@@ -4,8 +4,10 @@ checks what ends up on the screen.
 
     python3 tests/playback.py target/release/tplay [check ...]
 
-Needs ffmpeg (or the path of one in FFMPEG) with libx264; on Windows also `pip install pywinpty`. Works without a sound
-card and without a network. The clips are generated, nothing is downloaded.
+Needs ffmpeg with libx264 (the one on the PATH, or the one that the environment
+variable TPLAY_TEST_FFMPEG names); on Windows also `pip install pywinpty`. Works
+without a sound card and without a network. The clips are generated, nothing is
+downloaded.
 """
 
 import codecs
@@ -462,7 +464,7 @@ def quits_while_opening_youtube():
 
 def make_clips():
     def ffmpeg(*arguments):
-        program = os.environ.get("FFMPEG", "ffmpeg")
+        program = os.environ.get("TPLAY_TEST_FFMPEG", "ffmpeg")
         subprocess.run([program, "-v", "error", "-y", *map(str, arguments)], check=True)
 
     for number, text in enumerate(("First track", "Second track")):

@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-zip-${{ github.event_name }}-${{ github.ref }}
+  group: windows-zip-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -58,7 +58,7 @@ jobs:
           $python = py -3 -c "import sys; print(sys.executable)"
           Expand-Archive target/windows/tplay-windows-x64.zip "$env:RUNNER_TEMP/unpacked"
           # Only for making the clips: the ffmpeg in the zip has no H.264 encoder.
-          $env:FFMPEG = "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin\ffmpeg.exe"
+          $env:TPLAY_TEST_FFMPEG = "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin\ffmpeg.exe"
           $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
           & $python tests/playback.py "$env:RUNNER_TEMP/unpacked/tplay/tplay.exe"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -66,6 +66,8 @@ jobs:
           name: tplay-windows-x64
           path: target/windows/tplay-windows-x64.zip
           if-no-files-found: error
+          overwrite: true # when the run is repeated
+          retention-days: 7
 
   draft:
     name: Draft the release
@@ -79,6 +81,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: tplay-windows-x64
+      # A zip that is already there stays: then this fails.
       - name: Draft, or add the zip to the release if there is one
         env:
           GH_TOKEN: ${{ github.token }}
