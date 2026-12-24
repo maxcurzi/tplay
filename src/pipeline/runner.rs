@@ -960,11 +960,11 @@ mod tests {
             None,
         );
 
+        // Move the time counter back rather than sleep: a busy machine can sleep
+        // much longer than it was asked to.
+        let one_frame = Duration::from_nanos((1_000_000_000_f64 / fps) as u64 + 1);
         let mut time_count = std::time::Instant::now();
-
-        // Horrible, there should be a better way to ensure that
-        // time_count.elapsed() does not rely on real-time
-        thread::sleep(Duration::from_nanos((1_000_000_000_f64 / fps) as u64 + 1));
+        time_count -= one_frame;
 
         // Test that we process the first frame
         let (should_process, frames_to_skip) = runner.time_to_send_next_frame(&mut time_count);
@@ -976,9 +976,7 @@ mod tests {
         assert_eq!(should_process, false);
         assert_eq!(frames_to_skip, 0);
 
-        // Horrible, there should be a better way to ensure that
-        // time_count.elapsed() does not rely on real-time
-        thread::sleep(Duration::from_nanos((1_000_000_000_f64 / fps) as u64 + 1));
+        time_count -= one_frame;
 
         // Test that we process the third frame
         let (should_process, frames_to_skip) = runner.time_to_send_next_frame(&mut time_count);
@@ -986,9 +984,7 @@ mod tests {
         assert_eq!(frames_to_skip, 0);
 
         // Add enough time to process the next frame but skip two
-        // Horrible, there should be a better way to ensure that
-        // time_count.elapsed() does not rely on real-time
-        thread::sleep(Duration::from_nanos((1_000_000_000_f64 / fps) as u64 + 1) * 3);
+        time_count -= one_frame * 3;
 
         // Test that we process the fourth frame
         let (should_process, frames_to_skip) = runner.time_to_send_next_frame(&mut time_count);

@@ -7,6 +7,7 @@
 [![Crates.io](https://img.shields.io/crates/v/tplay)](https://crates.io/crates/tplay)
 [![Crates.io](https://img.shields.io/crates/d/tplay)](https://crates.io/crates/tplay)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![Tests](https://github.com/maxcurzi/tplay/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/maxcurzi/tplay/actions/workflows/test.yml)
 [![Aur](https://img.shields.io/aur/version/tplay-git)](https://aur.archlinux.org/packages/tplay-git)
 
 View images, videos (files or YouTube links), webcam, etc directly in the terminal, as ASCII art or as colored blocks that come close to real video. All images you see [below](#features) are just made by characters on the terminal command line, drawn really fast.
@@ -258,6 +259,9 @@ cargo build --release
 # (optional) Run the tests
 cargo test
 
+# (optional) Play test clips in a real terminal, and check what they show
+cargo build --release && python3 tests/playback.py target/release/tplay
+
 # Run the project (use --release for faster performance)
 cargo run --release -- <media> [options]
 ```
@@ -420,6 +424,7 @@ https://github.com/search?q=ascii+player&type=repositories
 
 # Contributing
 Contributions are welcome! Please open an issue or submit a pull request.
+Every pull request is built and tested on Linux, macOS and Windows automatically.
 Some ideas:
 - Reduce external dependencies and streamline the installation process.
 - Testing and feedback on installing and running it on other OSes.

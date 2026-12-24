@@ -180,8 +180,13 @@ fn wait_unless_cancelled<T>(
     }
 }
 
+/// How long the sound may take to close once everything else has ended. (mpv
+/// sometimes never finishes, for example when PipeWire isn't running.)
+const SOUND_MUST_CLOSE_WITHIN: Duration = Duration::from_secs(1);
+
 struct MediaProcessor {
     handles: Vec<JoinHandle<Result<(), MyError>>>,
+    audio: Option<JoinHandle<Result<(), MyError>>>,
     barrier: Arc<Barrier>,
 }
 
@@ -189,6 +194,7 @@ impl MediaProcessor {
     pub fn new(n_threads: usize) -> Self {
         MediaProcessor {
             handles: Vec::with_capacity(n_threads),
+            audio: None,
             barrier: Arc::new(Barrier::new(n_threads)),
         }
     }
@@ -328,21 +334,32 @@ impl MediaProcessor {
         let opened = wait_unless_cancelled(&rx_ready, cancel);
         // Stopped: the thread ends by itself once it is done opening.
         if opened.is_some() {
-            self.handles.push(handle);
+            self.audio = Some(handle);
         }
         // Without a message, it ended (or panicked) while opening.
         matches!(opened, Some(Ok(())))
     }
 
-    /// Waits for every thread; returns the first error any of them hit.
+    /// Waits for every thread; returns the first error any of them hit. The
+    /// sound's comes last: it is left behind if it doesn't close in time.
     pub fn join_threads(self) -> Result<(), MyError> {
         let mut first_error = None;
-        for handle in self.handles {
+        let mut join = |handle: JoinHandle<Result<(), MyError>>| {
             let result = handle
                 .join()
                 .unwrap_or_else(|_| Err(MyError::Application("a playback thread panicked".into())));
             if let Err(error) = result {
                 first_error.get_or_insert(error);
+            }
+        };
+        self.handles.into_iter().for_each(&mut join);
+        if let Some(audio) = self.audio {
+            let ended = std::time::Instant::now();
+            while !audio.is_finished() && ended.elapsed() < SOUND_MUST_CLOSE_WITHIN {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if audio.is_finished() {
+                join(audio);
             }
         }
         first_error.map_or(Ok(()), Err)
@@ -831,6 +848,23 @@ mod tests {
         assert!(thread.join().is_err());
         assert!(lifecycle.finished.load(Ordering::Acquire));
         assert!(lifecycle.error.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn test_sound_that_never_closes_is_left_behind() {
+        let mut threads = MediaProcessor::new(2);
+        threads.handles.push(thread::spawn(|| Ok(())));
+        threads.audio = Some(thread::spawn(|| {
+            thread::sleep(Duration::from_secs(60));
+            Ok(())
+        }));
+        let started = std::time::Instant::now();
+        assert!(threads.join_threads().is_ok());
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        let mut threads = MediaProcessor::new(1);
+        threads.audio = Some(thread::spawn(|| Err(MyError::Audio("no sound".into()))));
+        assert!(threads.join_threads().is_err());
     }
 
     #[test]

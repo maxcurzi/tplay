@@ -47,6 +47,9 @@ impl MpvAudioPlayer {
                 ))
             })?;
 
+        // Without a sound device (a server, a container), play on in silence: the
+        // picture follows mpv's clock.
+        let _ = mpv.set_property("audio-fallback-to-null", "yes");
         mpv.set_property("keep-open", "yes")
             .map_err(|err| MyError::Audio(format!("Failed to set keep-open: {:?}", err)))?;
         // mpv only plays the sound, but on a network stream it would read

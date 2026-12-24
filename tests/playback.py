@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+"""Plays short clips with tplay in a real (pseudo) terminal, presses keys, and
+checks what ends up on the screen.
+
+    python3 tests/playback.py target/release/tplay [check ...]
+
+Needs ffmpeg; on Windows also `pip install pywinpty`. Works without a sound
+card and without a network. The clips are generated, nothing is downloaded.
+"""
+
+import codecs
+import concurrent.futures
+import os
+import pathlib
+import queue
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+
+WINDOWS = os.name == "nt"
+WIDTH, HEIGHT = 80, 24
+RIGHT = b"\x1b[C"
+EMOJI = "\U0001f311\U0001f312\U0001f313\U0001f314\U0001f315"
+
+
+# ---------------------------------------------------------------- the terminal
+
+
+class UnixTerminal:
+    def __init__(self, command, env):
+        import pty
+
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            time.sleep(0.2)  # until the size is set
+            os.execve(command[0], command, env)
+        self.resize(WIDTH, HEIGHT)
+
+    def resize(self, width, height):
+        import fcntl
+        import struct
+        import termios
+
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
+
+    def read(self):
+        try:
+            return os.read(self.fd, 65536)
+        except OSError:
+            return b""
+
+    def write(self, data):
+        os.write(self.fd, data)
+
+    def exit_code(self):
+        pid, status = os.waitpid(self.pid, os.WNOHANG)
+        return os.waitstatus_to_exitcode(status) if pid else None
+
+    def kill(self):
+        os.kill(self.pid, signal.SIGKILL)
+        os.waitpid(self.pid, 0)
+
+
+class WindowsTerminal:
+    def __init__(self, command, env):
+        import winpty
+
+        self.process = winpty.PtyProcess.spawn(command, env=env, dimensions=(HEIGHT, WIDTH))
+
+    def resize(self, width, height):
+        self.process.setwinsize(height, width)
+
+    def read(self):
+        try:
+            return self.process.read(65536).encode()
+        except EOFError:
+            return b""
+
+    def write(self, data):
+        self.process.write(data.decode())
+
+    def exit_code(self):
+        return None if self.process.isalive() else self.process.exitstatus
+
+    def kill(self):
+        # Not `terminate`: that fails if the process is just ending by itself.
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(self.process.pid)], capture_output=True)
+
+
+SEQUENCE = re.compile(r"\x1b\[([?0-9;]*)([A-Za-z])|\x1b\][^\x07]*\x07|([^\x1b])", re.S)
+COMPLETE = re.compile(r"\x1b(\[[?0-9;]*[A-Za-z]|\][^\x07]*\x07)")
+
+
+class Screen:
+    """What the terminal shows: a (character, foreground, background) per cell."""
+
+    def __init__(self, width=WIDTH, height=HEIGHT):
+        self.width, self.height = width, height
+        self.x = self.y = 0
+        self.fg = self.bg = None
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.rest = ""
+        self.clear()
+
+    def clear(self):
+        self.cells = [[(" ", None, None)] * self.width for _ in range(self.height)]
+
+    def feed(self, data):
+        text, self.rest = self.rest + self.decoder.decode(data), ""
+        last = text.rfind("\x1b")
+        if last >= 0 and not COMPLETE.match(text[last:]):
+            text, self.rest = text[:last], text[last:]
+        for match in SEQUENCE.finditer(text):
+            parameters, command, character = match.groups()
+            if character is not None:
+                self.put(character)
+            elif command == "H":
+                row, column = ((parameters or "1;1").split(";") + ["1"])[:2]
+                self.y, self.x = int(row or 1) - 1, int(column or 1) - 1
+            elif command and command in "ABCDG":
+                self.move(command, int(parameters or 1))
+            elif command == "J":
+                if parameters in ("2", "3"):
+                    self.clear()
+                else:
+                    self.erase_row(self.y, self.x)
+                    for y in range(self.y + 1, self.height):
+                        self.erase_row(y, 0)
+            elif command == "K":
+                self.erase_row(self.y, self.x)
+            elif command == "m":
+                self.style([int(n or 0) for n in parameters.split(";")])
+
+    def move(self, direction, by):
+        if direction == "G":
+            self.x = by - 1
+        elif direction in "CD":
+            self.x = max(self.x + (by if direction == "C" else -by), 0)
+        else:
+            self.y = min(max(self.y + (by if direction == "B" else -by), 0), self.height - 1)
+
+    def erase_row(self, y, start):
+        if y < self.height:
+            for x in range(min(start, self.width), self.width):
+                self.cells[y][x] = (" ", None, self.bg)
+
+    def put(self, character):
+        if character == "\r":
+            self.x = 0
+        elif character == "\n":
+            self.y = min(self.y + 1, self.height - 1)
+        elif character >= " ":
+            columns = 2 if unicodedata.east_asian_width(character) in "WF" else 1
+            if self.x + columns > self.width:
+                self.x, self.y = 0, min(self.y + 1, self.height - 1)
+            if self.y < self.height:
+                # The second half of a wide character shows nothing of its own.
+                for i, half in enumerate((character, "")[:columns]):
+                    self.cells[self.y][self.x + i] = (half, self.fg, self.bg)
+            self.x += columns
+
+    def style(self, codes):
+        i = 0
+        while i < len(codes):
+            if codes[i] == 0:
+                self.fg = self.bg = None
+            elif codes[i] in (38, 48) and codes[i + 1 : i + 2] == [2]:
+                color = tuple(codes[i + 2 : i + 5])
+                if codes[i] == 38:
+                    self.fg = color
+                else:
+                    self.bg = color
+                i += 4
+            i += 1
+
+    def filled(self):
+        """Share of the cells that show something."""
+        shown = sum(1 for row in self.cells for c, fg, bg in row if c != " " or fg or bg)
+        return shown / (self.width * self.height)
+
+    def colors(self):
+        return [color for row in self.cells for cell in row for color in cell[1:] if color]
+
+    def row(self, y):
+        return "".join(cell[0] for cell in self.cells[y]).strip()
+
+
+class Run:
+    """tplay, run to its end or for `seconds`. `keys` are (time, bytes to type or
+    (width, height) to resize to); times count from the first picture, or from the
+    start with `from_start`."""
+
+    def __init__(self, arguments, keys=(), seconds=8, from_start=False, env=None):
+        command = [str(TPLAY), *(str(a) for a in arguments)]
+        terminal = (WindowsTerminal if WINDOWS else UnixTerminal)(
+            command, {**os.environ, "TERM": "xterm-256color", **(env or {})}
+        )
+        output = queue.Queue()
+
+        def read():
+            while data := terminal.read():
+                output.put((time.monotonic(), data))
+
+        threading.Thread(target=read, daemon=True).start()
+        started = time.monotonic()
+        zero = started if from_start else None
+        received = 0
+        self.chunks, self.exit, self.ended = [], None, None
+        keys = sorted(keys, key=lambda key: key[0])
+        while True:
+            now = time.monotonic()
+            if zero is None and now - started > 40:
+                break  # no picture
+            if zero is not None and now - zero > seconds:
+                break
+            while zero is not None and keys and now - zero >= keys[0][0]:
+                key = keys.pop(0)[1]
+                if isinstance(key, tuple):
+                    terminal.resize(*key)
+                else:
+                    terminal.write(key)
+            try:
+                at, data = output.get(timeout=0.01)
+                self.chunks.append([at, data])
+                received += len(data)
+                if zero is None and received > 1500:  # more than preparing the screen takes
+                    zero = at
+            except queue.Empty:
+                self.exit = terminal.exit_code()
+                if self.exit is not None:
+                    self.ended = now
+                    break
+        if self.exit is None:
+            terminal.kill()
+        else:
+            time.sleep(0.2)
+            while not output.empty():
+                self.chunks.append(list(output.get()))
+        zero = zero or started
+        self.ended = self.ended and self.ended - zero
+        for chunk in self.chunks:
+            chunk[0] -= zero
+
+    def screen(self, until=1e9, width=WIDTH, height=HEIGHT):
+        screen = Screen(width, height)
+        for at, data in self.chunks:
+            if at <= until:
+                screen.feed(data)
+        return screen
+
+    def updates(self, start, end):
+        """How many times a second the picture changes, up to 20. Without the last
+        row, which subtitles use."""
+        screen, changes, shown, slice_ = Screen(), 0, None, None
+        for at, data in [*self.chunks, (end, b"")]:
+            if at > end:
+                break
+            if int(at * 20) != slice_:
+                slice_ = int(at * 20)
+                now = [list(row) for row in screen.cells[:-1]]
+                changes += at > start and now != shown
+                shown = now
+            screen.feed(data)
+        return changes / (end - start)
+
+    def drawn(self, start, end=1e9):
+        """Bytes sent to the terminal."""
+        return sum(len(data) for at, data in self.chunks if start <= at < end)
+
+    def text(self):
+        output = b"".join(data for _, data in self.chunks)
+        return re.sub(rb"\x1b\[[?0-9;]*[A-Za-z]|\x1b\][^\x07]*\x07", b"", output).decode("utf-8", "replace")
+
+
+# ------------------------------------------------------------------- the checks
+
+CHECKS = {}
+
+
+class Skipped(Exception):
+    pass
+
+
+def check(function):
+    CHECKS[function.__name__] = function
+    return function
+
+
+def moving(run, start, end, what):
+    rate = run.updates(start, end)
+    assert rate >= 5, f"{what}: the picture changed {rate:.1f} times a second"
+
+
+def full(screen, what, share=0.9):
+    assert screen.filled() >= share, f"{what}: only {screen.filled():.0%} of the screen is filled"
+
+
+def every_mode(modes):
+    for mode in modes:
+        run = Run(["-s", CLIP], [(0.5, mode.encode())], 3)
+        moving(run, 1, 3, f"mode {mode}")
+        full(run.screen(), f"mode {mode}")
+
+
+@check
+def modes_0_to_4():
+    every_mode("01234")
+
+
+@check
+def modes_5_to_9():
+    every_mode("56789")
+
+
+@check
+def options_that_change_the_picture():
+    for options in (["-s"], ["-s", "-n"], ["-n"], ["-s", "--smooth"], ["-s", "-a"], ["-s", "-c", " .:#"]):
+        run = Run([*options, CLIP], seconds=3)
+        moving(run, 1, 3, " ".join(options))
+        full(run.screen(), " ".join(options), 0.9 if "-s" in options else 0.8)
+
+
+@check
+def wide_characters():
+    run = Run(["-s", "-w", "2", "-c", EMOJI, CLIP], seconds=3)
+    moving(run, 1, 3, "--w-mod 2")
+    full(run.screen(), "--w-mod 2")
+    # The same shape as with narrow characters (16:9: most of the rows).
+    shown = Run(["-w", "2", "-c", EMOJI, CLIP], seconds=2).screen()
+    rows = sum(1 for y in range(HEIGHT) if shown.row(y))
+    assert rows >= 18, f"the picture is only {rows} rows high"
+
+
+@check
+def subtitles():
+    run = Run(["-s", CLIP], [(0.5, b"4"), (2, b"C"), (5, b"c"), (7, b"C")], 9)
+    moving(run, 1, 2, "before")
+    moving(run, 3, 7, "with subtitles")
+    moving(run, 7.5, 9, "after")
+    first, second = (run.screen(at).row(HEIGHT - 1) for at in (4.8, 6.8))
+    assert first == "First track", f"the subtitle line says {first!r}"
+    assert second == "Second track", f"after `c`, the subtitle line says {second!r}"
+
+
+@check
+def redraws_while_paused():
+    for key, what in ((b"g", "g"), (b"5", "5"), (RIGHT, "a seek")):
+        for mode in b"1", b"4":
+            if (key, mode) != (b"5", b"5"):
+                run = Run(["-s", CLIP], [(0.5, mode), (1.5, b" "), (2.5, key)], 4)
+                still = run.drawn(2.1, 2.5)
+                assert still < 200, f"it isn't paused: {still} bytes drawn"
+                changed = run.drawn(2.5)
+                assert changed > 500, f"{what} in mode {mode.decode()}: {changed} bytes drawn"
+
+
+@check
+def resizes_while_paused():
+    run = Run(["-s", CLIP], [(0.5, b"4"), (1.5, b" "), (2.5, (60, 20))], 4.5)
+    # Only what was drawn for the new size.
+    screen = Screen(60, 20)
+    for at, data in run.chunks:
+        if at >= 2.5:
+            screen.feed(data)
+    full(screen, "after resizing")
+
+
+@check
+def grayscale():
+    for mode in "345":
+        run = Run(["-s", CLIP], [(0.5, mode.encode()), (1.5, b"g")], 3.5)
+        colors = run.screen().colors()
+        colored = sum(1 for color in colors if max(color) - min(color) > 8)
+        assert not colored, f"mode {mode}: {colored} of {len(colors)} cells are still in color"
+        assert len(set(colors)) >= 5, f"mode {mode}: only {len(set(colors))} shades"
+
+
+@check
+def quits():
+    for key in b"q", b"\x03", b"\x1b":
+        run = Run(["-s", CLIP], [(1, key)], 6)
+        assert run.exit == 0, f"{key!r}: exit code {run.exit}"
+        assert run.ended < 3, f"{key!r}: took {run.ended - 1:.1f} s"
+
+
+@check
+def ends_by_itself():
+    run = Run(["-s", "-x", SHORT], seconds=15)
+    assert run.exit == 0, f"exit code {run.exit}"
+    assert run.ended < 8, f"a 3 s clip took {run.ended:.1f} s"
+
+
+@check
+def loops():
+    run = Run(["-s", "-l", SHORT], seconds=7)
+    moving(run, 5, 7, "after the end of the clip")
+
+
+@check
+def pictures():
+    for file in PICTURE, GIF:
+        run = Run(["-s", file], [(2, b"q")], 6, from_start=False)
+        full(run.screen(1.9), file.name)
+        assert run.exit == 0, f"{file.name}: exit code {run.exit}"
+
+
+@check
+def errors():
+    for arguments, message in (
+        (["no-such-file.mp4"], "no-such-file.mp4"),
+        (["--fps=0", CLIP], "invalid frame rate"),
+        ([NOT_A_VIDEO], "Error"),
+    ):
+        run = Run(arguments, seconds=10, from_start=True)
+        assert run.exit == 1, f"{arguments[0]}: exit code {run.exit}"
+        assert message in re.sub(r"\s+", " ", run.text()), f"{arguments[0]}: said {run.text()[-200:]!r}"
+
+
+@check
+def quits_while_opening_youtube():
+    if WINDOWS:
+        raise Skipped("needs a program to stand in for yt-dlp")
+    folder = pathlib.Path(tempfile.mkdtemp(dir=FOLDER))
+    fake = folder / "yt-dlp"
+    seconds = f"97.{os.getpid()}"
+    fake.write_text(f"#!/bin/sh\nsleep {seconds} &\nwait\n")
+    fake.chmod(0o755)
+    for key in b"q", b"\x03":
+        run = Run(
+            ["-b", "none", "https://www.youtube.com/watch?v=x"],
+            [(2, key)],
+            12,
+            from_start=True,
+            env={"PATH": f"{folder}{os.pathsep}{os.environ['PATH']}"},
+        )
+        assert run.exit == 0, f"{key!r}: exit code {run.exit}"
+        assert run.ended < 4, f"{key!r}: took {run.ended - 2:.1f} s"
+        time.sleep(0.5)
+        left = subprocess.run(["pgrep", "-f", f"sleep {seconds}"], capture_output=True, text=True).stdout.split()
+        assert not left, f"{key!r}: what yt-dlp started is still running"
+
+
+# ---------------------------------------------------------------------- running
+
+
+def make_clips():
+    def ffmpeg(*arguments):
+        subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, arguments)], check=True)
+
+    for number, text in enumerate(("First track", "Second track")):
+        (FOLDER / f"{number}.srt").write_text(f"1\n00:00:00,000 --> 00:00:30,000\n{text}\n")
+    NOT_A_VIDEO.write_text("This is not a video.\n")
+    picture = ["-f", "lavfi", "-i", "testsrc2=s=640x360:r=30"]
+    sound = ["-f", "lavfi", "-i", "sine=f=440:r=48000"]
+    h264 = ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"]
+    tracks = ["-i", FOLDER / "0.srt", "-i", FOLDER / "1.srt"]
+    maps = ["-map", "0", "-map", "1", "-map", "2", "-map", "3"]
+    ffmpeg(*picture, *sound, *tracks, *maps, "-t", 30, *h264, "-c:a", "aac", "-c:s", "srt", CLIP)
+    ffmpeg(*picture, "-t", 3, *h264, SHORT)
+    ffmpeg(*picture, "-frames:v", 1, PICTURE)
+    ffmpeg(*picture, "-t", 1, "-vf", "fps=10,scale=160:-1", GIF)
+
+
+def attempt(name):
+    """How a check went. It has failed if it fails twice: a busy machine can spoil
+    one attempt."""
+    problem = ""
+    for _ in range(2):
+        try:
+            CHECKS[name]()
+            return "ok", problem and f"on the second attempt; the first: {problem}"
+        except Skipped as reason:
+            return "skip", str(reason)
+        except AssertionError as error:
+            problem = str(error)
+        except Exception as error:  # the terminal can fail as well
+            problem = repr(error)
+    return "FAIL", problem
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    TPLAY = pathlib.Path(sys.argv[1]).resolve()
+    names = sys.argv[2:] or list(CHECKS)
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+        FOLDER = pathlib.Path(folder)
+        CLIP, SHORT = FOLDER / "clip.mkv", FOLDER / "short.mp4"
+        PICTURE, GIF, NOT_A_VIDEO = FOLDER / "picture.png", FOLDER / "moving.gif", FOLDER / "text.mp4"
+        make_clips()
+        failed = 0
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            for name, (result, why) in zip(names, pool.map(attempt, names)):
+                print(f"{result:4} {name.replace('_', ' ')}{why and f': {why}'}", flush=True)
+                failed += result == "FAIL"
+    sys.exit(f"{failed} of {len(names)} checks failed" if failed else 0)
