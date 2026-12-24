@@ -86,7 +86,8 @@ class WindowsTerminal:
         return None if self.process.isalive() else self.process.exitstatus
 
     def kill(self):
-        self.process.terminate(force=True)
+        # Not `terminate`: that fails if the process is just ending by itself.
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(self.process.pid)], capture_output=True)
 
 
 SEQUENCE = re.compile(r"\x1b\[([?0-9;]*)([A-Za-z])|\x1b\][^\x07]*\x07|([^\x1b])", re.S)
@@ -440,6 +441,8 @@ def attempt(name):
             return "skip", str(reason)
         except AssertionError as error:
             problem = str(error)
+        except Exception as error:  # the terminal can fail as well
+            problem = repr(error)
     return "FAIL", problem
 
 
