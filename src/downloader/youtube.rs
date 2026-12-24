@@ -5,8 +5,11 @@
 //! The function returns a temporary file path to the downloaded video.
 //! The temporary file is deleted when the file is closed.
 //! The temporary file is created in a temporary directory (OS dependent).
-use crate::common::errors::MyError;
-use std::process::{Command, Stdio};
+use crate::common::{errors::MyError, sync::Cancel};
+use std::fs::File;
+use std::io::{ErrorKind, Read, Seek};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::Duration;
 use tempfile::{self, TempPath};
 
 /// Direct URLs for a YouTube video, as returned by `yt-dlp -g`.
@@ -43,34 +46,25 @@ const STREAM_FORMAT: &str =
 ///
 /// * `Ok(StreamUrls)` - The direct streaming URLs.
 /// * `Err(MyError)` - An error if URL extraction fails.
-pub fn get_streaming_url(url: &str, browser: Option<&str>) -> Result<StreamUrls, MyError> {
-    if Command::new("yt-dlp").output().is_err() {
-        return Err(MyError::Application(
-            "yt-dlp is not installed.
-To view YouTube videos Please install it and try again.
-See https://github.com/yt-dlp/yt-dlp/wiki/Installation"
-                .to_string(),
-        ));
-    };
-
+pub fn get_streaming_url(
+    url: &str,
+    browser: Option<&str>,
+    cancel: &Cancel,
+) -> Result<StreamUrls, MyError> {
     let mut cmd = Command::new("yt-dlp");
     cmd.arg("-g").arg("-f").arg(STREAM_FORMAT);
     if let Some(browser) = browser {
         cmd.arg("--cookies-from-browser").arg(browser);
     }
-    let output = cmd
-        .arg(url)
-        .output()
-        .map_err(|e| MyError::Application(format!("Failed to run yt-dlp: {}", e)))?;
-
-    if !output.status.success() {
+    let mut stdout = tempfile::tempfile()?;
+    let (status, stderr) = run(cmd.arg(url), stdout.try_clone()?, cancel)?;
+    if !status.success() {
         return Err(MyError::Application(format!(
-            "yt-dlp failed to extract URL: {}",
-            String::from_utf8_lossy(&output.stderr)
+            "yt-dlp failed to extract URL: {stderr}"
         )));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = read_back(&mut stdout)?;
     // With a `video+audio` selection yt-dlp prints the video URL first, then
     // the audio URL. A muxed selection prints a single line.
     let mut urls = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
@@ -104,16 +98,11 @@ See https://github.com/yt-dlp/yt-dlp/wiki/Installation"
 /// * `yt-dlp` is not installed on the system.
 /// * The video download fails for any reason.
 /// * There is an issue with creating or writing to the temporary file.
-pub fn download_video(url: &str, browser: Option<&str>) -> Result<TempPath, MyError> {
-    // Check that yt-dlp is installed
-    if Command::new("yt-dlp").output().is_err() {
-        return Err(MyError::Application(
-            "yt-dlp is not installed.
-To view YouTube videos Please install it and try again.
-See https://github.com/yt-dlp/yt-dlp/wiki/Installation"
-                .to_string(),
-        ));
-    };
+pub fn download_video(
+    url: &str,
+    browser: Option<&str>,
+    cancel: &Cancel,
+) -> Result<TempPath, MyError> {
     // Create a temporary file in the current working directory with the prefix "my_temp_file_" and the suffix ".mp4"
     let temp_file = tempfile::Builder::new()
         .prefix("my_temp_file_")
@@ -125,20 +114,10 @@ See https://github.com/yt-dlp/yt-dlp/wiki/Installation"
     if let Some(browser) = browser {
         cmd.arg("--cookies-from-browser").arg(browser);
     }
-    cmd.arg("-o")
-        .arg("-")
-        .stderr(Stdio::piped())
-        .stdout(Stdio::from(temp_file.as_file().try_clone()?));
+    cmd.arg("-o").arg("-");
+    let (status, stderr) = run(&mut cmd, temp_file.as_file().try_clone()?, cancel)?;
 
-    let child = cmd
-        .spawn()
-        .map_err(|e| MyError::Application(e.to_string()))?;
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| MyError::Application(e.to_string()))?;
-
-    if output.status.success() {
+    if status.success() {
         // Flush the buffer to ensure that all the data is written to disk
         temp_file
             .as_file()
@@ -151,8 +130,115 @@ See https://github.com/yt-dlp/yt-dlp/wiki/Installation"
         Ok(temp_file_path)
     } else {
         Err(MyError::Application(format!(
-            "Error downloading video: {}",
-            String::from_utf8_lossy(&output.stderr)
+            "Error downloading video: {stderr}"
         )))
+    }
+}
+
+/// Runs yt-dlp to its end, with its output going to `stdout`; returns how it
+/// ended and what it wrote to stderr. When `cancel` is set, kills it instead.
+fn run(
+    command: &mut Command,
+    stdout: File,
+    cancel: &Cancel,
+) -> Result<(ExitStatus, String), MyError> {
+    if cancel.is_cancelled() {
+        return Err(MyError::Application("stopped".to_string()));
+    }
+    // To files rather than pipes: nobody has to read them while it runs.
+    let mut stderr = tempfile::tempfile()?;
+    command
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr.try_clone()?);
+    // Its own process group, so that the ffmpeg it may start goes with it.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(command, 0);
+    let mut child = command.spawn().map_err(|e| match e.kind() {
+        ErrorKind::NotFound => MyError::Application(
+            "yt-dlp is not installed.
+To view YouTube videos Please install it and try again.
+See https://github.com/yt-dlp/yt-dlp/wiki/Installation"
+                .to_string(),
+        ),
+        _ => MyError::Application(format!("Failed to run yt-dlp: {e}")),
+    })?;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok((status, read_back(&mut stderr)?));
+        }
+        if cancel.is_cancelled() {
+            kill(&mut child);
+            return Err(MyError::Application("stopped".to_string()));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Kills a process started by `run`, and whatever it started.
+fn kill(child: &mut Child) {
+    // SAFETY: a plain system call; the group is the child's own, and the child
+    // hasn't been waited for yet, so its id can't have been reused.
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+    }
+    #[cfg(windows)]
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &child.id().to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// What a process wrote to `file`.
+fn read_back(file: &mut File) -> Result<String, MyError> {
+    let mut bytes = Vec::new();
+    file.rewind()?;
+    file.read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn sh(script: &str, cancel: &Cancel) -> (Result<(ExitStatus, String), MyError>, String) {
+        let mut out = tempfile::tempfile().unwrap();
+        let mut command = Command::new("sh");
+        let result = run(
+            command.arg("-c").arg(script),
+            out.try_clone().unwrap(),
+            cancel,
+        );
+        (result, read_back(&mut out).unwrap())
+    }
+
+    #[test]
+    fn test_run_collects_output_and_status() {
+        let (result, out) = sh("echo url; echo oops >&2; exit 3", &Cancel::default());
+        let (status, err) = result.unwrap();
+        assert_eq!(
+            (status.code(), err.as_str(), out.as_str()),
+            (Some(3), "oops\n", "url\n")
+        );
+    }
+
+    #[test]
+    fn test_run_is_killed_when_cancelled() {
+        let cancel = Cancel::default();
+        let canceller = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            canceller.cancel();
+        });
+        let started = Instant::now();
+        // The inner sleep stands for the ffmpeg that yt-dlp starts.
+        let (result, _) = sh("sleep 20 & wait", &cancel);
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

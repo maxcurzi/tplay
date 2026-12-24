@@ -8,7 +8,10 @@ use crate::common::errors::MyError;
 use crate::common::sync::PlaybackClock;
 use crossbeam_channel::{Receiver, select};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// How long the player may have nothing to play before playback fails.
+const SOUND_MUST_OPEN_WITHIN: Duration = Duration::from_secs(3);
 
 /// Represents the playback state of the Runner.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -41,6 +44,8 @@ pub struct Runner {
 pub enum Control {
     /// Command to toggle between pause and continue playback.
     PauseContinue,
+    /// Command to pause (true) or resume (false), whatever the state is now.
+    SetPaused(bool),
     /// Replay the audio
     Replay,
     /// Command to toggle between mute and unmute.
@@ -49,6 +54,8 @@ pub enum Control {
     /// Command to increase and decrease the volume of the audio
     VolumeUp,
     VolumeDown,
+    /// Set the volume, in percent.
+    SetVolume(f64),
 
     /// Command to stop the playback and exit the Runner.
     Exit,
@@ -101,23 +108,26 @@ impl Runner {
             clock.set_paused(false);
         }
 
+        let mut silent_since = None;
         while self.state != State::Stopped {
+            // The picture follows the sound: without any it would stand still
+            // for good. (The player is also idle for a moment before it opens the
+            // file, so give it some time.)
+            if self.audio_player.player.has_nothing_to_play() {
+                let since = *silent_since.get_or_insert_with(Instant::now);
+                if since.elapsed() > SOUND_MUST_OPEN_WITHIN {
+                    return Err(MyError::Audio("the sound could not be opened".to_string()));
+                }
+            } else {
+                silent_since = None;
+            }
             self.update_subtitle();
             self.update_playback_clock();
             select! {
                 recv(self.rx_controls) -> msg => {
                     match msg.unwrap() {
-                        Control::PauseContinue => {
-                            self.state = match self.state {
-                                State::Running => State::Paused,
-                                State::Paused => State::Running,
-                                State::Stopped => State::Stopped,
-                            };
-                            self.audio_player.player.toggle_play()?;
-                            if let Some(ref clock) = self.playback_clock {
-                                clock.set_paused(self.state == State::Paused);
-                            }
-                        },
+                        Control::PauseContinue => self.set_paused(self.state == State::Running)?,
+                        Control::SetPaused(paused) => self.set_paused(paused)?,
                         Control::MuteUnmute => {
                             self.audio_player.player.toggle_mute()?;
                         },
@@ -128,6 +138,9 @@ impl Runner {
 
                         Control::VolumeDown =>{
                             let _ = self.audio_player.player.volume_down();
+                        },
+                        Control::SetVolume(percent) => {
+                            let _ = self.audio_player.player.set_volume(percent);
                         },
                         Control::Replay => {
                             let _ = self.audio_player.player.rewind();
@@ -178,6 +191,28 @@ impl Runner {
                 },
                 default(Duration::from_millis(16)) => {}
             }
+        }
+        Ok(())
+    }
+
+    /// Pauses or resumes, unless it already is.
+    fn set_paused(&mut self, paused: bool) -> Result<(), MyError> {
+        let state = if paused {
+            State::Paused
+        } else {
+            State::Running
+        };
+        if self.state == State::Stopped || self.state == state {
+            return Ok(());
+        }
+        self.state = state;
+        if paused {
+            self.audio_player.player.pause()?;
+        } else {
+            self.audio_player.player.resume()?;
+        }
+        if let Some(ref clock) = self.playback_clock {
+            clock.set_paused(paused);
         }
         Ok(())
     }

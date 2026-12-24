@@ -2,6 +2,7 @@
 name = "tplay"
 version = "0.11.0"
 edition = "2024"
+rust-version = "1.88"
 authors = ["Max Curzi <massimiliano.curzi@gmail.com>"]
 description = "A media player that visualizes images and videos as ASCII art directly in the terminal (with sound)."
 repository = "https://github.com/maxcurzi/tplay"
@@ -32,7 +33,8 @@ default-run = "tplay"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-clap = { version = "4.2", features = ["derive"] }
+# The `tplay` command only (the `cli` feature).
+clap = { version = "4.2", features = ["derive"], optional = true }
 crossterm = "0.28"
 gif = "0.13.1"
 gif-dispose = "5.0.0-beta.2"
@@ -40,9 +42,9 @@ libwebp-sys = "0.11"
 image = "0.25"
 thiserror = "2.0"
 fast_image_resize = "5.0.0"
-youtube_dl = "0.10"
 tempfile = "3.5"
 url = "2.3"
+unicode-width = "0.2"
 serde_json = "1.0"
 ffmpeg-next = "9.0.0"
 crossbeam-channel = "0.5"
@@ -53,9 +55,17 @@ libmpv = { version = "5.0.3", package = "libmpv2", optional = true } # MPV 0.35+
 rodio = { version = "0.20.1", optional = true } # Audio playback alternative to mpv
 reqwest = { version = "0.12", features = ["blocking"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lib]
+name = "tplay"
+path = "src/lib.rs"
+
 [[bin]]
 name = "tplay"
 path = "src/main.rs"
+required-features = ["cli"]
 
 [package.metadata.deb]
 maintainer = "Max Curzi <massimiliano.curzi@gmail.com>"
@@ -66,6 +76,9 @@ mpv = []
 rodio_audio = []
 
 [features]
-default = ["mpv"]
+# `cli` builds the `tplay` command; a program using the library can leave
+# it out with `default-features = false` (keeping `mpv` for sound).
+default = ["mpv", "cli"]
+cli = ["dep:clap"]
 mpv = ["libmpv"]
 rodio_audio = ["rodio"]

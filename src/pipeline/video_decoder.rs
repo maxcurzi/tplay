@@ -3,12 +3,12 @@
 //! Provides frame-by-frame video decoding, seeking, and position tracking
 //! using the `ffmpeg-next` crate (Rust bindings to libavformat/libavcodec/libswscale).
 
-use crate::common::errors::*;
+use crate::common::{errors::*, sync::Cancel};
 use image::{DynamicImage, ImageBuffer, Rgb};
 
 use ffmpeg_next as ffmpeg;
 use ffmpeg_next::Dictionary;
-use ffmpeg_next::format::{Pixel, input, input_with_dictionary};
+use ffmpeg_next::format::{Pixel, input_with_interrupt, input_with_interrupt_and_dictionary};
 use ffmpeg_next::media::Type;
 use ffmpeg_next::software::scaling::{context::Context as ScalingContext, flag::Flags};
 use ffmpeg_next::util::frame::video::Video as FfmpegFrame;
@@ -33,6 +33,22 @@ fn ensure_ffmpeg_init() {
         // to avoid dumping noise to stderr on exit.
         ffmpeg::log::set_level(ffmpeg::log::Level::Fatal);
     });
+}
+
+/// Whether an http(s) URL points at this computer.
+fn is_loopback(url: &str) -> bool {
+    let rest = url.split("://").nth(1).unwrap_or_default();
+    let host = rest.split(['/', '?']).next().unwrap_or_default();
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let host = if host.starts_with('[') {
+        host.split(']')
+            .next()
+            .unwrap_or_default()
+            .trim_start_matches('[')
+    } else {
+        host.split(':').next().unwrap_or_default()
+    };
+    host == "localhost" || host == "::1" || host.starts_with("127.")
 }
 
 /// Returns true if the path looks like a streaming URL that FFmpeg can open directly.
@@ -91,6 +107,9 @@ pub struct VideoDecoder {
     stream_duration: i64,
     /// Current frame position (0-based), tracked manually.
     current_frame: i64,
+    /// The position in seconds (from the last frame's own timestamp):
+    /// what playback syncs on, whatever frame rate the file claims.
+    current_secs: f64,
     /// FPS of the video stream.
     fps: f64,
     /// Whether we've reached EOF.
@@ -104,6 +123,8 @@ pub struct VideoDecoder {
     /// so that `current_frame` starts at 0 — matching mpv's `time-pos` behaviour.
     /// `None` until the first frame is decoded.
     pts_offset_secs: Option<f64>,
+    /// The file's start time (seconds), when it says.
+    start_offset: Option<f64>,
 }
 
 // SAFETY: The raw pointers in ffmpeg-next's ScalingContext and decoder contexts
@@ -121,7 +142,13 @@ pub(crate) enum OpenError {
 impl VideoDecoder {
     /// Opens a video file and prepares the decoder.
     pub fn open(path: &str) -> Result<Self, MyError> {
-        Self::try_open(path).map_err(|e| match e {
+        Self::open_cancellable(path, &Cancel::default())
+    }
+
+    /// Like `open`, but setting `cancel` interrupts reading from the network,
+    /// now and during playback.
+    pub fn open_cancellable(path: &str, cancel: &Cancel) -> Result<Self, MyError> {
+        Self::try_open(path, cancel).map_err(|e| match e {
             OpenError::Forbidden => MyError::Application(format!(
                 "{}: {} (HTTP 403 Forbidden)",
                 ERROR_OPENING_VIDEO, path
@@ -130,13 +157,18 @@ impl VideoDecoder {
         })
     }
 
-    /// Like `open`, but tells a 403 Forbidden answer apart from other errors.
-    pub(crate) fn try_open(path: &str) -> Result<Self, OpenError> {
+    /// Like `open_cancellable`, but tells a 403 Forbidden answer apart from
+    /// other errors.
+    pub(crate) fn try_open(path: &str, cancel: &Cancel) -> Result<Self, OpenError> {
         ensure_ffmpeg_init();
 
-        let is_streaming = path.starts_with("http://") || path.starts_with("https://");
+        let is_network = path.starts_with("http://") || path.starts_with("https://");
+        // A stream from this computer (an app's local server) reads as fast
+        // as a file: seek in it exactly, like one, rather than with the
+        // allowances made for slow, rate-limited streams.
+        let is_streaming = is_network && !is_loopback(path);
 
-        let input_ctx = if is_streaming {
+        let input_ctx = if is_network {
             let mut opts = Dictionary::new();
             // Buffer up to 5 MB before starting playback to reduce stutter
             opts.set("buffer_size", "5242880");
@@ -161,9 +193,11 @@ impl VideoDecoder {
             if path.contains(".googlevideo.com/") {
                 opts.set("request_size", "10485760");
             }
-            input_with_dictionary(&path, opts)
+            let cancel = cancel.clone();
+            input_with_interrupt_and_dictionary(&path, move || cancel.is_cancelled(), opts)
         } else {
-            input(&path)
+            let cancel = cancel.clone();
+            input_with_interrupt(&path, move || cancel.is_cancelled())
         }
         .map_err(|e| match e {
             ffmpeg::Error::HttpForbidden => OpenError::Forbidden,
@@ -240,6 +274,15 @@ impl VideoDecoder {
             ))
         })?;
 
+        // Positions count from the file's start time, as mpv's do (it
+        // rebases on it), so the picture and the sound agree whether playback
+        // starts at the top or partway in.
+        // SAFETY: reads a plain field of the open format context.
+        let start_offset = match unsafe { (*input_ctx.as_ptr()).start_time } {
+            t if t == i64::MIN => None,
+            t => Some(t as f64 / 1_000_000.0),
+        };
+
         Ok(Self {
             input_ctx,
             video_stream_index,
@@ -252,11 +295,13 @@ impl VideoDecoder {
             time_base,
             stream_duration,
             current_frame: 0,
+            current_secs: 0.0,
             fps,
             eof: false,
             draining: false,
             is_streaming,
-            pts_offset_secs: None,
+            pts_offset_secs: start_offset,
+            start_offset,
         })
     }
 
@@ -407,8 +452,10 @@ impl VideoDecoder {
                 // matching mpv's `time-pos` which always starts at 0.
                 let offset = *self.pts_offset_secs.get_or_insert(secs);
                 self.current_frame = ((secs - offset) * self.fps).round() as i64;
+                self.current_secs = (secs - offset).max(0.0);
             } else {
                 self.current_frame += 1;
+                self.current_secs += 1.0 / self.fps.max(1.0);
             }
             Some(decoded)
         } else {
@@ -449,7 +496,8 @@ impl VideoDecoder {
         self.decoder.flush();
         self.last_decoded = None;
         self.current_frame = 0;
-        self.pts_offset_secs = None;
+        self.current_secs = 0.0;
+        self.pts_offset_secs = self.start_offset;
         self.eof = false;
         self.draining = false;
     }
@@ -469,7 +517,7 @@ impl VideoDecoder {
     /// Returns `true` if the seek was (at least partially) successful.
     pub fn seek_seconds(&mut self, seconds: f64) -> bool {
         // Compute current position in seconds
-        let current_secs = self.current_frame as f64 / self.fps;
+        let current_secs = self.current_secs;
         let target_secs = (current_secs + seconds).max(0.0);
 
         self.seek_to_seconds(target_secs)
@@ -576,6 +624,7 @@ impl VideoDecoder {
                 / self.time_base.denominator() as f64;
             let offset = *self.pts_offset_secs.get_or_insert(secs);
             self.current_frame = ((secs - offset) * self.fps).round() as i64;
+            self.current_secs = (secs - offset).max(0.0);
 
             if pts >= target_ts {
                 return true;
@@ -585,6 +634,7 @@ impl VideoDecoder {
     }
 
     /// Seeks to a specific frame index (0-based).
+    #[cfg(test)]
     pub fn seek_to_frame(&mut self, target_frame: usize) {
         let target_secs = target_frame as f64 / self.fps;
         self.seek_to_seconds(target_secs);
@@ -593,6 +643,11 @@ impl VideoDecoder {
     /// Returns the current frame position (0-based).
     pub fn get_position_frames(&self) -> i64 {
         self.current_frame
+    }
+
+    /// The position in seconds.
+    pub fn position_secs(&self) -> f64 {
+        self.current_secs
     }
 }
 
@@ -673,6 +728,15 @@ pub(crate) mod tests {
 
         assert!(status.success(), "ffmpeg failed to create test video");
         tmp
+    }
+
+    #[test]
+    fn test_is_loopback() {
+        assert!(is_loopback("http://127.0.0.1:5000/a/index.m3u8"));
+        assert!(is_loopback("http://localhost/x"));
+        assert!(is_loopback("http://[::1]:80/x"));
+        assert!(!is_loopback("https://rr1.googlevideo.com/videoplayback"));
+        assert!(!is_loopback("http://example.com:127/x"));
     }
 
     #[test]
@@ -869,7 +933,7 @@ pub(crate) mod tests {
     #[test]
     fn test_try_open_invalid_path_is_not_forbidden() {
         // Only a 403 is retried when a stream opens; anything else isn't.
-        let result = VideoDecoder::try_open("/nonexistent/path/to/video.mp4");
+        let result = VideoDecoder::try_open("/nonexistent/path/to/video.mp4", &Cancel::default());
         assert!(matches!(result, Err(OpenError::Other(_))));
     }
 

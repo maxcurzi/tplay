@@ -10,6 +10,10 @@ pub struct MpvAudioPlayer {
     mpv: Mpv,
     /// Current playback speed multiplier (1.0 = normal speed).
     current_speed: f64,
+    /// Where playback starts: the position until mpv reports one (it
+    /// reports none while it opens a stream, and 0 then would pull the
+    /// picture back to the top).
+    start_at: f64,
 }
 
 impl MpvAudioPlayer {
@@ -22,8 +26,9 @@ impl MpvAudioPlayer {
     /// # Returns
     ///
     /// A new AudioPlayer instance.
-    pub(crate) fn new(input_path: &str) -> Result<Self, MyError> {
-        let mpv = Mpv::new().expect("Failed to init MPV builder");
+    pub(crate) fn new(input_path: &str, start_at: Option<f64>) -> Result<Self, MyError> {
+        let mpv =
+            Mpv::new().map_err(|err| MyError::Audio(format!("Failed to start mpv: {err:?}")))?;
 
         mpv.set_property("vid", "no")
             .map_err(|err| MyError::Audio(format!("Failed to set no-video property: {:?}", err)))?;
@@ -44,6 +49,14 @@ impl MpvAudioPlayer {
 
         mpv.set_property("keep-open", "yes")
             .map_err(|err| MyError::Audio(format!("Failed to set keep-open: {:?}", err)))?;
+        // mpv only plays the sound, but on a network stream it would read
+        // (and download) up to an hour ahead, video included, and take the
+        // bandwidth the picture needs. A short buffer is plenty for sound.
+        let _ = mpv.set_property("cache-secs", 20);
+        let _ = mpv.set_property("demuxer-max-bytes", "64MiB");
+        if let Some(at) = start_at {
+            let _ = mpv.set_property("start", format!("{at:.3}"));
+        }
         mpv.command("loadfile", &[input_path])
             .map_err(|err| MyError::Audio(format!("Failed to load audio file: {:?}", err)))?;
         mpv.set_property("pause", true)
@@ -52,6 +65,7 @@ impl MpvAudioPlayer {
         Ok(Self {
             mpv,
             current_speed: 1.0,
+            start_at: start_at.unwrap_or(0.0),
         })
     }
 }
@@ -76,20 +90,6 @@ impl AudioPlayerControls for MpvAudioPlayer {
         self.mpv
             .set_property("pause", false)
             .map_err(|err| MyError::Audio(format!("{:?}", err)))
-    }
-
-    /// Toggles the playback state (play/pause) of the audio.
-    ///
-    /// # Returns
-    ///
-    /// A `Result` indicating success or an `MyError::Audio` error.
-    fn toggle_play(&mut self) -> Result<(), MyError> {
-        let paused = self
-            .mpv
-            .get_property("pause")
-            .map_err(|err| MyError::Audio(format!("{:?}", err)))?;
-
-        if paused { self.resume() } else { self.pause() }
     }
 
     /// Mutes the audio playback.
@@ -137,6 +137,12 @@ impl AudioPlayerControls for MpvAudioPlayer {
             .map_err(|err| MyError::Audio(format!("Volume up failed: {:?}", err)))
     }
 
+    fn set_volume(&mut self, percent: f64) -> Result<(), MyError> {
+        self.mpv
+            .set_property("volume", percent.clamp(0.0, 150.0))
+            .map_err(|err| MyError::Audio(format!("Set volume failed: {:?}", err)))
+    }
+
     /// Decreases the volume of the audio
     fn volume_down(&mut self) -> Result<(), MyError> {
         let current: f64 = self.mpv.get_property("volume").unwrap_or(100.0);
@@ -153,7 +159,9 @@ impl AudioPlayerControls for MpvAudioPlayer {
     /// A `Result` indicating success or an `MyError::Audio` error.
     fn stop(&mut self) -> Result<(), MyError> {
         self.mpv
-            .command("stop", &["false"])
+            // `stop` takes no argument but the optional flag `keep-playlist`;
+            // `false` made it fail with "invalid parameter" on every quit.
+            .command("stop", &[])
             .map_err(|err| MyError::Audio(format!("{:?}", err)))
     }
 
@@ -175,14 +183,16 @@ impl AudioPlayerControls for MpvAudioPlayer {
     fn seek(&mut self, seconds: f64) -> Result<(), MyError> {
         let seek_arg = format!("{}", seconds);
         self.mpv
-            .command("seek", &[&seek_arg, "relative"])
+            // Exact: mpv otherwise lands on a nearby keyframe, away from
+            // where the picture goes.
+            .command("seek", &[&seek_arg, "relative+exact"])
             .map_err(|err| MyError::Audio(format!("Seek failed: {:?}", err)))
     }
 
     fn seek_absolute(&mut self, seconds: f64) -> Result<(), MyError> {
         let seek_arg = format!("{}", seconds);
         self.mpv
-            .command("seek", &[&seek_arg, "absolute"])
+            .command("seek", &[&seek_arg, "absolute+exact"])
             .map_err(|err| MyError::Audio(format!("Seek absolute failed: {:?}", err)))
     }
 
@@ -190,7 +200,7 @@ impl AudioPlayerControls for MpvAudioPlayer {
         let percent = (pct * 100.0).clamp(0.0, 100.0);
         let seek_arg = format!("{}", percent);
         self.mpv
-            .command("seek", &[&seek_arg, "absolute-percent"])
+            .command("seek", &[&seek_arg, "absolute-percent+exact"])
             .map_err(|err| MyError::Audio(format!("Seek percent failed: {:?}", err)))
     }
 
@@ -249,7 +259,13 @@ impl AudioPlayerControls for MpvAudioPlayer {
     }
 
     fn get_position(&self) -> Duration {
-        let pos: f64 = self.mpv.get_property("time-pos").unwrap_or(0.0);
+        let pos: f64 = self.mpv.get_property("time-pos").unwrap_or(self.start_at);
         Duration::from_secs_f64(pos.max(0.0))
+    }
+
+    /// mpv opens the file after `loadfile` has returned, and goes idle if it
+    /// can't. (At the end of a file it doesn't: `keep-open`.)
+    fn has_nothing_to_play(&self) -> bool {
+        self.mpv.get_property("idle-active").unwrap_or(false)
     }
 }

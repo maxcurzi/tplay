@@ -10,17 +10,22 @@ use thiserror::Error;
 /// * `Terminal`: Terminal-related errors with a string description.
 /// * `Pipeline`: Image pipeline-related errors with a string description.
 /// * `Audio`: Audio-related errors with a string description.
-#[derive(Error, Debug)]
+#[derive(Error, Debug, Clone)]
+#[non_exhaustive]
 pub enum MyError {
+    /// Opening or running the media (a file, a link, FFmpeg).
     #[error("Application error: {0}")]
     Application(String),
 
+    /// Turning frames into characters or pixels.
     #[error("Image pipeline error: {0}")]
     Pipeline(String),
 
+    /// Writing to the terminal.
     #[error("Terminal error: {0}")]
     Terminal(String),
 
+    /// Playing the sound.
     #[error("Audio error: {0}")]
     Audio(String),
 }
@@ -53,8 +58,6 @@ pub const ERROR_DOWNLOADING_RESOURCE: &str = "Error downloading resource";
 pub const ERROR_OPENING_RESOURCE: &str = "Error opening resource";
 /// Error message for issues related to reading a GIF header.
 pub const ERROR_READING_GIF_HEADER: &str = "Cannot read GIF header";
-/// Error message for issues related to parsing a digit.
-pub const ERROR_PARSE_DIGIT_FAILED: &str = "Failed to parse digit";
 /// Error message for issue related to channel communication.
 pub const ERROR_CHANNEL: &str = "Error during channel communication";
 /// Error message for issues related to data processing.
