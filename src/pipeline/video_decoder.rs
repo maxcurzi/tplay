@@ -36,6 +36,19 @@ fn ensure_ffmpeg_init() {
 }
 
 /// Returns true if the path looks like a streaming URL that FFmpeg can open directly.
+/// Whether an http(s) URL points at this computer.
+fn is_loopback(url: &str) -> bool {
+    let rest = url.split("://").nth(1).unwrap_or_default();
+    let host = rest.split(['/', '?']).next().unwrap_or_default();
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let host = if host.starts_with('[') {
+        host.split(']').next().unwrap_or_default().trim_start_matches('[')
+    } else {
+        host.split(':').next().unwrap_or_default()
+    };
+    host == "localhost" || host == "::1" || host.starts_with("127.")
+}
+
 pub fn is_stream_url(path: &str) -> bool {
     const STREAM_SCHEMES: &[&str] = &[
         "http://",
@@ -104,6 +117,8 @@ pub struct VideoDecoder {
     /// so that `current_frame` starts at 0 — matching mpv's `time-pos` behaviour.
     /// `None` until the first frame is decoded.
     pts_offset_secs: Option<f64>,
+    /// The file's start time (seconds), when it says.
+    start_offset: Option<f64>,
 }
 
 // SAFETY: The raw pointers in ffmpeg-next's ScalingContext and decoder contexts
@@ -134,9 +149,13 @@ impl VideoDecoder {
     pub(crate) fn try_open(path: &str) -> Result<Self, OpenError> {
         ensure_ffmpeg_init();
 
-        let is_streaming = path.starts_with("http://") || path.starts_with("https://");
+        let is_network = path.starts_with("http://") || path.starts_with("https://");
+        // A stream from this computer (an app's local server) reads as fast
+        // as a file: seek in it exactly, like one, rather than with the
+        // allowances made for slow, rate-limited streams.
+        let is_streaming = is_network && !is_loopback(path);
 
-        let input_ctx = if is_streaming {
+        let input_ctx = if is_network {
             let mut opts = Dictionary::new();
             // Buffer up to 5 MB before starting playback to reduce stutter
             opts.set("buffer_size", "5242880");
@@ -240,6 +259,15 @@ impl VideoDecoder {
             ))
         })?;
 
+        // Positions count from the file's start time, as mpv's do (it
+        // rebases on it), so the picture and the sound agree whether playback
+        // starts at the top or partway in.
+        // SAFETY: reads a plain field of the open format context.
+        let start_offset = match unsafe { (*input_ctx.as_ptr()).start_time } {
+            t if t == i64::MIN => None,
+            t => Some(t as f64 / 1_000_000.0),
+        };
+
         Ok(Self {
             input_ctx,
             video_stream_index,
@@ -256,7 +284,8 @@ impl VideoDecoder {
             eof: false,
             draining: false,
             is_streaming,
-            pts_offset_secs: None,
+            pts_offset_secs: start_offset,
+            start_offset,
         })
     }
 
@@ -449,7 +478,7 @@ impl VideoDecoder {
         self.decoder.flush();
         self.last_decoded = None;
         self.current_frame = 0;
-        self.pts_offset_secs = None;
+        self.pts_offset_secs = self.start_offset;
         self.eof = false;
         self.draining = false;
     }
@@ -673,6 +702,15 @@ pub(crate) mod tests {
 
         assert!(status.success(), "ffmpeg failed to create test video");
         tmp
+    }
+
+    #[test]
+    fn test_is_loopback() {
+        assert!(is_loopback("http://127.0.0.1:5000/a/index.m3u8"));
+        assert!(is_loopback("http://localhost/x"));
+        assert!(is_loopback("http://[::1]:80/x"));
+        assert!(!is_loopback("https://rr1.googlevideo.com/videoplayback"));
+        assert!(!is_loopback("http://example.com:127/x"));
     }
 
     #[test]

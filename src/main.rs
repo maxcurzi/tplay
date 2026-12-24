@@ -94,6 +94,7 @@ fn main() -> Result<(), MyError> {
         loop_playback: args.loop_playback,
         char_map: args.char_map,
         start_mode: None,
+        start_at: None,
         gray: args.gray,
         w_mod: args.w_mod,
         allow_frame_skip: args.allow_frame_skip,

@@ -93,6 +93,8 @@ pub struct Options {
     pub char_map: String,
     /// Mode to start in (a [`modes`] constant, 0-9 as the keys); `None`: mode 0.
     pub start_mode: Option<u32>,
+    /// Start this many seconds in (picture and sound), instead of at the top.
+    pub start_at: Option<f64>,
     /// Start in grayscale.
     pub gray: bool,
     /// Width modifier (2 for char maps of double-width characters such as emoji).
@@ -117,6 +119,7 @@ impl Default for Options {
             loop_playback: false,
             char_map: DEFAULT_CHAR_MAP.to_string(),
             start_mode: None,
+            start_at: None,
             gray: false,
             w_mod: 1,
             allow_frame_skip: false,
@@ -245,13 +248,14 @@ impl MediaProcessor {
     pub fn launch_audio_thread(
         &mut self,
         file_path: String,
+        start_at: Option<f64>,
         rx_controls_audio: crossbeam_channel::Receiver<AudioControl>,
         subtitle_text: Option<Arc<RwLock<String>>>,
         playback_clock: Option<Arc<PlaybackClock>>,
     ) -> Result<(), MyError> {
         let barrier = Arc::clone(&self.barrier);
         let handle = thread::spawn(move || -> Result<(), MyError> {
-            let player = audio::player::AudioPlayer::new(&file_path)?;
+            let player = audio::player::AudioPlayer::new(&file_path, start_at)?;
             let mut runner = audio::runner::Runner::new(
                 player,
                 rx_controls_audio,
@@ -297,8 +301,12 @@ fn run_playback(input: &str, options: &Options, wiring: Wiring) -> Result<(), My
     } = wiring;
     let title = input.to_string();
     let media_data = open_media(input.to_string(), options.browser.clone())?;
-    let media = media_data.frame_iter;
+    let mut media = media_data.frame_iter;
     let fps = media_data.fps;
+    let start_at = options.start_at.filter(|s| *s > 0.0);
+    if let Some(at) = start_at {
+        media.seek_to_seconds(at, fps.unwrap_or(30.0));
+    }
     let audio = media_data.audio_path;
 
     let is_local_file = Path::new(input).exists();
@@ -359,6 +367,7 @@ fn run_playback(input: &str, options: &Options, wiring: Wiring) -> Result<(), My
         };
         media_processor.launch_audio_thread(
             file_path,
+            start_at,
             rx_controls_audio,
             subtitle_text,
             playback_clock,

@@ -10,6 +10,10 @@ pub struct MpvAudioPlayer {
     mpv: Mpv,
     /// Current playback speed multiplier (1.0 = normal speed).
     current_speed: f64,
+    /// Where playback starts: the position until mpv reports one (it
+    /// reports none while it opens a stream, and 0 then would pull the
+    /// picture back to the top).
+    start_at: f64,
 }
 
 impl MpvAudioPlayer {
@@ -22,7 +26,7 @@ impl MpvAudioPlayer {
     /// # Returns
     ///
     /// A new AudioPlayer instance.
-    pub(crate) fn new(input_path: &str) -> Result<Self, MyError> {
+    pub(crate) fn new(input_path: &str, start_at: Option<f64>) -> Result<Self, MyError> {
         let mpv = Mpv::new().expect("Failed to init MPV builder");
 
         mpv.set_property("vid", "no")
@@ -49,6 +53,9 @@ impl MpvAudioPlayer {
         // bandwidth the picture needs. A short buffer is plenty for sound.
         let _ = mpv.set_property("cache-secs", 20);
         let _ = mpv.set_property("demuxer-max-bytes", "64MiB");
+        if let Some(at) = start_at {
+            let _ = mpv.set_property("start", format!("{at:.3}"));
+        }
         mpv.command("loadfile", &[input_path])
             .map_err(|err| MyError::Audio(format!("Failed to load audio file: {:?}", err)))?;
         mpv.set_property("pause", true)
@@ -57,6 +64,7 @@ impl MpvAudioPlayer {
         Ok(Self {
             mpv,
             current_speed: 1.0,
+            start_at: start_at.unwrap_or(0.0),
         })
     }
 }
@@ -262,7 +270,7 @@ impl AudioPlayerControls for MpvAudioPlayer {
     }
 
     fn get_position(&self) -> Duration {
-        let pos: f64 = self.mpv.get_property("time-pos").unwrap_or(0.0);
+        let pos: f64 = self.mpv.get_property("time-pos").unwrap_or(self.start_at);
         Duration::from_secs_f64(pos.max(0.0))
     }
 }

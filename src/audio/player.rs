@@ -16,8 +16,9 @@ pub struct AudioPlayer {
 }
 
 impl AudioPlayer {
-    pub fn new(input_file: &str) -> Result<Self, MyError> {
-        let player = BackendAudioPlayer::new(input_file)?;
+    /// Opens `input_file`, to play from `start_at` seconds (or the top).
+    pub fn new(input_file: &str, start_at: Option<f64>) -> Result<Self, MyError> {
+        let player = BackendAudioPlayer::new(input_file, start_at)?;
 
         Ok(Self { player })
     }

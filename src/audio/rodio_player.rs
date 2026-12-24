@@ -31,7 +31,7 @@ impl RodioAudioPlayer {
     /// # Returns
     ///
     /// A new AudioPlayer instance.
-    pub(crate) fn new(input_path: &str) -> Result<Self, MyError> {
+    pub(crate) fn new(input_path: &str, _start_at: Option<f64>) -> Result<Self, MyError> {
         let (_stream, stream_handle) = rodio::OutputStream::try_default().map_err(|err| {
             MyError::Audio(format!("Failed to initialize audio stream: {:?}", err))
         })?;
