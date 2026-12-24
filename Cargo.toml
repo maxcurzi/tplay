@@ -17,6 +17,7 @@ categories = [
 ]
 exclude = [
     ".github/",
+    "packaging/",
     ".vscode/",
     ".gitignore",
     "Cargo.lock",

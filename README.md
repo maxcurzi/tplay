@@ -31,6 +31,7 @@ View images, videos (files or YouTube links), webcam, etc directly in the termin
   - [Prerequisites installation on Windows](#prerequisites-installation-on-windows)
 - [Installation](#installation)
   - [For users](#for-users)
+    - [Windows](#windows)
     - [Arch Linux](#arch-linux)
     - [NixOS](#nixos)
     - [Other Distros](#other-distros)
@@ -159,6 +160,8 @@ PKG_CONFIG_PATH="$(brew --prefix ffmpeg@7)/lib/pkgconfig:$PKG_CONFIG_PATH" cargo
 ```
 
 ## Prerequisites installation on Windows
+To just use `tplay`, download the [ready-made version](#windows) instead. This is for building it, or using it as a library.
+
 [MSYS2](https://www.msys2.org) has everything ready-made (Rust, FFmpeg, mpv and yt-dlp), so nothing has to be compiled but `tplay` itself. Install it, open **MSYS2 UCRT64** from the Start menu, and run:
 
 ```bash
@@ -198,6 +201,16 @@ Using WSL with the [Linux instructions](#prerequisites-installation-on-ubuntu-li
 # Installation
 
 ## For users
+### Windows
+
+Download **[tplay-windows-x64.zip](https://github.com/maxcurzi/tplay/releases/latest/download/tplay-windows-x64.zip)**, unpack it, open [Windows Terminal](https://learn.microsoft.com/windows/terminal/install) in that folder and run:
+
+```powershell
+.\tplay.exe <media> [options]
+```
+
+It brings its own FFmpeg and mpv, so there is nothing else to install. For YouTube, put [yt-dlp.exe](https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe) in the same folder. Windows may warn that it doesn't know the publisher (the program isn't signed): choose "More info", then "Run anyway".
+
 ### Arch Linux
 
 You can install it on Arch Linux using [aur](https://aur.archlinux.org/packages/tplay-git) by running the following commands (using [paru](https://github.com/Morganamilo/paru)):
