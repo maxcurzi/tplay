@@ -42,7 +42,10 @@ fn is_loopback(url: &str) -> bool {
     let host = rest.split(['/', '?']).next().unwrap_or_default();
     let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
     let host = if host.starts_with('[') {
-        host.split(']').next().unwrap_or_default().trim_start_matches('[')
+        host.split(']')
+            .next()
+            .unwrap_or_default()
+            .trim_start_matches('[')
     } else {
         host.split(':').next().unwrap_or_default()
     };
@@ -104,6 +107,9 @@ pub struct VideoDecoder {
     stream_duration: i64,
     /// Current frame position (0-based), tracked manually.
     current_frame: i64,
+    /// The position in seconds (from the last frame's own timestamp):
+    /// what playback syncs on, whatever frame rate the file claims.
+    current_secs: f64,
     /// FPS of the video stream.
     fps: f64,
     /// Whether we've reached EOF.
@@ -280,6 +286,7 @@ impl VideoDecoder {
             time_base,
             stream_duration,
             current_frame: 0,
+            current_secs: 0.0,
             fps,
             eof: false,
             draining: false,
@@ -436,8 +443,10 @@ impl VideoDecoder {
                 // matching mpv's `time-pos` which always starts at 0.
                 let offset = *self.pts_offset_secs.get_or_insert(secs);
                 self.current_frame = ((secs - offset) * self.fps).round() as i64;
+                self.current_secs = (secs - offset).max(0.0);
             } else {
                 self.current_frame += 1;
+                self.current_secs += 1.0 / self.fps.max(1.0);
             }
             Some(decoded)
         } else {
@@ -478,6 +487,7 @@ impl VideoDecoder {
         self.decoder.flush();
         self.last_decoded = None;
         self.current_frame = 0;
+        self.current_secs = 0.0;
         self.pts_offset_secs = self.start_offset;
         self.eof = false;
         self.draining = false;
@@ -498,7 +508,7 @@ impl VideoDecoder {
     /// Returns `true` if the seek was (at least partially) successful.
     pub fn seek_seconds(&mut self, seconds: f64) -> bool {
         // Compute current position in seconds
-        let current_secs = self.current_frame as f64 / self.fps;
+        let current_secs = self.current_secs;
         let target_secs = (current_secs + seconds).max(0.0);
 
         self.seek_to_seconds(target_secs)
@@ -605,6 +615,7 @@ impl VideoDecoder {
                 / self.time_base.denominator() as f64;
             let offset = *self.pts_offset_secs.get_or_insert(secs);
             self.current_frame = ((secs - offset) * self.fps).round() as i64;
+            self.current_secs = (secs - offset).max(0.0);
 
             if pts >= target_ts {
                 return true;
@@ -622,6 +633,11 @@ impl VideoDecoder {
     /// Returns the current frame position (0-based).
     pub fn get_position_frames(&self) -> i64 {
         self.current_frame
+    }
+
+    /// The position in seconds.
+    pub fn position_secs(&self) -> f64 {
+        self.current_secs
     }
 }
 

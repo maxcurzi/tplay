@@ -269,6 +269,14 @@ impl FrameIterator {
         }
     }
 
+    /// The position in seconds: for a video, from its frames' own timestamps.
+    pub fn position_secs(&self, fps: f64) -> f64 {
+        match self {
+            FrameIterator::Video(video) => video.position_secs(),
+            _ => self.get_position_frames() as f64 / fps.max(1.0),
+        }
+    }
+
     /// Returns the current frame index (0-based) that will be read next.
     pub fn get_position_frames(&self) -> i64 {
         match self {

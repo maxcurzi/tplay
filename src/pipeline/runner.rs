@@ -615,7 +615,12 @@ impl Runner {
         let target_frame = (audio_pos.as_secs_f64() * self.runner_options.fps) as i64;
 
         // Get actual current frame position from the media decoder
-        let current_frame = self.media.get_position_frames();
+        // In seconds, then this runner's frames: the decoder's frame count
+        // can use another rate than this runner's (a file's average and
+        // nominal frame rates differ), which drifts apart further in.
+        let current_frame = (self.media.position_secs(self.runner_options.fps)
+            * self.runner_options.fps)
+            .round() as i64;
 
         // Calculate diff: Target - Current
         // If diff > 0: We are BEHIND (Audio is at 100, Video at 90) -> Need to catch up
@@ -626,7 +631,10 @@ impl Runner {
         if frame_diff < 0 {
             let max_lead_frames = (2.0 * self.runner_options.fps) as i64;
             if frame_diff < -max_lead_frames {
-                self.media.seek_to_frame(target_frame.max(0) as usize);
+                self.media.seek_to_seconds(
+                    target_frame.max(0) as f64 / self.runner_options.fps,
+                    self.runner_options.fps,
+                );
                 return (true, 0);
             }
             // Just wait for audio to catch up
@@ -652,7 +660,10 @@ impl Runner {
 
         if frame_diff > skip_limit {
             // Too far behind, use seek
-            self.media.seek_to_frame(target_frame.max(0) as usize);
+            self.media.seek_to_seconds(
+                target_frame.max(0) as f64 / self.runner_options.fps,
+                self.runner_options.fps,
+            );
             return (true, 0);
         }
 
@@ -700,9 +711,7 @@ impl Runner {
         };
         let position = match &self.playback_clock {
             Some(clock) => clock.get_position(),
-            None => Duration::from_secs_f64(
-                self.media.get_position_frames().max(0) as f64 / self.runner_options.fps.max(1.0),
-            ),
+            None => Duration::from_secs_f64(self.media.position_secs(self.runner_options.fps)),
         };
         status.set_position(position);
         status.set_paused(self.state == State::Paused);
@@ -719,7 +728,7 @@ impl Runner {
         if clock.is_paused() || self.state != State::Running {
             return None;
         }
-        let shown_at = self.media.get_position_frames() as f64 / self.runner_options.fps;
+        let shown_at = self.media.position_secs(self.runner_options.fps);
         let speed = (clock.get_speed() as f64).max(0.01);
         let ahead = (shown_at - clock.get_position().as_secs_f64()) / speed;
         (ahead > 0.0 && ahead < 0.25)
@@ -831,7 +840,7 @@ impl Runner {
             }
         }
         self.last_audio_resync = Some(now);
-        let secs = self.media.get_position_frames() as f64 / self.runner_options.fps;
+        let secs = self.media.position_secs(self.runner_options.fps);
         let _ = self.send_control(MediaControl::ResyncAudio(secs.max(0.0)));
     }
 
