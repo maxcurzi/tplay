@@ -1,8 +1,10 @@
 //! The `terminal` module draws frames into a rectangle of the terminal that a
 //! host program (the `tplay` command, or a TUI) gives it, and takes the
 //! host's commands (resize, grayscale, subtitles, overlays).
+pub mod pixels;
+
 use crate::{
-    StringInfo, TimedFrame,
+    Frame, Picture, StringInfo, TimedFrame,
     common::{errors::*, sync::PlaybackClock},
     msg::broker::Control as MediaControl,
     subtitle::SubtitleManager,
@@ -103,6 +105,9 @@ pub struct Terminal {
     origin: (u16, u16),
     /// Version of the host's layout applied (see `Layout`).
     layout_version: u64,
+    /// Pixel mode: encodes pictures; whether one is on screen.
+    pixel_encoder: pixels::Encoder,
+    pixels_shown: bool,
     /// Host rectangles on top of the video, and which positions of the
     /// rectangle (row by row) they cover.
     overlays: Vec<Viewport>,
@@ -114,7 +119,7 @@ pub struct Terminal {
     char_width: usize,
     /// The last frame, to draw again when the picture has to be redrawn and no
     /// new frame comes (paused, or at the end).
-    last_frame: Option<StringInfo>,
+    last_frame: Option<Frame>,
     redraw_pending: bool,
     /// When the frame being drawn should appear.
     due: Option<std::time::Instant>,
@@ -170,6 +175,8 @@ impl Terminal {
             layout_version: 0,
             overlays: Vec::new(),
             mask: Vec::new(),
+            pixel_encoder: pixels::Encoder::new(),
+            pixels_shown: false,
             w_mod: w_mod.max(1) as usize,
             frame_cols: 0,
             char_width: 1,
@@ -290,6 +297,16 @@ impl Terminal {
                     self.state = State::Stopped;
                 }
             }
+        }
+        if self.pixels_shown {
+            // Take the picture down (the host may reuse the screen at once).
+            let lock = self.output_lock();
+            let _guard = Self::output_guard(&lock);
+            let mut buf = Vec::new();
+            pixels::delete(&mut buf);
+            let mut out = stdout().lock();
+            let _ = out.write_all(&buf);
+            let _ = out.flush();
         }
         Ok(())
     }
@@ -417,7 +434,7 @@ impl Terminal {
 
     /// Draws a new frame, and keeps it to draw again if need be. One that doesn't
     /// fit (made for the previous size) changes nothing.
-    fn show(&mut self, frame: StringInfo) -> IOResult<()> {
+    fn show(&mut self, frame: Frame) -> IOResult<()> {
         // Drawing can ask for another redraw, so clear this first.
         let was_pending = std::mem::replace(&mut self.redraw_pending, false);
         if self.draw(&frame)? {
@@ -469,7 +486,86 @@ impl Terminal {
     /// # Errors
     ///
     /// Returns an error if there is an issue with the terminal operations.
-    fn draw(&mut self, (string, rgb_data): &StringInfo) -> IOResult<bool> {
+    fn draw(&mut self, frame: &Frame) -> IOResult<bool> {
+        match frame {
+            Frame::Pixels(picture) => self.draw_picture(picture),
+            Frame::Cells(cells) => {
+                if self.pixels_shown {
+                    // Leaving pixel mode: remove the picture, draw all cells.
+                    self.pixels_shown = false;
+                    let mut buf = Vec::new();
+                    pixels::delete(&mut buf);
+                    self.write_out(&buf)?;
+                    self.prev_rgb.clear();
+                    self.prev_chars.clear();
+                }
+                self.draw_cells(cells)
+            }
+        }
+    }
+
+    /// Fills a rectangle with spaces (pixel mode: clears the cells the text
+    /// modes drew, whose backgrounds would cover the picture).
+    fn blank(&self, (x, y): (u16, u16), width: u16, height: u16) -> IOResult<()> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"\x1b[0m");
+        let spaces = " ".repeat(width as usize);
+        for row in 0..height {
+            push_cursor_to(&mut buf, (y + row) as usize + 1, x as usize + 1);
+            buf.extend_from_slice(spaces.as_bytes());
+        }
+        self.write_out(&buf)
+    }
+
+    /// Writes `buf` under the host's output lock (unless the layout changed).
+    fn write_out(&self, buf: &[u8]) -> IOResult<()> {
+        let lock = self.output_lock();
+        let _guard = Self::output_guard(&lock);
+        if !self.layout_is_current() {
+            return Ok(());
+        }
+        let mut out = stdout().lock();
+        out.write_all(buf)?;
+        out.flush()
+    }
+
+    /// Draws a frame as a picture (kitty graphics protocol), centered in
+    /// the video's rectangle. Whether it fits; if not, nothing is drawn.
+    fn draw_picture(&mut self, picture: &Picture) -> IOResult<bool> {
+        let rows_for_video = self.video_height();
+        if picture.cols > self.terminal_width || picture.rows > rows_for_video {
+            // Made for a bigger rectangle (a resize is in flight): skip it.
+            return Ok(false);
+        }
+        if !self.pixels_shown {
+            // Entering pixel mode: clear the cells the text modes drew (their
+            // backgrounds would cover the picture), once.
+            self.blank(self.origin, self.terminal_width, rows_for_video)?;
+            self.pixels_shown = true;
+            self.prev_rgb.clear();
+            self.prev_chars.clear();
+        }
+        self.wait_until_due();
+        let started = std::time::Instant::now();
+        let x = self.origin.0 + (self.terminal_width - picture.cols) / 2;
+        let y = self.origin.1 + (rows_for_video - picture.rows) / 2;
+        let mut buf = std::mem::take(&mut self.out_buf);
+        buf.clear();
+        push_cursor_to(&mut buf, y as usize + 1, x as usize + 1);
+        self.pixel_encoder.encode(picture, &mut buf)?;
+        self.write_out(&buf)?;
+        pixels::record(
+            self.pixel_encoder.medium,
+            picture.rgb.len(),
+            buf.len(),
+            started.elapsed(),
+        );
+        self.out_buf = buf;
+        self.draw_subtitle()?;
+        Ok(true)
+    }
+
+    fn draw_cells(&mut self, (string, rgb_data): &StringInfo) -> IOResult<bool> {
         // Two-color frames (half blocks, sextants) have 6 bytes per character
         // instead of 3.
         self.cells.clear();
@@ -983,14 +1079,16 @@ mod tests {
     #[test]
     fn test_frames_that_do_not_fit_change_nothing() {
         let mut terminal = test_terminal(1);
-        terminal.last_frame = Some(("last".into(), Vec::new()));
+        terminal.last_frame = Some(Frame::Cells(("last".into(), Vec::new())));
         terminal
             .handle_command(Command::SetGrayscale(true))
             .unwrap();
         assert!(terminal.redraw_pending);
-        terminal.show(("x".into(), vec![0; 3])).unwrap(); // made for another size
+        terminal
+            .show(Frame::Cells(("x".into(), vec![0; 3])))
+            .unwrap(); // made for another size
         assert!(terminal.redraw_pending);
-        assert_eq!(terminal.last_frame.as_ref().unwrap().0, "last");
+        assert!(matches!(terminal.last_frame.as_ref(), Some(Frame::Cells((s, _))) if s == "last"));
         // The last one doesn't fit either: don't try it over and over.
         terminal.show_last_again().unwrap();
         assert!(!terminal.redraw_pending && terminal.last_frame.is_some());

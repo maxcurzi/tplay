@@ -9,7 +9,7 @@ use crossterm::{
 };
 use std::io::{IsTerminal, Read, stdin, stdout};
 use std::time::Duration;
-use tplay::{DEFAULT_CHAR_MAP, MyError, Options, Player, Rect};
+use tplay::{DEFAULT_CHAR_MAP, MyError, Options, Player, Rect, modes};
 
 /// Seek steps: arrow keys, and j/l (as on YouTube).
 const SEEK_STEP_SECONDS: f64 = 5.0;
@@ -18,6 +18,7 @@ const SEEK_STEP_LARGE_SECONDS: f64 = 10.0;
 const AFTER_HELP: &str = "\
 \x1b[1;4mPlayback controls:\x1b[0m
   0-9           Change picture mode (3, 4, 5: ever sharper color blocks)
+  v             Real pixels on/off (kitty graphics terminals)
   space         Toggle pause/unpause
   g             Toggle grayscale/color
   m             Toggle mute/unmute
@@ -147,6 +148,7 @@ fn main() -> Result<(), MyError> {
             None => Player::start(input.unwrap_or_default(), &options, screen),
         },
         options.gray,
+        options.start_mode,
     );
     let _ = terminal::disable_raw_mode();
     let _ = execute!(
@@ -156,6 +158,11 @@ fn main() -> Result<(), MyError> {
         Show,
         LeaveAlternateScreen
     );
+    if std::env::var_os("TPLAY_PIXEL_STATS").is_some()
+        && let Some(stats) = tplay::pixel_stats()
+    {
+        eprintln!("tplay: {stats}");
+    }
     result
 }
 
@@ -193,7 +200,11 @@ fn take_piped_input() -> std::io::Result<Box<dyn Read + Send>> {
 }
 
 /// Plays into the whole screen until the viewer quits or playback ends.
-fn play_fullscreen(start: impl FnOnce(Rect) -> Player, mut gray: bool) -> Result<(), MyError> {
+fn play_fullscreen(
+    start: impl FnOnce(Rect) -> Player,
+    mut gray: bool,
+    start_mode: Option<u32>,
+) -> Result<(), MyError> {
     let (width, height) = terminal::size()?;
     let player = start(Rect {
         x: 0,
@@ -201,13 +212,17 @@ fn play_fullscreen(start: impl FnOnce(Rect) -> Player, mut gray: bool) -> Result
         width,
         height,
     });
+    // The display mode, and the text mode to go back to from pixels.
+    let mut mode = start_mode.unwrap_or(0);
+    let mut text_mode = mode;
     while !player.is_finished() {
         if !event::poll(Duration::from_millis(50))? {
             continue;
         }
         match event::read()? {
             Event::Key(key)
-                if key.kind == KeyEventKind::Press && !handle_key(&player, key, &mut gray) =>
+                if key.kind == KeyEventKind::Press
+                    && !handle_key(&player, key, &mut gray, &mut mode, &mut text_mode) =>
             {
                 player.stop();
                 break;
@@ -227,13 +242,32 @@ fn play_fullscreen(start: impl FnOnce(Rect) -> Player, mut gray: bool) -> Result
 }
 
 /// Applies a key to the player; returns false to quit.
-fn handle_key(player: &Player, key: KeyEvent, gray: &mut bool) -> bool {
+fn handle_key(
+    player: &Player,
+    key: KeyEvent,
+    gray: &mut bool,
+    mode: &mut u32,
+    text_mode: &mut u32,
+) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
         KeyCode::Char('q' | 'Q') | KeyCode::Esc => return false,
         KeyCode::Char('c') if ctrl => return false,
         KeyCode::Char(' ') => player.toggle_pause(),
-        KeyCode::Char(digit @ '0'..='9') => player.set_mode(digit as u32 - '0' as u32),
+        KeyCode::Char(digit @ '0'..='9') => {
+            *mode = digit as u32 - '0' as u32;
+            *text_mode = *mode;
+            player.set_mode(*mode);
+        }
+        // Real pixels (kitty graphics protocol) and back.
+        KeyCode::Char('v') => {
+            *mode = if *mode == modes::PIXELS {
+                *text_mode
+            } else {
+                modes::PIXELS
+            };
+            player.set_mode(*mode);
+        }
         KeyCode::Char('g' | 'G') => {
             *gray = !*gray;
             player.set_gray(*gray);
