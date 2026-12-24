@@ -39,7 +39,11 @@ jobs:
           rustup toolchain install stable --profile minimal --component rustfmt
           rustup default stable
           ffmpeg -version | head -1
+          echo "FFMPEG=$(pkg-config --modversion libavcodec libavutil | tr '\n' '-')" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # The FFmpeg bindings only fit the version they were built for.
+          key: ${{ env.FFMPEG }}
       - name: Formatting
         run: cargo fmt --check
       - name: Tests
@@ -70,7 +74,11 @@ jobs:
           version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
           rustup toolchain install "$version" --profile minimal
           rustup default "$version"
+          echo "FFMPEG=$(pkg-config --modversion libavcodec libavutil | tr '\n' '-')" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # The FFmpeg bindings only fit the version they were built for.
+          key: ${{ env.FFMPEG }}
       - run: cargo check --locked
 
   macos:
@@ -87,7 +95,11 @@ jobs:
           rustup default stable
           echo "PKG_CONFIG_PATH=$(brew --prefix)/lib/pkgconfig:$(brew --prefix)/share/pkgconfig:$(brew --prefix ffmpeg)/lib/pkgconfig" >> "$GITHUB_ENV"
           ffmpeg -version | head -1
+          echo "FFMPEG=$(PKG_CONFIG_PATH="$(brew --prefix ffmpeg)/lib/pkgconfig" pkg-config --modversion libavcodec libavutil | tr '\n' '-')" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # The FFmpeg bindings only fit the version they were built for.
+          key: ${{ env.FFMPEG }}
       - name: Tests
         run: cargo test --locked
       - name: Playback
