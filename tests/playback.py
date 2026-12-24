@@ -246,6 +246,10 @@ class Run:
 CHECKS = {}
 
 
+class Skipped(Exception):
+    pass
+
+
 def check(function):
     CHECKS[function.__name__] = function
     return function
@@ -383,7 +387,7 @@ def errors():
 @check
 def quits_while_opening_youtube():
     if WINDOWS:
-        return  # needs a program to stand in for yt-dlp
+        raise Skipped("needs a program to stand in for yt-dlp")
     folder = pathlib.Path(tempfile.mkdtemp(dir=FOLDER))
     fake = folder / "yt-dlp"
     seconds = f"97.{os.getpid()}"
@@ -426,14 +430,17 @@ def make_clips():
 
 
 def attempt(name):
-    """The error, if the check fails twice: a busy machine can spoil one."""
+    """How a check went. It has failed if it fails twice: a busy machine can spoil
+    one attempt."""
     for _ in range(2):
         try:
             CHECKS[name]()
-            return None
+            return "ok", ""
+        except Skipped as reason:
+            return "skip", str(reason)
         except AssertionError as error:
             problem = str(error)
-    return problem
+    return "FAIL", problem
 
 
 if __name__ == "__main__":
@@ -448,7 +455,7 @@ if __name__ == "__main__":
         make_clips()
         failed = 0
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
-            for name, problem in zip(names, pool.map(attempt, names)):
-                print(f"{'FAIL' if problem else 'ok  '} {name.replace('_', ' ')}{f': {problem}' if problem else ''}", flush=True)
-                failed += bool(problem)
+            for name, (result, why) in zip(names, pool.map(attempt, names)):
+                print(f"{result:4} {name.replace('_', ' ')}{why and f': {why}'}", flush=True)
+                failed += result == "FAIL"
     sys.exit(f"{failed} of {len(names)} checks failed" if failed else 0)
