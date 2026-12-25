@@ -1,5 +1,5 @@
-//! tplay as a library: play a video, image or YouTube URL in a rectangle of
-//! the terminal, with sound, from your own program, and control it.
+//! tplay as a library: play a video, music, an image or a YouTube URL in a
+//! rectangle of the terminal, with sound, from your own program, and control it.
 //!
 //! ```no_run
 //! use tplay::{Options, Player, Rect, modes};
@@ -54,8 +54,9 @@ use crossbeam_channel::{bounded, unbounded};
 use either::Either;
 use msg::broker::Control as MediaControl;
 use pipeline::{
-    char_maps::CHARS3, frames::FrameIterator, frames::open_media, image_pipeline::ImagePipeline,
-    runner::Control as PipelineControl, runner::RunnerOptions,
+    char_maps::CHARS3, frames::FrameIterator, frames::open_media, frames::open_piped,
+    image_pipeline::ImagePipeline, piped::PipedReader, runner::Control as PipelineControl,
+    runner::RunnerOptions,
 };
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -125,6 +126,9 @@ pub struct Options {
     pub stretch: bool,
     /// Smooth (Catmull-Rom) downscaling for images.
     pub smooth: bool,
+    /// Send every change of color to the terminal, however small. Otherwise
+    /// changes too small to see are left out, which about halves the output.
+    pub exact_colors: bool,
 }
 
 impl Default for Options {
@@ -143,6 +147,7 @@ impl Default for Options {
             auto_exit: false,
             stretch: false,
             smooth: false,
+            exact_colors: false,
         }
     }
 }
@@ -151,11 +156,13 @@ use std::sync::Barrier;
 use std::thread::JoinHandle;
 
 /// Ends playback when the thread that holds it ends, for whatever reason: the
-/// others would otherwise play on, or wait for it, without end.
-struct EndPlayback(Sender<MediaControl>);
+/// others would otherwise play on, or wait for it, without end. That includes
+/// waiting for more to read.
+struct EndPlayback(Sender<MediaControl>, Cancel);
 
 impl Drop for EndPlayback {
     fn drop(&mut self) {
+        self.1.playback_ended();
         let _ = self.0.send(MediaControl::Exit);
     }
 }
@@ -188,14 +195,16 @@ struct MediaProcessor {
     handles: Vec<JoinHandle<Result<(), MyError>>>,
     audio: Option<JoinHandle<Result<(), MyError>>>,
     barrier: Arc<Barrier>,
+    cancel: Cancel,
 }
 
 impl MediaProcessor {
-    pub fn new(n_threads: usize) -> Self {
+    pub fn new(n_threads: usize, cancel: &Cancel) -> Self {
         MediaProcessor {
             handles: Vec::with_capacity(n_threads),
             audio: None,
             barrier: Arc::new(Barrier::new(n_threads)),
+            cancel: cancel.clone(),
         }
     }
 
@@ -228,10 +237,11 @@ impl MediaProcessor {
         playback_clock: Option<Arc<PlaybackClock>>,
         embed: terminal::Embed,
         w_mod: u32,
+        exact_colors: bool,
     ) -> Result<(), MyError> {
-        let barrier = Arc::clone(&self.barrier);
+        let (barrier, cancel) = (Arc::clone(&self.barrier), self.cancel.clone());
         let handle = thread::spawn(move || -> Result<(), MyError> {
-            let _end = EndPlayback(tx_controls.clone());
+            let _end = EndPlayback(tx_controls.clone(), cancel);
             let mut term = Terminal::new(
                 gray,
                 w_mod,
@@ -241,6 +251,7 @@ impl MediaProcessor {
                 local_subtitles,
                 playback_clock,
             );
+            term.set_exact_colors(exact_colors);
             term.embed(embed);
             term.run(barrier)
         });
@@ -259,7 +270,7 @@ impl MediaProcessor {
         playback_clock: Option<Arc<PlaybackClock>>,
         status: Arc<PlaybackStatus>,
     ) -> Result<(), MyError> {
-        let barrier = Arc::clone(&self.barrier);
+        let (barrier, cancel) = (Arc::clone(&self.barrier), self.cancel.clone());
         let mut use_fps = DEFAULT_FPS;
         if let Some(fps) = fps {
             use_fps = fps;
@@ -276,7 +287,7 @@ impl MediaProcessor {
         let smooth = options.smooth;
         let preserve_aspect_ratio = !options.stretch;
         let handle = thread::spawn(move || -> Result<(), MyError> {
-            let _end = EndPlayback(tx_controls.clone());
+            let _end = EndPlayback(tx_controls.clone(), cancel);
             let mut pipeline = ImagePipeline::new(DEFAULT_TERMINAL_SIZE, cmaps, new_lines);
             pipeline.smooth_resize = smooth;
             let mut runner = pipeline::runner::Runner::new(
@@ -307,19 +318,20 @@ impl MediaProcessor {
     pub fn launch_audio_thread(
         &mut self,
         file_path: String,
+        piped: Option<PipedReader>,
         start_at: Option<f64>,
         tx_controls: crossbeam_channel::Sender<MediaControl>,
         rx_controls_audio: crossbeam_channel::Receiver<AudioControl>,
         subtitle_text: Option<Arc<RwLock<String>>>,
         playback_clock: Option<Arc<PlaybackClock>>,
-        cancel: &Cancel,
     ) -> bool {
         let barrier = Arc::clone(&self.barrier);
+        let ended = self.cancel.clone();
         // No buffer: it is sent only if somebody is still waiting for it.
         let (tx_ready, rx_ready) = bounded::<()>(0);
         let handle = thread::spawn(move || -> Result<(), MyError> {
-            let player = audio::player::AudioPlayer::new(&file_path, start_at)?;
-            let _end = EndPlayback(tx_controls);
+            let player = audio::player::AudioPlayer::new(&file_path, piped, start_at, &ended)?;
+            let _end = EndPlayback(tx_controls, ended);
             if tx_ready.send(()).is_err() {
                 return Ok(()); // stopped meanwhile
             }
@@ -331,11 +343,8 @@ impl MediaProcessor {
             );
             runner.run(barrier)
         });
-        let opened = wait_unless_cancelled(&rx_ready, cancel);
-        // Stopped: the thread ends by itself once it is done opening.
-        if opened.is_some() {
-            self.audio = Some(handle);
-        }
+        let opened = wait_unless_cancelled(&rx_ready, &self.cancel);
+        self.audio = Some(handle);
         // Without a message, it ended (or panicked) while opening.
         matches!(opened, Some(Ok(())))
     }
@@ -375,8 +384,16 @@ struct Wiring {
     cancel: Cancel,
 }
 
+/// What to play.
+enum Source {
+    /// A file path, a URL or a YouTube link.
+    Named(String),
+    /// What this supplies.
+    Reader(Box<dyn std::io::Read + Send>),
+}
+
 /// Opens the media and plays it until playback ends.
-fn run_playback(input: &str, options: &Options, wiring: Wiring) -> Result<(), MyError> {
+fn run_playback(source: Source, options: &Options, wiring: Wiring) -> Result<(), MyError> {
     let Wiring {
         tx_controls,
         rx_controls,
@@ -388,13 +405,21 @@ fn run_playback(input: &str, options: &Options, wiring: Wiring) -> Result<(), My
     if let Some(fps) = options.fps.filter(|fps| !valid(fps)) {
         return Err(MyError::Application(format!("invalid frame rate: {fps}")));
     }
-    let title = input.to_string();
-    // Opened on a thread of its own: some of it can't be interrupted (ffprobe,
-    // plain downloads), and stopping shouldn't have to wait for that.
+    let title = match &source {
+        Source::Named(input) => input.clone(),
+        Source::Reader(_) => String::new(),
+    };
+    // Opened on a thread of its own: some of it can't be interrupted (plain
+    // downloads), and stopping shouldn't have to wait for that.
     let (tx_media, rx_media) = bounded(0);
     {
-        let (input, browser, cancel) = (title.clone(), options.browser.clone(), cancel.clone());
-        thread::spawn(move || tx_media.send(open_media(input, browser, &cancel)));
+        let (browser, cancel) = (options.browser.clone(), cancel.clone());
+        thread::spawn(move || {
+            tx_media.send(match source {
+                Source::Named(input) => open_media(input, browser, &cancel),
+                Source::Reader(reader) => open_piped(reader, &cancel),
+            })
+        });
     }
     let media_data = match wait_unless_cancelled(&rx_media, &cancel) {
         // Stopped while it was opening: that's no failure. But the program may
@@ -406,6 +431,8 @@ fn run_playback(input: &str, options: &Options, wiring: Wiring) -> Result<(), My
         Some(Ok(opened)) => opened?,
         _ => return Err(MyError::Application("opening the media failed".into())),
     };
+    // The temporary files have to stay until playback ends.
+    let (piped, _downloaded) = (media_data.piped, media_data.downloaded);
     let mut media = media_data.frame_iter;
     let fps = media_data.fps.filter(valid);
     let start_at = options.start_at.filter(|s| s.is_finite() && *s > 0.0);
@@ -414,10 +441,8 @@ fn run_playback(input: &str, options: &Options, wiring: Wiring) -> Result<(), My
     }
     let audio = media_data.audio_path;
 
-    let is_local_file = Path::new(input).exists();
-
-    let local_subtitles = if is_local_file {
-        let tracks = extract_subtitles(Path::new(input));
+    let local_subtitles = if media_data.has_subtitles && Path::new(&title).exists() {
+        let tracks = extract_subtitles(Path::new(&title));
         if tracks.is_empty() {
             None
         } else {
@@ -441,22 +466,24 @@ fn run_playback(input: &str, options: &Options, wiring: Wiring) -> Result<(), My
     let playback_clock: Option<Arc<PlaybackClock>> =
         audio.is_some().then(|| Arc::new(PlaybackClock::new()));
 
-    let mut media_processor = MediaProcessor::new(num_threads);
+    let mut media_processor = MediaProcessor::new(num_threads, &cancel);
     if let Some(audio) = &audio {
         let file_path = match audio.as_ref() {
             Either::Left(audio_track) => String::from(audio_track.to_str().unwrap_or(&title)),
             Either::Right(path_string) => path_string.clone(),
         };
+        let piped = (piped.as_ref()).map(|p| p.reader(&cancel)).transpose()?;
         if !media_processor.launch_audio_thread(
             file_path,
+            piped,
             start_at,
             tx_controls.clone(),
             rx_controls_audio,
             subtitle_text.clone(),
             playback_clock.clone(),
-            &cancel,
         ) {
-            return media_processor.join_threads();
+            let result = media_processor.join_threads();
+            return if cancel.was_stopped() { Ok(()) } else { result };
         }
     }
     media_processor.launch_broker_thread(rx_controls, tx_controls_pipeline, tx_controls_audio)?;
@@ -470,6 +497,7 @@ fn run_playback(input: &str, options: &Options, wiring: Wiring) -> Result<(), My
         playback_clock.clone(),
         embed,
         options.w_mod,
+        options.exact_colors,
     )?;
 
     media_processor.launch_pipeline_thread(
@@ -485,11 +513,7 @@ fn run_playback(input: &str, options: &Options, wiring: Wiring) -> Result<(), My
 
     let result = media_processor.join_threads();
     // What goes wrong while it is being stopped is no failure.
-    if cancel.is_cancelled() {
-        Ok(())
-    } else {
-        result
-    }
+    if cancel.was_stopped() { Ok(()) } else { result }
 }
 
 /// Where playback is, as [`Player::status`] reports it.
@@ -571,6 +595,24 @@ impl Player {
     /// `viewport`. Returns at once; opening the media happens in the
     /// background (see [`State::Loading`]).
     pub fn start(input: &str, options: &Options, viewport: Rect) -> Player {
+        Self::start_source(Source::Named(input.to_string()), options, viewport)
+    }
+
+    /// Starts playing what `reader` supplies: the contents of a video, music or
+    /// image file, for example from a pipe. Playing starts while the rest still
+    /// arrives. All of it is kept in a temporary file until playback ends, so
+    /// seeking works in the part that is there. If `reader` is waiting for more
+    /// when playback ends, it isn't interrupted, and dropped only when that read
+    /// returns.
+    pub fn start_reader(
+        reader: impl std::io::Read + Send + 'static,
+        options: &Options,
+        viewport: Rect,
+    ) -> Player {
+        Self::start_source(Source::Reader(Box::new(reader)), options, viewport)
+    }
+
+    fn start_source(source: Source, options: &Options, viewport: Rect) -> Player {
         let (tx_controls, rx_controls) = unbounded::<MediaControl>();
         let (tx_commands, rx_commands) = unbounded::<terminal::Command>();
         let output_lock = Arc::new(Mutex::new(()));
@@ -599,12 +641,11 @@ impl Player {
             cancel: cancel.clone(),
         };
         let thread = {
-            let input = input.to_string();
             let options = options.clone();
             let lifecycle = Arc::clone(&lifecycle);
             thread::spawn(move || {
                 let lifecycle = Finish(lifecycle);
-                if let Err(error) = run_playback(&input, &options, wiring) {
+                if let Err(error) = run_playback(source, &options, wiring) {
                     lifecycle.0.fail(error);
                 }
             })
@@ -852,7 +893,7 @@ mod tests {
 
     #[test]
     fn test_sound_that_never_closes_is_left_behind() {
-        let mut threads = MediaProcessor::new(2);
+        let mut threads = MediaProcessor::new(2, &Cancel::default());
         threads.handles.push(thread::spawn(|| Ok(())));
         threads.audio = Some(thread::spawn(|| {
             thread::sleep(Duration::from_secs(60));
@@ -862,7 +903,7 @@ mod tests {
         assert!(threads.join_threads().is_ok());
         assert!(started.elapsed() < Duration::from_secs(10));
 
-        let mut threads = MediaProcessor::new(1);
+        let mut threads = MediaProcessor::new(1, &Cancel::default());
         threads.audio = Some(thread::spawn(|| Err(MyError::Audio("no sound".into()))));
         assert!(threads.join_threads().is_err());
     }

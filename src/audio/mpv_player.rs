@@ -1,7 +1,10 @@
 //! High level audio player control based on MPV
 use crate::audio::player::AudioPlayerControls;
-use crate::common::errors::MyError;
-use libmpv::Mpv;
+use crate::common::{errors::MyError, sync::Cancel};
+use crate::pipeline::piped::PipedReader;
+use libmpv::{Mpv, mpv_error, protocol::Protocol};
+use std::io::{Seek, SeekFrom};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The AudioPlayer struct handles audio playback using the libmpv backend.
@@ -14,6 +17,19 @@ pub struct MpvAudioPlayer {
     /// reports none while it opens a stream, and 0 then would pull the
     /// picture back to the top).
     start_at: f64,
+    /// What mpv reads, if it comes through a pipe and until mpv opens it.
+    _piped: Supply,
+}
+
+type Waiting = Arc<Mutex<Option<PipedReader>>>;
+
+/// What waits for mpv to open it. Dropped with it, if mpv never does.
+struct Supply(Waiting);
+
+impl Drop for Supply {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
 }
 
 impl MpvAudioPlayer {
@@ -22,11 +38,18 @@ impl MpvAudioPlayer {
     /// # Arguments
     ///
     /// * input_path - The path to the audio file to be played.
+    /// * piped - What to play instead, if it comes through a pipe.
+    /// * start_at - Where to start (seconds), if not at the top.
     ///
     /// # Returns
     ///
     /// A new AudioPlayer instance.
-    pub(crate) fn new(input_path: &str, start_at: Option<f64>) -> Result<Self, MyError> {
+    pub(crate) fn new(
+        input_path: &str,
+        piped: Option<PipedReader>,
+        start_at: Option<f64>,
+        _cancel: &Cancel, // (mpv opens it in the background)
+    ) -> Result<Self, MyError> {
         let mpv =
             Mpv::new().map_err(|err| MyError::Audio(format!("Failed to start mpv: {err:?}")))?;
 
@@ -60,6 +83,14 @@ impl MpvAudioPlayer {
         if let Some(at) = start_at {
             let _ = mpv.set_property("start", format!("{at:.3}"));
         }
+        let is_piped = piped.is_some();
+        let piped = Supply(Arc::new(Mutex::new(piped)));
+        let input_path = if is_piped {
+            supply(&mpv, &piped.0)?;
+            PIPED_URL
+        } else {
+            input_path
+        };
         mpv.command("loadfile", &[input_path])
             .map_err(|err| MyError::Audio(format!("Failed to load audio file: {:?}", err)))?;
         mpv.set_property("pause", true)
@@ -69,9 +100,56 @@ impl MpvAudioPlayer {
             mpv,
             current_speed: 1.0,
             start_at: start_at.unwrap_or(0.0),
+            _piped: piped,
         })
     }
 }
+
+const PIPED: &str = "tplay-pipe";
+const PIPED_URL: &str = "tplay-pipe://";
+
+/// Has mpv read from `piped` when it opens `PIPED_URL`. (mpv could read the
+/// temporary file, but takes a pause of two seconds in what arrives for its end.)
+fn supply(mpv: &Mpv, piped: &Waiting) -> Result<(), MyError> {
+    type Reader = Option<PipedReader>;
+    const FAILED: i64 = mpv_error::Generic as i64;
+    const UNSUPPORTED: i64 = mpv_error::Unsupported as i64;
+    fn number(n: u64) -> i64 {
+        i64::try_from(n).unwrap_or(FAILED)
+    }
+    // SAFETY: none of the functions calls mpv.
+    let protocol = unsafe {
+        Protocol::<Reader, Waiting>::new(
+            mpv,
+            PIPED.to_string(),
+            Arc::clone(piped),
+            |piped, _| piped.lock().ok().and_then(|mut piped| piped.take()),
+            drop,
+            |reader, buf| {
+                // SAFETY: the same bytes, as unsigned ones.
+                let buf = &mut *(std::ptr::from_mut(buf) as *mut [u8]);
+                let read = reader.as_mut().and_then(|r| r.read_waiting(buf).ok());
+                read.map_or(-1, |n| number(n as u64))
+            },
+            Some(|reader, to| {
+                let to = SeekFrom::Start(to.max(0) as u64);
+                let at = reader.as_mut().and_then(|r| r.seek(to).ok());
+                at.map_or(UNSUPPORTED, number)
+            }),
+            Some(|reader| {
+                let size = reader.as_ref().and_then(|r| r.size());
+                size.map_or(UNSUPPORTED, number)
+            }),
+        )
+    };
+    protocol
+        .register()
+        .map_err(|err| MyError::Audio(format!("Failed to hand mpv the pipe: {err:?}")))?;
+    // mpv keeps a pointer to it for as long as it exists.
+    std::mem::forget(protocol);
+    Ok(())
+}
+
 impl AudioPlayerControls for MpvAudioPlayer {
     /// Pauses the audio playback.
     ///

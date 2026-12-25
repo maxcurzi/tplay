@@ -40,6 +40,8 @@ View images, videos (files or YouTube links), webcam, etc directly in the termin
   - [For developers](#for-developers)
   - [Feature flags](#feature-flags)
 - [Usage](#usage)
+  - [Music](#music)
+  - [Pipes](#pipes)
 - [Playback commands](#playback-commands)
   - [Picture modes](#picture-modes)
 - [Playback Speed Control](#playback-speed-control)
@@ -62,13 +64,15 @@ View images, videos (files or YouTube links), webcam, etc directly in the termin
 # Features
 This crate is still in early development, but it already has a lot of features. Here's a list of what it can or can't do:
 - [x] Converts and shows any media to ASCII art in the terminal
-- [x] Supports images/gifs/videos/webcam, **YouTube** links, and **streaming protocols** (RTSP, RTMP, SRT, UDP, TCP, RTP, MMS, HLS)
+- [x] Supports images/gifs/videos/webcam, music, **YouTube** links, and **streaming protocols** (RTSP, RTMP, SRT, UDP, TCP, RTP, MMS, HLS)
 - [x] Any resolution, aspect ratio, and framerate
 - [x] Use any character set as supported by your terminal
 - [x] Color blocks with up to six pixels per character ([picture modes](#picture-modes))
 - [x] Handy pause/unpause and char map selection [controls](#playback-commands)
 - [x] RGB Colors (on terminals that support RGB colors)
 - [x] Play sounds
+- [x] Play music, with bars that follow it (or its cover)
+- [x] Play what is [piped in](#pipes)
 - [x] Spark joy
 - [x] Full media controls (forward, backwards, speed, volume, etc)
 - [x] Subtitles
@@ -282,7 +286,7 @@ it out (see [Use as a library](#use-as-a-library)).
 
 | Argument | Description |
 |--------|-------------|
-| `media` | Name of the file or stream to be processed (required). |
+| `media` | The file, link or stream to play: a video, music or an image. `-` or nothing plays what is [piped in](#pipes). |
 | `-f`, `--fps` | Forces a specific frame rate (`--fps 23.976`). |
 | `-c`, `--char-map` | Custom characters to draw with, from darkest to brightest. |
 | `-m`, `--mode` | [Picture mode](#picture-modes) to start in, `0` to `9` (default: `0`, ASCII). `--mode 5` is the sharpest. |
@@ -290,10 +294,11 @@ it out (see [Use as a library](#use-as-a-library)).
 | `-w`, `--w-mod` | Columns per character of `--char-map` (default: 1). Use a value of 2 if it is composed of emojis. |
 | `-a`, `--allow-frame-skip` | Experimental frame skip flag. Try to use it if the playback is too slow. |
 | `-n`, `--new-lines` | No longer needed: text copied from the terminal has its line breaks with or without it. |
-| `-l`, `--loop-playback` | Loop video/gif forever (default: do not loop - play once) |
+| `-l`, `--loop-playback` | Start over when the media ends (default: play once) |
 | `-x`, `--auto-exit` | Exit automatically when the media ends (default: keep displaying the last frame) |
 | `-s`, `--stretch` | Stretch video to fill terminal (ignore aspect ratio) |
 | `--smooth` | Smoother scaling (bicubic) |
+| `--exact-colors` | Send every change of color to the terminal. By default, changes too small to see (up to 4 of 255) are left out, which about halves the output: good for slow terminals and over SSH. |
 | `-b`, `--browser` | Browser passed to yt-dlp `cookies-from-browser` for YouTube (default: `firefox`; use `none` to disable). Supported browsers are: brave, chrome, chromium, edge, firefox, opera, safari, vivaldi, whale |
 
 Substitute `tplay` with `cargo run --release --` if you plan to run from source.
@@ -310,6 +315,12 @@ tplay ./image.gif
 
 # Example: local video
 tplay ./video.mp4
+
+# Example: music
+tplay ./song.mp3
+
+# Example: what another program supplies
+curl -s https://example.com/video.mp4 | tplay -
 
 # Example: remote video (YouTube)
 tplay https://www.youtube.com/watch?v=dQw4w9WgXcQ
@@ -341,6 +352,25 @@ tplay srt://192.168.1.100:9000
 # Example: RTMP stream
 tplay rtmp://live.server.com/app/stream_key
 ```
+
+## Music
+Music is shown as bars that follow it, from the low notes on the left to the high ones on the right. If the file has a cover, you see that instead. All [controls](#playback-commands) and [picture modes](#picture-modes) work.
+
+## Pipes
+tplay plays the video, music or image that is piped into it. It starts while the rest is still arriving, so live sources work too:
+
+```bash
+# An image from the clipboard (Wayland)
+wl-paste | tplay
+
+# A video from another program
+yt-dlp -o - <link> | tplay -
+
+# A video on another computer
+ssh <computer> cat video.mp4 | tplay -
+```
+
+What arrives is kept in a temporary file until tplay quits, so that you can skip back. For a live source that runs for hours, that needs a lot of disk space. With the rodio backend, tplay waits for all of it before it starts, so live sources don't work there. On Windows, pipe in `cmd` or in PowerShell 7.4 or later: older versions damage what goes through a pipe.
 
 # Playback commands
 - `0-9` - change the [picture mode](#picture-modes)
@@ -407,6 +437,8 @@ player.toggle_pause();
 player.seek_by(10.0);
 let status = player.status(); // state, position and duration, for a scrub bar
 ```
+
+`Player::start_reader` plays what any `Read` supplies instead of a file or a link.
 
 The host owns the terminal and the keyboard: it draws everything outside the video's
 rectangle (holding `player.output_lock()` while it writes), declares popups drawn over the

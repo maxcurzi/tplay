@@ -15,4 +15,5 @@ pub mod player;
 #[cfg(feature = "rodio_audio")]
 pub mod rodio_player;
 pub mod runner;
+#[cfg(feature = "rodio_audio")]
 pub mod utils;

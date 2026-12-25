@@ -128,6 +128,8 @@ pub struct Terminal {
     out_buf: Vec<u8>,
     /// Rows the subtitle box covered when it was last drawn.
     subtitle_rows: usize,
+    /// Changes of color up to this much per channel (0-255) are left out.
+    color_tolerance: i16,
 }
 
 impl Terminal {
@@ -179,7 +181,13 @@ impl Terminal {
             cells: Vec::new(),
             out_buf: Vec::new(),
             subtitle_rows: 0,
+            color_tolerance: COLOR_TOLERANCE,
         }
+    }
+
+    /// Whether to send changes of color that are too small to see, too.
+    pub fn set_exact_colors(&mut self, exact: bool) {
+        self.color_tolerance = if exact { 0 } else { COLOR_TOLERANCE };
     }
 
     /// Plays inside a host program instead of taking over the terminal.
@@ -520,22 +528,27 @@ impl Terminal {
             if self.covered(i)
                 || (!full
                     && self.prev_chars[i] == c
-                    && (!use_color || self.prev_rgb[off..off + 3] == color))
+                    && (!use_color
+                        || c == ' '
+                        || close(&color, &self.prev_rgb[off..off + 3], self.color_tolerance)))
             {
                 continue;
             }
             if cursor != Some(i) || i % self.frame_cols == 0 {
                 self.push_cell_position(&mut buf, i, cursor);
             }
-            if use_color && last_color != Some(color) {
+            // (A space has no color to show.)
+            let in_effect = last_color.is_some_and(|l| close(&color, &l, self.color_tolerance));
+            if use_color && c != ' ' && !in_effect {
                 push_sgr(&mut buf, Some(&color), None);
                 last_color = Some(color);
             }
             let mut utf8 = [0u8; 4];
             buf.extend_from_slice(c.encode_utf8(&mut utf8).as_bytes());
             cursor = self.cursor_after(i);
+            // Remember what the terminal now shows in this cell.
             self.prev_chars[i] = c;
-            self.prev_rgb[off..off + 3].copy_from_slice(&color);
+            self.prev_rgb[off..off + 3].copy_from_slice(&last_color.unwrap_or(color));
         }
 
         if !buf.is_empty() {
@@ -604,7 +617,7 @@ impl Terminal {
         buf.clear();
         buf.extend_from_slice(SYNC_BEGIN);
         let header = buf.len();
-        self.encode_cells(rgb_data, n, full, COLOR_TOLERANCE, &mut buf);
+        self.encode_cells(rgb_data, n, full, self.color_tolerance, &mut buf);
 
         if buf.len() > header {
             buf.extend_from_slice(b"\x1b[0m");

@@ -2,7 +2,7 @@
 //! basic structure that contains the audio player instance (depending on which
 //! audio backend is used). It also defines a trait AudioPlayerControls, which
 //! serves as the interface that audio backends are expected to implement.
-use crate::MyError;
+use crate::{MyError, common::sync::Cancel, pipeline::piped::PipedReader};
 use std::time::Duration;
 
 #[cfg(not(feature = "rodio_audio"))]
@@ -16,9 +16,15 @@ pub struct AudioPlayer {
 }
 
 impl AudioPlayer {
-    /// Opens `input_file`, to play from `start_at` seconds (or the top).
-    pub fn new(input_file: &str, start_at: Option<f64>) -> Result<Self, MyError> {
-        let player = BackendAudioPlayer::new(input_file, start_at)?;
+    /// Opens `input_file`, to play from `start_at` seconds (or the top). If it
+    /// comes through a pipe, `piped` supplies the same. Gives up when `cancel` is set.
+    pub fn new(
+        input_file: &str,
+        piped: Option<PipedReader>,
+        start_at: Option<f64>,
+        cancel: &Cancel,
+    ) -> Result<Self, MyError> {
+        let player = BackendAudioPlayer::new(input_file, piped, start_at, cancel)?;
 
         Ok(Self { player })
     }
