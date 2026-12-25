@@ -4,7 +4,7 @@
 //! The `extract_audio` function uses the `ffmpeg` command line tool to extract
 //! the audio stream from the video file, and convert it to mp3 format.
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use tempfile::NamedTempFile;
 
 pub fn extract_audio(input_path: &str) -> std::io::Result<NamedTempFile> {
@@ -15,6 +15,11 @@ pub fn extract_audio(input_path: &str) -> std::io::Result<NamedTempFile> {
     let output_path: PathBuf = output_temp.path().to_path_buf();
 
     let status = Command::new("ffmpeg")
+        // The screen and the keyboard are in use.
+        .arg("-nostdin")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .arg("-i")
         .arg(input_path)
         .arg("-vn") // Disable video

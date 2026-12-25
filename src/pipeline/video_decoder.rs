@@ -266,12 +266,11 @@ impl VideoDecoder {
             .map_err(|e| MyError::Application(format!("{}: {:?}", ERROR_OPENING_VIDEO, e)))?;
 
         let fps = {
-            let r = stream.avg_frame_rate();
-            if r.denominator() != 0 {
-                r.numerator() as f64 / r.denominator() as f64
-            } else {
-                30.0 // fallback
-            }
+            // The average isn't always known; then the nominal one is close.
+            [stream.avg_frame_rate(), stream.rate()]
+                .into_iter()
+                .find(|r| r.numerator() > 0 && r.denominator() > 0)
+                .map_or(30.0, f64::from)
         };
 
         // FFmpeg's converter ends the whole program when asked for this one.

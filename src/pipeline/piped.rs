@@ -92,13 +92,16 @@ impl Piped {
 
     /// Reads it from the start, waiting for what hasn't arrived yet.
     pub fn reader(&self, cancel: &Cancel) -> io::Result<PipedReader> {
-        // An MP4 file can have its table of contents at the end, and can't be
-        // played without. Other formats do fine without what they keep there.
+        // An MP4 or MOV file can have its table of contents at the end, and can't
+        // be played without. Other formats do fine without what they keep there.
         let start = self.start(8, cancel)?;
         Ok(PipedReader {
             file: File::open(&self.path)?,
             position: 0,
-            waits_for_the_end: start.ends_with(b"ftyp"),
+            waits_for_the_end: matches!(
+                start.get(4..8),
+                Some(b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip")
+            ),
             progress: Arc::clone(&self.progress),
             cancel: cancel.clone(),
         })
@@ -245,6 +248,21 @@ mod tests {
         assert_eq!(reader.read(&mut buf).unwrap(), 3);
         assert_eq!(&buf[..3], b"9ab");
         assert_eq!(reader.read(&mut buf).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_reading_gives_up_when_playback_ends() {
+        let (tx, rx) = channel();
+        let piped = Piped::new(Pieces(rx)).unwrap();
+        tx.send(b"0123456789".to_vec()).unwrap();
+        let cancel = Cancel::default();
+        let mut reader = piped.reader(&cancel).unwrap();
+        let mut buf = [0; 16];
+        assert_eq!(reader.read(&mut buf).unwrap(), 10);
+        cancel.playback_ended();
+        let gave_up = reader.read(&mut buf).unwrap_err();
+        assert_ne!(gave_up.kind(), io::ErrorKind::Interrupted);
+        assert!(!cancel.was_stopped());
     }
 
     #[test]

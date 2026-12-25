@@ -233,7 +233,11 @@ impl FrameIterator {
 
     /// Returns whether the source is a network stream.
     pub fn is_streaming(&self) -> bool {
-        matches!(self, FrameIterator::Video(video) if video.is_streaming())
+        match self {
+            FrameIterator::Video(video) => video.is_streaming(),
+            FrameIterator::Music(music) => music.is_streaming(),
+            _ => false,
+        }
     }
 
     /// Returns the source media dimensions (width, height), if available.
@@ -304,9 +308,9 @@ impl FrameIterator {
 
 /// Opens the specified media file and returns a `FrameIterator` for iterating over its frames.
 ///
-/// This function takes a path or downloadable URL to a media file and identifies its type based on the file extension.
-/// It supports images (PNG, BMP, ICO, TIF, TIFF, JPG, JPEG), videos (MP4, AVI, WEBM, MKV, MOV, FLV,
-/// OGG), and animated GIFs/WEBPs. If the URL pointing to a YouTube video, the content will be handled in a custom manner.
+/// This function takes a path or downloadable URL to a media file and identifies its type based on the file extension,
+/// or else on its first bytes. It supports images (PNG, BMP, ICO, TIF, TIFF, JPG, JPEG), animated GIFs/WEBPs, and
+/// the videos and music that FFmpeg can read. If the URL pointing to a YouTube video, the content will be handled in a custom manner.
 ///
 /// # Arguments
 ///
@@ -453,6 +457,10 @@ impl Kind {
             Some("webp") => Kind::Webp,
             Some("mp4" | "avi" | "webm" | "mkv" | "mov" | "flv" | "ogg") => Kind::Other,
             _ => {
+                // (Not a webcam, for example.)
+                if !path.is_file() {
+                    return Kind::Other;
+                }
                 let mut start = Vec::new();
                 let read = File::open(path).map(|file| file.take(32).read_to_end(&mut start));
                 read.map_or(Kind::Other, |_| Kind::of_content(&start))
@@ -486,6 +494,13 @@ impl Kind {
 
 /// Opens a media file from a local path: an image, an animation, a video or music.
 fn open_media_from_path(path: &Path, cancel: &Cancel) -> Result<MediaData, MyError> {
+    // A named pipe, or `<(command)` in a shell: it can be read only once.
+    #[cfg(unix)]
+    if std::fs::metadata(path)
+        .is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_fifo(&m.file_type()))
+    {
+        return open_piped(File::open(path)?, cancel);
+    }
     Kind::of_file(path).open(path, cancel)
 }
 
@@ -522,7 +537,7 @@ fn playable(input: Input, is_streaming: bool) -> Result<Playable, MyError> {
     let frame_iter = if has_video || !has_sound {
         FrameIterator::Video(VideoDecoder::with_input(input, is_streaming)?)
     } else {
-        FrameIterator::Music(Box::new(Music::new(input)?))
+        FrameIterator::Music(Box::new(Music::new(input, is_streaming)?))
     };
     Ok(Playable {
         data: MediaData {

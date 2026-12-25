@@ -156,11 +156,13 @@ use std::sync::Barrier;
 use std::thread::JoinHandle;
 
 /// Ends playback when the thread that holds it ends, for whatever reason: the
-/// others would otherwise play on, or wait for it, without end.
-struct EndPlayback(Sender<MediaControl>);
+/// others would otherwise play on, or wait for it, without end. That includes
+/// waiting for more to read.
+struct EndPlayback(Sender<MediaControl>, Cancel);
 
 impl Drop for EndPlayback {
     fn drop(&mut self) {
+        self.1.playback_ended();
         let _ = self.0.send(MediaControl::Exit);
     }
 }
@@ -193,14 +195,16 @@ struct MediaProcessor {
     handles: Vec<JoinHandle<Result<(), MyError>>>,
     audio: Option<JoinHandle<Result<(), MyError>>>,
     barrier: Arc<Barrier>,
+    cancel: Cancel,
 }
 
 impl MediaProcessor {
-    pub fn new(n_threads: usize) -> Self {
+    pub fn new(n_threads: usize, cancel: &Cancel) -> Self {
         MediaProcessor {
             handles: Vec::with_capacity(n_threads),
             audio: None,
             barrier: Arc::new(Barrier::new(n_threads)),
+            cancel: cancel.clone(),
         }
     }
 
@@ -235,9 +239,9 @@ impl MediaProcessor {
         w_mod: u32,
         exact_colors: bool,
     ) -> Result<(), MyError> {
-        let barrier = Arc::clone(&self.barrier);
+        let (barrier, cancel) = (Arc::clone(&self.barrier), self.cancel.clone());
         let handle = thread::spawn(move || -> Result<(), MyError> {
-            let _end = EndPlayback(tx_controls.clone());
+            let _end = EndPlayback(tx_controls.clone(), cancel);
             let mut term = Terminal::new(
                 gray,
                 w_mod,
@@ -266,7 +270,7 @@ impl MediaProcessor {
         playback_clock: Option<Arc<PlaybackClock>>,
         status: Arc<PlaybackStatus>,
     ) -> Result<(), MyError> {
-        let barrier = Arc::clone(&self.barrier);
+        let (barrier, cancel) = (Arc::clone(&self.barrier), self.cancel.clone());
         let mut use_fps = DEFAULT_FPS;
         if let Some(fps) = fps {
             use_fps = fps;
@@ -283,7 +287,7 @@ impl MediaProcessor {
         let smooth = options.smooth;
         let preserve_aspect_ratio = !options.stretch;
         let handle = thread::spawn(move || -> Result<(), MyError> {
-            let _end = EndPlayback(tx_controls.clone());
+            let _end = EndPlayback(tx_controls.clone(), cancel);
             let mut pipeline = ImagePipeline::new(DEFAULT_TERMINAL_SIZE, cmaps, new_lines);
             pipeline.smooth_resize = smooth;
             let mut runner = pipeline::runner::Runner::new(
@@ -320,14 +324,14 @@ impl MediaProcessor {
         rx_controls_audio: crossbeam_channel::Receiver<AudioControl>,
         subtitle_text: Option<Arc<RwLock<String>>>,
         playback_clock: Option<Arc<PlaybackClock>>,
-        cancel: &Cancel,
     ) -> bool {
         let barrier = Arc::clone(&self.barrier);
+        let ended = self.cancel.clone();
         // No buffer: it is sent only if somebody is still waiting for it.
         let (tx_ready, rx_ready) = bounded::<()>(0);
         let handle = thread::spawn(move || -> Result<(), MyError> {
             let player = audio::player::AudioPlayer::new(&file_path, piped, start_at)?;
-            let _end = EndPlayback(tx_controls);
+            let _end = EndPlayback(tx_controls, ended);
             if tx_ready.send(()).is_err() {
                 return Ok(()); // stopped meanwhile
             }
@@ -339,7 +343,7 @@ impl MediaProcessor {
             );
             runner.run(barrier)
         });
-        let opened = wait_unless_cancelled(&rx_ready, cancel);
+        let opened = wait_unless_cancelled(&rx_ready, &self.cancel);
         // Stopped: the thread ends by itself once it is done opening.
         if opened.is_some() {
             self.audio = Some(handle);
@@ -465,7 +469,7 @@ fn run_playback(source: Source, options: &Options, wiring: Wiring) -> Result<(),
     let playback_clock: Option<Arc<PlaybackClock>> =
         audio.is_some().then(|| Arc::new(PlaybackClock::new()));
 
-    let mut media_processor = MediaProcessor::new(num_threads);
+    let mut media_processor = MediaProcessor::new(num_threads, &cancel);
     if let Some(audio) = &audio {
         let file_path = match audio.as_ref() {
             Either::Left(audio_track) => String::from(audio_track.to_str().unwrap_or(&title)),
@@ -480,7 +484,6 @@ fn run_playback(source: Source, options: &Options, wiring: Wiring) -> Result<(),
             rx_controls_audio,
             subtitle_text.clone(),
             playback_clock.clone(),
-            &cancel,
         ) {
             return media_processor.join_threads();
         }
@@ -512,11 +515,7 @@ fn run_playback(source: Source, options: &Options, wiring: Wiring) -> Result<(),
 
     let result = media_processor.join_threads();
     // What goes wrong while it is being stopped is no failure.
-    if cancel.is_cancelled() {
-        Ok(())
-    } else {
-        result
-    }
+    if cancel.was_stopped() { Ok(()) } else { result }
 }
 
 /// Where playback is, as [`Player::status`] reports it.
@@ -603,8 +602,9 @@ impl Player {
 
     /// Starts playing what `reader` supplies: the contents of a video, music or
     /// image file, for example from a pipe. Playing starts while the rest still
-    /// arrives. It is kept in a temporary file until playback ends, so seeking
-    /// works in the part that is there.
+    /// arrives. All of it is kept in a temporary file until playback ends, so
+    /// seeking works in the part that is there. A read that is waiting when
+    /// playback ends isn't interrupted: `reader` is dropped after it.
     pub fn start_reader(
         reader: impl std::io::Read + Send + 'static,
         options: &Options,
@@ -894,7 +894,7 @@ mod tests {
 
     #[test]
     fn test_sound_that_never_closes_is_left_behind() {
-        let mut threads = MediaProcessor::new(2);
+        let mut threads = MediaProcessor::new(2, &Cancel::default());
         threads.handles.push(thread::spawn(|| Ok(())));
         threads.audio = Some(thread::spawn(|| {
             thread::sleep(Duration::from_secs(60));
@@ -904,7 +904,7 @@ mod tests {
         assert!(threads.join_threads().is_ok());
         assert!(started.elapsed() < Duration::from_secs(10));
 
-        let mut threads = MediaProcessor::new(1);
+        let mut threads = MediaProcessor::new(1, &Cancel::default());
         threads.audio = Some(thread::spawn(|| Err(MyError::Audio("no sound".into()))));
         assert!(threads.join_threads().is_err());
     }

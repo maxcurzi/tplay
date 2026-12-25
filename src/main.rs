@@ -49,7 +49,7 @@ struct Args {
     /// import YT cookies from browser (default: firefox; use "none" to disable)
     #[arg(short, long, default_value = DEFAULT_BROWSER)]
     browser: String,
-    /// Loop playing of video/gif
+    /// Start over when it ends
     #[arg(short, long, default_value = "false")]
     loop_playback: bool,
     /// Custom characters to draw with, from darkest to brightest
@@ -166,13 +166,14 @@ fn main() -> Result<(), MyError> {
 fn take_piped_input() -> std::io::Result<Box<dyn Read + Send>> {
     use std::os::fd::{AsFd, AsRawFd};
     let piped = std::fs::File::from(stdin().as_fd().try_clone_to_owned()?);
-    let mut name = [0; 256];
-    // SAFETY: `name` has the given length; on success it holds a C string.
-    let terminal = unsafe {
-        (libc::ttyname_r(libc::STDOUT_FILENO, name.as_mut_ptr(), name.len()) == 0)
-            .then(|| std::ffi::CStr::from_ptr(name.as_ptr()))
-    };
-    let terminal = terminal.and_then(|name| {
+    let terminal = [libc::STDOUT_FILENO, libc::STDERR_FILENO];
+    let terminal = terminal.into_iter().find_map(|fd| {
+        let mut name = [0; 256];
+        // SAFETY: `name` has the given length; on success it holds a C string.
+        let name = unsafe {
+            (libc::ttyname_r(fd, name.as_mut_ptr(), name.len()) == 0)
+                .then(|| std::ffi::CStr::from_ptr(name.as_ptr()))?
+        };
         let mut options = std::fs::OpenOptions::new();
         (options.read(true).write(true))
             .open(name.to_str().ok()?)

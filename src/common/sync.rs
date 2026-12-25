@@ -12,16 +12,32 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Tells work that can block for long (yt-dlp, opening a network stream) that
-/// playback was stopped, so it gives up instead of finishing first.
+/// playback was stopped or has ended, so it gives up instead of finishing first.
 #[derive(Clone, Default)]
-pub struct Cancel(Arc<AtomicBool>);
+pub struct Cancel(Arc<CancelState>);
+
+#[derive(Default)]
+struct CancelState {
+    stopped: AtomicBool,
+    ended: AtomicBool,
+}
 
 impl Cancel {
+    /// The viewer, or the host program, stops playback.
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.stopped.store(true, Ordering::Release);
+    }
+    /// Playback has ended by itself, or failed: nobody needs what is still
+    /// being read.
+    pub fn playback_ended(&self) {
+        self.0.ended.store(true, Ordering::Release);
     }
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.was_stopped() || self.0.ended.load(Ordering::Acquire)
+    }
+    /// Whether it was `cancel`, not the end or a failure.
+    pub fn was_stopped(&self) -> bool {
+        self.0.stopped.load(Ordering::Acquire)
     }
 }
 

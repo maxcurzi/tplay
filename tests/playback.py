@@ -438,17 +438,35 @@ def music_with_a_cover():
 
 @check
 def piped_in():
+    kept = FOLDER / "kept"
+    kept.mkdir(exist_ok=True)
+    keeps_it_there = dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(kept))
     for media, how in ((CLIP, ["-"]), (SHORT, []), (MUSIC, ["-"])):
-        run = Run(["-s", *how], [(3, b" "), (5, b"q")], 9, piped=media)
+        run = Run(["-s", *how], [(3, b" "), (5, b"q")], 9, piped=media, env=keeps_it_there)
         moving(run, 0.5, 2.5, f"{media.name} through a pipe")
         assert run.drawn(3.7, 5) == 0, f"{media.name}: the space bar doesn't pause it"
         assert run.exit == 0, f"{media.name}: exit code {run.exit}"
+        left = [file.name for file in kept.iterdir()]
+        assert not left, f"{media.name}: {left} left behind"
     for media in (PICTURE, GIF):
         full(Run(["-s", "-"], seconds=2, piped=media).screen(), f"{media.name} through a pipe")
     run = Run(["-"], seconds=5, from_start=True)
     assert run.exit == 2, f"nothing piped in: exit code {run.exit}"
     run = Run([], seconds=5, from_start=True)
     assert run.exit == 2, f"nothing to play: exit code {run.exit}"
+
+
+@check
+def named_pipe():
+    if WINDOWS:
+        raise Skipped("needs a named pipe that is a file")
+    pipe = FOLDER / "pipe"
+    pipe.unlink(missing_ok=True)
+    os.mkfifo(pipe)
+    threading.Thread(target=lambda: pipe.write_bytes(MUSIC.read_bytes()), daemon=True).start()
+    run = Run(["-x", pipe], seconds=20)
+    moving(run, 1, 5, "music from a named pipe")
+    assert run.exit == 0 and 5 < run.ended < 9, f"6 s of music ended after {run.ended} s with {run.exit}"
 
 
 @check

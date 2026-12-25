@@ -13,7 +13,7 @@ use std::f32::consts::PI;
 
 /// Pictures per second. (The cover only has to notice seeks and the end.)
 const BARS_FPS: f64 = 30.0;
-const COVER_FPS: f64 = 5.0;
+const COVER_FPS: f64 = 10.0;
 /// A cover is never shown larger than this.
 const COVER_SIZE: u32 = 1200;
 /// Samples to look at for each picture: about a tenth of a second.
@@ -32,12 +32,14 @@ const ADAPT_DB: f32 = 2.0;
 
 pub struct Music {
     input: Input,
+    is_streaming: bool,
     stream_index: usize,
     decoder: ffmpeg::decoder::Audio,
     /// Seconds per unit of the stream's timestamps.
     time_base: f64,
-    /// The file's start time (seconds); positions count from it, as mpv's do.
-    start: f64,
+    /// The file's start time (seconds), or else that of the first sound;
+    /// positions count from it, as mpv's do.
+    start: Option<f64>,
     duration: Option<f64>,
     heard: Heard,
     picture: Picture,
@@ -106,7 +108,7 @@ impl Heard {
 
 impl Music {
     /// Takes over an opened file or stream that has sound, but no video.
-    pub fn new(input: Input) -> Result<Self, MyError> {
+    pub fn new(input: Input, is_streaming: bool) -> Result<Self, MyError> {
         let failed = |e| MyError::Application(format!("{ERROR_OPENING_VIDEO}: {e:?}"));
         let stream = (input.streams().best(Type::Audio))
             .ok_or_else(|| MyError::Application(format!("{ERROR_OPENING_VIDEO}: no sound")))?;
@@ -116,13 +118,14 @@ impl Music {
         let (stream_index, time_base) = (stream.index(), f64::from(stream.time_base()));
         // SAFETY: reads a plain field of the open format context.
         let start = match unsafe { (*input.as_ptr()).start_time } {
-            i64::MIN => 0.0,
-            t => t as f64 / 1_000_000.0,
+            i64::MIN => None,
+            t => Some(t as f64 / 1_000_000.0),
         };
         let duration = (input.duration() > 0).then(|| input.duration() as f64 / 1_000_000.0);
         let picture = cover(&input).map_or(Picture::Bars(Bars::default()), Picture::Cover);
-        Ok(Self {
+        let mut music = Self {
             input,
+            is_streaming,
             stream_index,
             decoder,
             time_base,
@@ -134,7 +137,14 @@ impl Music {
             position: 0.0,
             shown: false,
             ended: false,
-        })
+        };
+        music.set_output_size(music.size.0, music.size.1);
+        Ok(music)
+    }
+
+    /// Whether it comes from the network.
+    pub fn is_streaming(&self) -> bool {
+        self.is_streaming
     }
 
     pub fn fps(&self) -> f64 {
@@ -174,9 +184,11 @@ impl Music {
     pub fn next_picture(&mut self) -> Option<DynamicImage> {
         let step = 1.0 / self.fps();
         let at = self.position + if self.shown { step } else { 0.0 };
-        self.listen_until(at + 0.2);
+        self.listen_until(at);
         // The player's clock can stop a moment before the end.
-        if self.heard.all && at > self.heard.until() - 0.15 {
+        let over = !self.shown && self.heard.samples.is_empty()
+            || self.shown && at > self.heard.until() - 0.05;
+        if self.heard.all && over {
             self.ended = true;
             return None;
         }
@@ -184,7 +196,6 @@ impl Music {
         if let Picture::Bars(bars) = &mut self.picture {
             bars.follow(self.heard.around(at), self.heard.rate as f32, step as f32);
         }
-        self.heard.forget_before(at);
         Some(self.picture())
     }
 
@@ -203,18 +214,22 @@ impl Music {
     /// Continues from a position in seconds. Returns whether that worked.
     pub fn seek_to(&mut self, seconds: f64) -> bool {
         let seconds = seconds.max(0.0);
-        let target = ((seconds + self.start) * 1_000_000.0) as i64;
+        let target = ((seconds + self.start.unwrap_or(0.0)) * 1_000_000.0) as i64;
         if self.input.seek(target, ..target + 1).is_err() {
             return false;
         }
         self.decoder.flush();
         self.heard = Heard::default();
+        if let Picture::Bars(bars) = &mut self.picture {
+            bars.start_afresh();
+        }
         (self.position, self.shown, self.ended) = (seconds, false, false);
         true
     }
 
-    /// Decodes until there is enough to hear up to a moment (seconds).
-    fn listen_until(&mut self, until: f64) {
+    /// Decodes until there is enough to hear around a moment (seconds).
+    fn listen_until(&mut self, moment: f64) {
+        let until = moment + 0.2;
         while !self.heard.all && (self.heard.samples.is_empty() || self.heard.until() < until) {
             let packet = loop {
                 match self.input.packets().next() {
@@ -232,9 +247,12 @@ impl Music {
             };
             let mut frame = ffmpeg::frame::Audio::empty();
             while self.decoder.receive_frame(&mut frame).is_ok() {
-                let at = (frame.pts()).map(|pts| pts as f64 * self.time_base - self.start);
+                let at = (frame.pts()).map(|pts| pts as f64 * self.time_base);
+                let start = *self.start.get_or_insert(at.unwrap_or(0.0));
+                let at = at.map(|at| at - start);
                 let sound = mono(&frame);
                 (self.heard).add(at, frame.rate() as f64, sound.into_iter());
+                self.heard.forget_before(moment);
             }
             self.heard.all = packet.is_none();
         }
@@ -243,7 +261,12 @@ impl Music {
 
 /// The cover that comes with the music, if there is one that can be shown.
 fn cover(input: &Input) -> Option<DynamicImage> {
-    let stream = (input.streams()).find(|s| s.disposition().contains(Disposition::ATTACHED_PIC))?;
+    (input.streams())
+        .filter(|s| s.disposition().contains(Disposition::ATTACHED_PIC))
+        .find_map(|s| attached_picture(&s))
+}
+
+fn attached_picture(stream: &ffmpeg::format::stream::Stream) -> Option<DynamicImage> {
     // SAFETY: a stream with this disposition holds the picture in a packet, which
     // lives as long as the stream; `data` points to `size` bytes, if to any.
     let data = unsafe {
@@ -269,6 +292,9 @@ fn mono(frame: &ffmpeg::frame::Audio) -> Vec<f32> {
         frame: &ffmpeg::frame::Audio,
         value: impl Fn(T) -> f32,
     ) -> Vec<f32> {
+        if frame.planes() == 0 || frame.samples() == 0 {
+            return Vec::new();
+        }
         let channels = (frame.channels() as usize).max(1);
         if frame.is_planar() {
             let mut mixed = vec![0.0; frame.samples()];
@@ -308,6 +334,12 @@ struct Bars {
 }
 
 impl Bars {
+    /// Forgets how loud it has been.
+    fn start_afresh(&mut self) {
+        self.heights.clear();
+        self.full_db = None;
+    }
+
     /// Has as many bars as fit the width.
     fn fit(&mut self, width: u32) {
         let (bar_width, gap) = Self::widths(width);

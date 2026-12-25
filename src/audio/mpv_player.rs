@@ -4,7 +4,7 @@ use crate::common::errors::MyError;
 use crate::pipeline::piped::PipedReader;
 use libmpv::{Mpv, mpv_error, protocol::Protocol};
 use std::io::{Seek, SeekFrom};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The AudioPlayer struct handles audio playback using the libmpv backend.
@@ -17,6 +17,17 @@ pub struct MpvAudioPlayer {
     /// reports none while it opens a stream, and 0 then would pull the
     /// picture back to the top).
     start_at: f64,
+    /// What mpv reads, if it comes through a pipe and until mpv opens it.
+    piped: Supply,
+}
+
+type Supply = Arc<Mutex<Option<PipedReader>>>;
+
+impl Drop for MpvAudioPlayer {
+    fn drop(&mut self) {
+        // mpv may never have opened it.
+        self.piped.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
 }
 
 impl MpvAudioPlayer {
@@ -69,8 +80,10 @@ impl MpvAudioPlayer {
         if let Some(at) = start_at {
             let _ = mpv.set_property("start", format!("{at:.3}"));
         }
-        let input_path = if let Some(piped) = piped {
-            supply(&mpv, piped)?;
+        let is_piped = piped.is_some();
+        let piped = Supply::new(Mutex::new(piped));
+        let input_path = if is_piped {
+            supply(&mpv, &piped)?;
             PIPED_URL
         } else {
             input_path
@@ -84,6 +97,7 @@ impl MpvAudioPlayer {
             mpv,
             current_speed: 1.0,
             start_at: start_at.unwrap_or(0.0),
+            piped,
         })
     }
 }
@@ -93,40 +107,44 @@ const PIPED_URL: &str = "tplay-pipe://";
 
 /// Has mpv read from `piped` when it opens `PIPED_URL`. (mpv could read the
 /// temporary file, but takes a pause of two seconds in what arrives for its end.)
-fn supply(mpv: &Mpv, piped: PipedReader) -> Result<(), MyError> {
+fn supply(mpv: &Mpv, piped: &Supply) -> Result<(), MyError> {
     type Reader = Option<PipedReader>;
-    // Results below zero are errors.
-    fn offset(result: std::io::Result<u64>) -> i64 {
-        result.map_or(-1, |n| i64::try_from(n).unwrap_or(-1))
+    const FAILED: i64 = mpv_error::Generic as i64;
+    const UNSUPPORTED: i64 = mpv_error::Unsupported as i64;
+    fn number(n: u64) -> i64 {
+        i64::try_from(n).unwrap_or(FAILED)
     }
     // SAFETY: none of the functions calls mpv.
     let protocol = unsafe {
-        Protocol::<Reader, Mutex<Reader>>::new(
+        Protocol::<Reader, Supply>::new(
             mpv,
             PIPED.to_string(),
-            Mutex::new(Some(piped)),
-            |piped, _| piped.get_mut().ok().and_then(Option::take),
+            Arc::clone(piped),
+            |piped, _| piped.lock().ok().and_then(|mut piped| piped.take()),
             drop,
             |reader, buf| {
                 // SAFETY: the same bytes, as unsigned ones.
                 let buf = &mut *(std::ptr::from_mut(buf) as *mut [u8]);
-                let mut read = |r: &mut PipedReader| r.read_waiting(buf).map(|n| n as u64);
-                reader.as_mut().map_or(-1, |r| offset(read(r)))
+                let read = reader.as_mut().and_then(|r| r.read_waiting(buf).ok());
+                read.map_or(-1, |n| number(n as u64))
             },
             Some(|reader, to| {
                 let to = SeekFrom::Start(to.max(0) as u64);
-                reader.as_mut().map_or(-1, |r| offset(r.seek(to)))
+                let at = reader.as_mut().and_then(|r| r.seek(to).ok());
+                at.map_or(UNSUPPORTED, number)
             }),
             Some(|reader| {
                 let size = reader.as_ref().and_then(|r| r.size());
-                size.map_or(mpv_error::Unsupported as i64, |size| size as i64)
+                size.map_or(UNSUPPORTED, number)
             }),
         )
     };
-    let registered = protocol.register();
+    protocol
+        .register()
+        .map_err(|err| MyError::Audio(format!("Failed to hand mpv the pipe: {err:?}")))?;
     // mpv keeps a pointer to it for as long as it exists.
     std::mem::forget(protocol);
-    registered.map_err(|err| MyError::Audio(format!("Failed to hand mpv the pipe: {err:?}")))
+    Ok(())
 }
 
 impl AudioPlayerControls for MpvAudioPlayer {

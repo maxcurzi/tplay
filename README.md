@@ -294,7 +294,7 @@ it out (see [Use as a library](#use-as-a-library)).
 | `-w`, `--w-mod` | Columns per character of `--char-map` (default: 1). Use a value of 2 if it is composed of emojis. |
 | `-a`, `--allow-frame-skip` | Experimental frame skip flag. Try to use it if the playback is too slow. |
 | `-n`, `--new-lines` | No longer needed: text copied from the terminal has its line breaks with or without it. |
-| `-l`, `--loop-playback` | Loop video/gif forever (default: do not loop - play once) |
+| `-l`, `--loop-playback` | Start over when the media ends (default: play once) |
 | `-x`, `--auto-exit` | Exit automatically when the media ends (default: keep displaying the last frame) |
 | `-s`, `--stretch` | Stretch video to fill terminal (ignore aspect ratio) |
 | `--smooth` | Smoother scaling (bicubic) |
@@ -370,7 +370,7 @@ yt-dlp -o - <link> | tplay -
 ssh <computer> cat video.mp4 | tplay -
 ```
 
-What arrives is kept in a temporary file until tplay quits, so that you can skip back. With the rodio backend, tplay waits for all of it before it starts. On Windows, pipe in `cmd` or in PowerShell 7.4 or later: older versions damage what goes through a pipe.
+What arrives is kept in a temporary file until tplay quits, so that you can skip back. For a live source that runs for hours, that needs a lot of disk space. With the rodio backend, tplay waits for all of it before it starts. On Windows, pipe in `cmd` or in PowerShell 7.4 or later: older versions damage what goes through a pipe.
 
 # Playback commands
 - `0-9` - change the [picture mode](#picture-modes)
