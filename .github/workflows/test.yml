@@ -56,6 +56,8 @@ jobs:
         run: cargo doc --locked --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
+      - name: The package as crates.io gets it
+        run: cargo package --locked
       - name: Playback
         run: |
           cargo build --locked --release

@@ -26,7 +26,7 @@ rm -rf "$out" "$deps" "$work/tplay-windows-x64.zip"
 mkdir -p "$out/licenses" "$deps/ffmpeg" "$deps/mpv"
 
 fetch() { # url sha256 file
-    curl -sSfL -o "$3" "$1"
+    curl -sSfL --retry 5 --retry-all-errors -o "$3" "$1"
     echo "$2  $3" | sha256sum -c -
 }
 fetch "$FFMPEG_URL" "$FFMPEG_SHA256" "$deps/ffmpeg.zip"
@@ -59,10 +59,10 @@ sed "s/@VERSION@/$version/" packaging/windows/README.txt | sed 's/$/\r/' > "$out
 cp LICENSE "$out/licenses/tplay.txt"
 cp "$deps/ffmpeg/LICENSE.txt" "$out/licenses/FFmpeg.txt"
 for file in LICENSE.LGPL Copyright; do
-    curl -sSfL "https://raw.githubusercontent.com/mpv-player/mpv/$MPV_COMMIT/$file" -o "$out/licenses/mpv-$file.txt"
+    curl -sSfL --retry 5 --retry-all-errors "https://raw.githubusercontent.com/mpv-player/mpv/$MPV_COMMIT/$file" -o "$out/licenses/mpv-$file.txt"
 done
 # The LGPL 3.0 is a set of additions to the GPL 3.0, so it needs that text too.
-curl -sSfL "https://raw.githubusercontent.com/FFmpeg/FFmpeg/$FFMPEG_COMMIT/COPYING.GPLv3" -o "$out/licenses/GPL-3.0-text-for-the-LGPL.txt"
+curl -sSfL --retry 5 --retry-all-errors "https://raw.githubusercontent.com/FFmpeg/FFmpeg/$FFMPEG_COMMIT/COPYING.GPLv3" -o "$out/licenses/GPL-3.0-text-for-the-LGPL.txt"
 python packaging/windows/crate_licenses.py > "$out/licenses/Rust-packages.txt"
 {
     echo "Where to get the source code of what is in this folder"
