@@ -393,7 +393,7 @@ Add it without the command-line parts (the `cli` feature, on by default for `car
 
 ```toml
 [dependencies]
-tplay = { version = "0.12", default-features = false, features = ["mpv"] }
+tplay = { version = "0.13", default-features = false, features = ["mpv"] }
 ```
 
 It needs the same FFmpeg and mpv as the command (see Prerequisites), and yt-dlp for YouTube.

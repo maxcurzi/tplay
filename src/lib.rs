@@ -31,7 +31,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! tplay = { version = "0.12", default-features = false, features = ["mpv"] }
+//! tplay = { version = "0.13", default-features = false, features = ["mpv"] }
 //! ```
 //!
 //! `default-features = false` leaves out what only the `tplay` command needs
