@@ -23,7 +23,7 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
-use tempfile::{TempPath, tempdir};
+use tempfile::{TempDir, TempPath, tempdir};
 use url::Url;
 
 /// An iterator over the frames of a media file.
@@ -58,6 +58,7 @@ pub enum FrameIterator {
 /// * `audio_path` - The path to the audio track of the media file, if available.
 /// * `has_subtitles` - Whether the media file has subtitle tracks.
 /// * `piped` - What comes through a pipe, if that is what is played.
+/// * `downloaded` - Where the media file is, if it had to be downloaded.
 #[derive(Default)]
 pub struct MediaData {
     pub frame_iter: FrameIterator,
@@ -65,6 +66,7 @@ pub struct MediaData {
     pub audio_path: Option<Either<TempPath, String>>,
     pub has_subtitles: bool,
     pub piped: Option<Piped>,
+    pub downloaded: Option<TempDir>,
 }
 
 impl Default for FrameIterator {
@@ -398,7 +400,9 @@ pub fn open_media(
                 let tmp = tempdir()?;
                 let p = tmp.path().join(name);
                 download_url_to_file(p.as_path(), url, cancel)?;
-                open_media_from_path(p.as_path(), cancel)
+                let mut media = open_media_from_path(p.as_path(), cancel)?;
+                media.downloaded = Some(tmp);
+                Ok(media)
             }
         } else {
             open_media_from_path(Path::new(path.as_str()), cancel)

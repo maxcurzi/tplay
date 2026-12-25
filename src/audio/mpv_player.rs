@@ -1,6 +1,6 @@
 //! High level audio player control based on MPV
 use crate::audio::player::AudioPlayerControls;
-use crate::common::errors::MyError;
+use crate::common::{errors::MyError, sync::Cancel};
 use crate::pipeline::piped::PipedReader;
 use libmpv::{Mpv, mpv_error, protocol::Protocol};
 use std::io::{Seek, SeekFrom};
@@ -18,15 +18,17 @@ pub struct MpvAudioPlayer {
     /// picture back to the top).
     start_at: f64,
     /// What mpv reads, if it comes through a pipe and until mpv opens it.
-    piped: Supply,
+    _piped: Supply,
 }
 
-type Supply = Arc<Mutex<Option<PipedReader>>>;
+type Waiting = Arc<Mutex<Option<PipedReader>>>;
 
-impl Drop for MpvAudioPlayer {
+/// What waits for mpv to open it. Dropped with it, if mpv never does.
+struct Supply(Waiting);
+
+impl Drop for Supply {
     fn drop(&mut self) {
-        // mpv may never have opened it.
-        self.piped.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
 
@@ -46,6 +48,7 @@ impl MpvAudioPlayer {
         input_path: &str,
         piped: Option<PipedReader>,
         start_at: Option<f64>,
+        _cancel: &Cancel, // (mpv opens it in the background)
     ) -> Result<Self, MyError> {
         let mpv =
             Mpv::new().map_err(|err| MyError::Audio(format!("Failed to start mpv: {err:?}")))?;
@@ -81,9 +84,9 @@ impl MpvAudioPlayer {
             let _ = mpv.set_property("start", format!("{at:.3}"));
         }
         let is_piped = piped.is_some();
-        let piped = Supply::new(Mutex::new(piped));
+        let piped = Supply(Arc::new(Mutex::new(piped)));
         let input_path = if is_piped {
-            supply(&mpv, &piped)?;
+            supply(&mpv, &piped.0)?;
             PIPED_URL
         } else {
             input_path
@@ -97,7 +100,7 @@ impl MpvAudioPlayer {
             mpv,
             current_speed: 1.0,
             start_at: start_at.unwrap_or(0.0),
-            piped,
+            _piped: piped,
         })
     }
 }
@@ -107,7 +110,7 @@ const PIPED_URL: &str = "tplay-pipe://";
 
 /// Has mpv read from `piped` when it opens `PIPED_URL`. (mpv could read the
 /// temporary file, but takes a pause of two seconds in what arrives for its end.)
-fn supply(mpv: &Mpv, piped: &Supply) -> Result<(), MyError> {
+fn supply(mpv: &Mpv, piped: &Waiting) -> Result<(), MyError> {
     type Reader = Option<PipedReader>;
     const FAILED: i64 = mpv_error::Generic as i64;
     const UNSUPPORTED: i64 = mpv_error::Unsupported as i64;
@@ -116,7 +119,7 @@ fn supply(mpv: &Mpv, piped: &Supply) -> Result<(), MyError> {
     }
     // SAFETY: none of the functions calls mpv.
     let protocol = unsafe {
-        Protocol::<Reader, Supply>::new(
+        Protocol::<Reader, Waiting>::new(
             mpv,
             PIPED.to_string(),
             Arc::clone(piped),

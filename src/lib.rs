@@ -330,7 +330,7 @@ impl MediaProcessor {
         // No buffer: it is sent only if somebody is still waiting for it.
         let (tx_ready, rx_ready) = bounded::<()>(0);
         let handle = thread::spawn(move || -> Result<(), MyError> {
-            let player = audio::player::AudioPlayer::new(&file_path, piped, start_at)?;
+            let player = audio::player::AudioPlayer::new(&file_path, piped, start_at, &ended)?;
             let _end = EndPlayback(tx_controls, ended);
             if tx_ready.send(()).is_err() {
                 return Ok(()); // stopped meanwhile
@@ -344,10 +344,7 @@ impl MediaProcessor {
             runner.run(barrier)
         });
         let opened = wait_unless_cancelled(&rx_ready, &self.cancel);
-        // Stopped: the thread ends by itself once it is done opening.
-        if opened.is_some() {
-            self.audio = Some(handle);
-        }
+        self.audio = Some(handle);
         // Without a message, it ended (or panicked) while opening.
         matches!(opened, Some(Ok(())))
     }
@@ -434,8 +431,8 @@ fn run_playback(source: Source, options: &Options, wiring: Wiring) -> Result<(),
         Some(Ok(opened)) => opened?,
         _ => return Err(MyError::Application("opening the media failed".into())),
     };
-    // Its temporary file has to stay until playback ends.
-    let piped = media_data.piped;
+    // The temporary files have to stay until playback ends.
+    let (piped, _downloaded) = (media_data.piped, media_data.downloaded);
     let mut media = media_data.frame_iter;
     let fps = media_data.fps.filter(valid);
     let start_at = options.start_at.filter(|s| s.is_finite() && *s > 0.0);
@@ -485,7 +482,8 @@ fn run_playback(source: Source, options: &Options, wiring: Wiring) -> Result<(),
             subtitle_text.clone(),
             playback_clock.clone(),
         ) {
-            return media_processor.join_threads();
+            let result = media_processor.join_threads();
+            return if cancel.was_stopped() { Ok(()) } else { result };
         }
     }
     media_processor.launch_broker_thread(rx_controls, tx_controls_pipeline, tx_controls_audio)?;
@@ -603,8 +601,9 @@ impl Player {
     /// Starts playing what `reader` supplies: the contents of a video, music or
     /// image file, for example from a pipe. Playing starts while the rest still
     /// arrives. All of it is kept in a temporary file until playback ends, so
-    /// seeking works in the part that is there. A read that is waiting when
-    /// playback ends isn't interrupted: `reader` is dropped after it.
+    /// seeking works in the part that is there. If `reader` is waiting for more
+    /// when playback ends, it isn't interrupted, and dropped only when that read
+    /// returns.
     pub fn start_reader(
         reader: impl std::io::Read + Send + 'static,
         options: &Options,

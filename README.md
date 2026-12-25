@@ -370,7 +370,7 @@ yt-dlp -o - <link> | tplay -
 ssh <computer> cat video.mp4 | tplay -
 ```
 
-What arrives is kept in a temporary file until tplay quits, so that you can skip back. For a live source that runs for hours, that needs a lot of disk space. With the rodio backend, tplay waits for all of it before it starts. On Windows, pipe in `cmd` or in PowerShell 7.4 or later: older versions damage what goes through a pipe.
+What arrives is kept in a temporary file until tplay quits, so that you can skip back. For a live source that runs for hours, that needs a lot of disk space. With the rodio backend, tplay waits for all of it before it starts, so live sources don't work there. On Windows, pipe in `cmd` or in PowerShell 7.4 or later: older versions damage what goes through a pipe.
 
 # Playback commands
 - `0-9` - change the [picture mode](#picture-modes)

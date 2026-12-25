@@ -2,6 +2,7 @@
 use crate::audio::player::AudioPlayerControls;
 use crate::audio::utils::extract_audio;
 use crate::common::errors::MyError;
+use crate::common::sync::Cancel;
 use crate::pipeline::piped::PipedReader;
 use rodio;
 use std::io::{Cursor, Read};
@@ -40,12 +41,13 @@ impl RodioAudioPlayer {
         input_path: &str,
         _piped: Option<PipedReader>,
         start_at: Option<f64>,
+        cancel: &Cancel,
     ) -> Result<Self, MyError> {
         let (_stream, stream_handle) = rodio::OutputStream::try_default().map_err(|err| {
             MyError::Audio(format!("Failed to initialize audio stream: {:?}", err))
         })?;
 
-        let audio_track = extract_audio(input_path)?;
+        let audio_track = extract_audio(input_path, cancel)?;
 
         // Read audio content into memory
         let file = std::fs::File::open(audio_track.path())
