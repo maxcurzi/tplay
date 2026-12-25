@@ -26,7 +26,7 @@ jobs:
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           [[ $GITHUB_REF_NAME == "v$version" ]] || { echo "::error::tag $GITHUB_REF_NAME, but Cargo.toml has $version"; exit 1; }
-          status=$(curl -sS -o /dev/null -w '%{http_code}' -A 'release-workflow' "https://crates.io/api/v1/crates/tplay/$version")
+          status=$(curl -sS --retry 3 --max-time 30 -o /dev/null -w '%{http_code}' -A 'release-workflow' "https://crates.io/api/v1/crates/tplay/$version")
           case $status in
             404) echo "publish=yes" >> "$GITHUB_OUTPUT" ;;
             200) echo "::notice::$version is on crates.io already" ;;
@@ -36,7 +36,7 @@ jobs:
         if: steps.version.outputs.publish == 'yes'
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-      # Without building it once more: the tests have done that, and this way no
+      # Without building it once more: the tests build the package, and this way no
       # other package's code runs while the token is there.
       - name: Publish
         if: steps.version.outputs.publish == 'yes'

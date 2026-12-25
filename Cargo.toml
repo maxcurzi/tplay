@@ -20,6 +20,7 @@ exclude = [
     "packaging/",
     "tests/",
     ".vscode/",
+    ".env",
     ".gitignore",
     "Cargo.lock",
     "Cargo.toml.orig",
