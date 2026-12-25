@@ -4,12 +4,16 @@
 //! different media types such as images, videos, and animated GIFs. It also includes helper
 //! functions to open and process media files, as well as downloading and opening YouTube videos.
 use crate::{
-    audio::utils::has_audio,
-    common::{errors::*, sync::Cancel, utils::*},
+    common::{errors::*, sync::Cancel},
     downloader::youtube,
-    pipeline::video_decoder::{self, OpenError, VideoDecoder},
+    pipeline::{
+        music::Music,
+        piped::Piped,
+        video_decoder::{self, OpenError, VideoDecoder},
+    },
 };
 use either::Either;
+use ffmpeg_next::{format::context::Input, format::stream::Disposition, media::Type};
 use gif;
 use image::{DynamicImage, ImageReader};
 use libwebp_sys as webp;
@@ -32,11 +36,13 @@ use url::Url;
 /// * `Image` - Represents a single-frame static image. Contains an
 ///   `Option<DynamicImage>`.
 /// * `Video` - Represents a video file. Contains a `VideoDecoder` object.
+/// * `Music` - Something to look at while music plays.
 /// * `AnimatedGif` - Represents an animated GIF file. Contains a vector of
 ///   `DynamicImage` frames and the index of the current frame.
 pub enum FrameIterator {
     Image(Option<DynamicImage>),
     Video(VideoDecoder),
+    Music(Box<Music>),
     AnimatedImage {
         frames: Vec<DynamicImage>,
         current_frame: usize,
@@ -50,10 +56,21 @@ pub enum FrameIterator {
 /// * `frame_iter` - A `FrameIterator` for iterating over the frames of the media file.
 /// * `fps` - The frame rate of the media file, if available.
 /// * `audio_path` - The path to the audio track of the media file, if available.
+/// * `has_subtitles` - Whether the media file has subtitle tracks.
+/// * `piped` - What comes through a pipe, if that is what is played.
+#[derive(Default)]
 pub struct MediaData {
     pub frame_iter: FrameIterator,
     pub fps: Option<f64>,
     pub audio_path: Option<Either<TempPath, String>>,
+    pub has_subtitles: bool,
+    pub piped: Option<Piped>,
+}
+
+impl Default for FrameIterator {
+    fn default() -> Self {
+        FrameIterator::Image(None)
+    }
 }
 
 /// Implements the `Iterator` trait for `FrameIterator`.
@@ -72,6 +89,7 @@ impl Iterator for FrameIterator {
         match self {
             FrameIterator::Image(img) => img.take(),
             FrameIterator::Video(video) => video.next_frame(),
+            FrameIterator::Music(music) => music.next_picture(),
             FrameIterator::AnimatedImage {
                 frames,
                 current_frame,
@@ -106,6 +124,7 @@ impl FrameIterator {
             FrameIterator::Video(video) => {
                 video.skip_frames(n);
             }
+            FrameIterator::Music(music) => music.skip(n),
             FrameIterator::AnimatedImage {
                 current_frame,
                 frames,
@@ -123,6 +142,9 @@ impl FrameIterator {
             FrameIterator::Video(video) => {
                 video.reset();
             }
+            FrameIterator::Music(music) => {
+                music.seek_to(0.0);
+            }
             FrameIterator::AnimatedImage { current_frame, .. } => {
                 *current_frame = 0;
             }
@@ -138,6 +160,7 @@ impl FrameIterator {
         match self {
             FrameIterator::Image(img) => img.is_none(),
             FrameIterator::Video(video) => video.is_at_end(),
+            FrameIterator::Music(music) => music.is_at_end(),
             FrameIterator::AnimatedImage {
                 frames,
                 current_frame,
@@ -160,6 +183,7 @@ impl FrameIterator {
         match self {
             FrameIterator::Image(_) => false,
             FrameIterator::Video(video) => video.seek_seconds(seconds),
+            FrameIterator::Music(music) => music.seek_to(music.position_secs() + seconds),
             FrameIterator::AnimatedImage {
                 current_frame,
                 frames,
@@ -177,23 +201,23 @@ impl FrameIterator {
     }
 
     /// Returns the frame rate reported by the source, if it knows one.
-    ///
-    /// Avoids a second `ffprobe` pass over the media, which for a network
-    /// stream means opening and probing the URL all over again.
     pub fn source_fps(&self) -> Option<f64> {
         match self {
             FrameIterator::Video(video) => {
                 let fps = video.fps();
                 (fps > 0.0).then_some(fps)
             }
+            FrameIterator::Music(music) => Some(music.fps()),
             _ => None,
         }
     }
 
     /// Asks a video to decode straight to this size (images are resized later).
     pub fn set_output_size(&mut self, width: u32, height: u32, smooth: bool) {
-        if let FrameIterator::Video(video) = self {
-            video.set_output_size(width, height, smooth);
+        match self {
+            FrameIterator::Video(video) => video.set_output_size(width, height, smooth),
+            FrameIterator::Music(music) => music.set_output_size(width, height),
+            _ => {}
         }
     }
 
@@ -202,6 +226,7 @@ impl FrameIterator {
     pub fn reconvert_last(&mut self) -> Option<DynamicImage> {
         match self {
             FrameIterator::Video(video) => video.reconvert_last(),
+            FrameIterator::Music(music) => Some(music.picture()),
             _ => None,
         }
     }
@@ -217,6 +242,7 @@ impl FrameIterator {
             FrameIterator::Image(Some(img)) => Some((img.width(), img.height())),
             FrameIterator::Image(None) => None,
             FrameIterator::Video(video) => Some(video.dimensions()),
+            FrameIterator::Music(music) => music.dimensions(),
             FrameIterator::AnimatedImage { frames, .. } => {
                 frames.first().map(|f| (f.width(), f.height()))
             }
@@ -228,6 +254,7 @@ impl FrameIterator {
         match self {
             FrameIterator::Image(_) => false,
             FrameIterator::Video(video) => video.seek_to_seconds_abs(seconds),
+            FrameIterator::Music(music) => music.seek_to(seconds),
             FrameIterator::AnimatedImage {
                 current_frame,
                 frames,
@@ -247,6 +274,7 @@ impl FrameIterator {
         match self {
             FrameIterator::Image(_) => None,
             FrameIterator::Video(video) => video.duration_secs(),
+            FrameIterator::Music(music) => music.duration_secs(),
             FrameIterator::AnimatedImage { .. } => {
                 // Duration depends on fps, which we don't store here
                 None
@@ -258,6 +286,7 @@ impl FrameIterator {
     pub fn position_secs(&self, fps: f64) -> f64 {
         match self {
             FrameIterator::Video(video) => video.position_secs(),
+            FrameIterator::Music(music) => music.position_secs(),
             _ => self.get_position_frames() as f64 / fps.max(1.0),
         }
     }
@@ -267,6 +296,7 @@ impl FrameIterator {
         match self {
             FrameIterator::Image(_) => 0,
             FrameIterator::Video(video) => video.get_position_frames(),
+            FrameIterator::Music(music) => (music.position_secs() * music.fps()).round() as i64,
             FrameIterator::AnimatedImage { current_frame, .. } => *current_frame as i64,
         }
     }
@@ -295,18 +325,7 @@ pub fn open_media(
     // Check for streaming protocol URLs (RTSP, RTMP, SRT, UDP, etc.)
     // These go directly to FFmpeg without downloading or domain checks.
     if video_decoder::is_stream_url(&path) && !path.starts_with("http") {
-        let frame_iter = open_video_from_url(&path, cancel)?;
-        let fps = extract_fps(&path);
-        let audio = if has_audio(&path).unwrap_or(false) {
-            Some(Either::Right(path))
-        } else {
-            None
-        };
-        return Ok(MediaData {
-            frame_iter,
-            fps,
-            audio_path: audio,
-        });
+        return open_playable(&path, cancel);
     }
 
     // Check if the path is a URL
@@ -327,17 +346,14 @@ pub fn open_media(
                         frame_iter,
                         fps,
                         audio_path: Some(Either::Right(audio)),
+                        ..Default::default()
                     });
                 }
                 // Fall back to full download
                 let video = youtube::download_video(path.as_str(), browser.as_deref(), cancel)?;
-                let fps = extract_fps(video.as_os_str().to_str().unwrap_or(""));
-                let video_open = open_video(&video)?;
-                return Ok(MediaData {
-                    frame_iter: video_open,
-                    fps,
-                    audio_path: Some(Either::Left(video)),
-                });
+                let mut media = open_playable(path_str(&video)?, cancel)?;
+                media.audio_path = Some(Either::Left(video));
+                return Ok(media);
             } else {
                 let url_str = url.as_str().to_string();
                 let name = url
@@ -366,20 +382,8 @@ pub fn open_media(
                 let is_streaming_manifest = matches!(ext, Some("m3u8") | Some("mpd"));
 
                 if !is_image {
-                    match open_video_from_url(&url_str, cancel) {
-                        Ok(frame_iter) => {
-                            let fps = frame_iter.source_fps().or_else(|| extract_fps(&url_str));
-                            let audio = if has_audio(&url_str).unwrap_or(false) {
-                                Some(Either::Right(url_str))
-                            } else {
-                                None
-                            };
-                            return Ok(MediaData {
-                                frame_iter,
-                                fps,
-                                audio_path: audio,
-                            });
-                        }
+                    match open_playable(&url_str, cancel) {
+                        Ok(media) => return Ok(media),
                         // (Nor after a stop: that interrupts it, and nobody wants it.)
                         Err(e) if is_streaming_manifest || cancel.is_cancelled() => return Err(e),
                         Err(_) => {} // fall through to download for regular files
@@ -390,83 +394,145 @@ pub fn open_media(
                 let tmp = tempdir()?;
                 let p = tmp.path().join(name);
                 download_url_to_file(p.as_path(), url, cancel)?;
-                open_media_from_path(p.as_os_str().to_str().unwrap_or(""), p.as_path())
+                open_media_from_path(p.as_path(), cancel)
             }
         } else {
-            open_media_from_path(path.as_str(), &Path::new(path.as_str()))
+            open_media_from_path(Path::new(path.as_str()), cancel)
         }
     } else {
-        open_media_from_path(path.as_str(), &Path::new(path.as_str()))
+        open_media_from_path(Path::new(path.as_str()), cancel)
     }
 }
 
-/// Opens the media file from a local path and returns a `FrameIterator` for iterating over its frames.
-///
-/// This function is called from open_media
-///
-/// # Arguments
-///
-/// * `path_str` - A reference to the path str.
-/// * `path` - A reference to a corresponding Path structure.
-///
-/// # Returns
-///
-/// A `Result` containing a `FrameData` struct if the media file is successfully opened, or a
-/// `MyError` if an error occurs.
-fn open_media_from_path(path_str: &str, path: &Path) -> Result<MediaData, MyError> {
-    let fps = extract_fps(path_str);
-    let audio = has_audio(path_str)?;
-    let audio_track = if audio {
-        Some(Either::Right(path_str.to_owned()))
-    } else {
-        None
-    };
-
-    let ext = path.extension().and_then(std::ffi::OsStr::to_str);
-    match ext {
-        // Image extensions
-        Some("png") | Some("bmp") | Some("ico") | Some("tif") | Some("tiff") | Some("jpg")
-        | Some("jpeg") => Ok(MediaData {
-            frame_iter: open_image(path)?,
-            fps: None,
-            audio_path: None,
-        }),
-
-        // Video extensions
-        Some("mp4") | Some("avi") | Some("webm") | Some("mkv") | Some("mov") | Some("flv")
-        | Some("ogg") => Ok(MediaData {
-            frame_iter: open_video(path)?,
-            fps,
-            audio_path: audio_track,
-        }),
-
-        // Gif
-        Some("gif") => {
-            let (frame_iter, fps) = open_gif(path)?;
-            Ok(MediaData {
-                frame_iter,
-                fps: Some(fps),
-                audio_path: None,
-            })
-        }
-
-        // Webp
-        Some("webp") => {
-            let (frame_iter, fps) = open_webp(path)?;
-            Ok(MediaData {
-                frame_iter,
-                fps: Some(fps),
-                audio_path: None,
-            })
-        }
-
-        // Unknown extension, try open as video
-        _ => Ok(MediaData {
-            frame_iter: open_video(path)?,
-            fps,
-            audio_path: audio_track,
-        }),
+/// Plays what comes through a pipe.
+pub fn open_piped(
+    source: impl Read + Send + 'static,
+    cancel: &Cancel,
+) -> Result<MediaData, MyError> {
+    let piped = Piped::new(source)?;
+    let start = piped.start(32, cancel)?;
+    if start.is_empty() {
+        let nothing = "nothing came through the pipe".to_string();
+        return Err(MyError::Application(nothing));
     }
+    let kind = Kind::of_content(&start);
+    if kind != Kind::Other {
+        piped.wait_until_complete(cancel);
+        return kind.open(piped.path(), cancel);
+    }
+    let mut media = playable(video_decoder::open_piped_input(&piped, cancel)?, false)?;
+    if media.has_sound {
+        if cfg!(feature = "rodio_audio") {
+            // The rodio backend reads the whole file first.
+            piped.wait_until_complete(cancel);
+        }
+        let path = path_str(piped.path())?;
+        media.data.audio_path = Some(Either::Right(path.to_string()));
+    }
+    media.data.piped = Some(piped);
+    Ok(media.data)
+}
+
+/// How a file has to be opened.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Image,
+    Gif,
+    Webp,
+    /// Whatever FFmpeg makes of it: a video, music.
+    Other,
+}
+
+impl Kind {
+    /// By the file's name, or else by its first bytes.
+    fn of_file(path: &Path) -> Self {
+        let extension = path.extension().and_then(std::ffi::OsStr::to_str);
+        match extension.map(str::to_ascii_lowercase).as_deref() {
+            Some("png" | "bmp" | "ico" | "tif" | "tiff" | "jpg" | "jpeg") => Kind::Image,
+            Some("gif") => Kind::Gif,
+            Some("webp") => Kind::Webp,
+            Some("mp4" | "avi" | "webm" | "mkv" | "mov" | "flv" | "ogg") => Kind::Other,
+            _ => {
+                let mut start = Vec::new();
+                let read = File::open(path).map(|file| file.take(32).read_to_end(&mut start));
+                read.map_or(Kind::Other, |_| Kind::of_content(&start))
+            }
+        }
+    }
+
+    fn of_content(start: &[u8]) -> Self {
+        match image::guess_format(start) {
+            Ok(image::ImageFormat::Gif) => Kind::Gif,
+            Ok(image::ImageFormat::WebP) => Kind::Webp,
+            Ok(format) if format.reading_enabled() => Kind::Image,
+            _ => Kind::Other,
+        }
+    }
+
+    fn open(self, path: &Path, cancel: &Cancel) -> Result<MediaData, MyError> {
+        let (frame_iter, fps) = match self {
+            Kind::Image => (open_image(path)?, None),
+            Kind::Gif => open_gif(path).map(|(frames, fps)| (frames, Some(fps)))?,
+            Kind::Webp => open_webp(path).map(|(frames, fps)| (frames, Some(fps)))?,
+            Kind::Other => return open_playable(path_str(path)?, cancel),
+        };
+        Ok(MediaData {
+            frame_iter,
+            fps,
+            ..Default::default()
+        })
+    }
+}
+
+/// Opens a media file from a local path: an image, an animation, a video or music.
+fn open_media_from_path(path: &Path, cancel: &Cancel) -> Result<MediaData, MyError> {
+    Kind::of_file(path).open(path, cancel)
+}
+
+fn path_str(path: &Path) -> Result<&str, MyError> {
+    path.to_str()
+        .ok_or_else(|| MyError::Application(ERROR_OPENING_VIDEO.to_string()))
+}
+
+/// Opens a video or music, from a path or a URL that FFmpeg can read by itself.
+fn open_playable(path: &str, cancel: &Cancel) -> Result<MediaData, MyError> {
+    let (input, is_streaming) =
+        video_decoder::open_input(path, cancel).map_err(|e| e.into_error(path))?;
+    let mut media = playable(input, is_streaming)?;
+    if media.has_sound {
+        media.data.audio_path = Some(Either::Right(path.to_string()));
+    }
+    Ok(media.data)
+}
+
+struct Playable {
+    data: MediaData,
+    has_sound: bool,
+}
+
+/// What to show for something FFmpeg has opened.
+fn playable(input: Input, is_streaming: bool) -> Result<Playable, MyError> {
+    let has = |kind| input.streams().any(|s| s.parameters().medium() == kind);
+    let (has_sound, has_subtitles) = (has(Type::Audio), has(Type::Subtitle));
+    // The cover of a song counts as a video stream too.
+    let has_video = input.streams().any(|s| {
+        s.parameters().medium() == Type::Video
+            && !s.disposition().contains(Disposition::ATTACHED_PIC)
+    });
+    let frame_iter = if has_video || !has_sound {
+        FrameIterator::Video(VideoDecoder::with_input(input, is_streaming)?)
+    } else {
+        FrameIterator::Music(Box::new(Music::new(input)?))
+    };
+    Ok(Playable {
+        data: MediaData {
+            fps: frame_iter.source_fps(),
+            frame_iter,
+            has_subtitles,
+            ..Default::default()
+        },
+        has_sound,
+    })
 }
 
 /// Writes the content downloaded from a url to a file.
@@ -522,30 +588,10 @@ fn download_url_to_file(path: &Path, url: Url, cancel: &Cancel) -> Result<(), My
 /// A `Result` containing a `FrameIterator` if the image file is successfully opened, or a
 /// `MyError` if an error occurs.
 fn open_image(path: &Path) -> Result<FrameIterator, MyError> {
-    let img = ImageReader::open(path)?.decode().map_err(|e| {
-        MyError::Application(format!("{error}: {e:?}", error = ERROR_DECODING_IMAGE))
-    })?;
+    let img = (ImageReader::open(path)?.with_guessed_format()?)
+        .decode()
+        .map_err(|e| MyError::Application(format!("{ERROR_DECODING_IMAGE}: {e:?}")))?;
     Ok(FrameIterator::Image(Some(img)))
-}
-
-/// Opens the specified video file and returns a `FrameIterator`.
-///
-/// This helper function opens a video file and creates a `FrameIterator::Video` variant.
-///
-/// # Arguments
-///
-/// * `path` - A reference to the path of the video file.
-///
-/// # Returns
-///
-/// A `Result` containing a `FrameIterator` if the video file is successfully opened, or a
-/// `MyError` if an error occurs.
-fn open_video(path: &Path) -> Result<FrameIterator, MyError> {
-    let path_str = path
-        .to_str()
-        .ok_or_else(|| MyError::Application(ERROR_OPENING_VIDEO.to_string()))?;
-    let decoder = VideoDecoder::open(path_str)?;
-    Ok(FrameIterator::Video(decoder))
 }
 
 /// How long to keep trying for YouTube URLs that work before downloading.
@@ -625,12 +671,6 @@ fn check_served(url: &str) -> Result<(), OpenError> {
         return Err(OpenError::Forbidden);
     }
     response.error_for_status().map(|_| ()).map_err(other)
-}
-
-/// Opens a video from a URL string (HTTP/HTTPS) using ffmpeg's native URL support.
-fn open_video_from_url(url: &str, cancel: &Cancel) -> Result<FrameIterator, MyError> {
-    let decoder = VideoDecoder::open_cancellable(url, cancel)?;
-    Ok(FrameIterator::Video(decoder))
 }
 
 /// Opens the specified animated GIF file and returns a `FrameIterator`.

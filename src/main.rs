@@ -1,5 +1,5 @@
 //! The `tplay` command: parses the command line and plays with the library.
-use clap::Parser;
+use clap::{CommandFactory, Parser, error::ErrorKind};
 use crossterm::{
     cursor::{Hide, Show},
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -7,7 +7,7 @@ use crossterm::{
     style::ResetColor,
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, SetTitle},
 };
-use std::io::stdout;
+use std::io::{IsTerminal, Read, stdin, stdout};
 use std::time::Duration;
 use tplay::{DEFAULT_CHAR_MAP, MyError, Options, Player, Rect};
 
@@ -40,9 +40,9 @@ const AFTER_HELP: &str = "\
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None, after_help = AFTER_HELP)]
 struct Args {
-    /// Name of the file/stream to process
-    #[arg(required = true, index = 1)]
-    input: String,
+    /// Video, music or image to play: a file, a link, or "-" for what is piped in
+    #[arg(index = 1)]
+    input: Option<String>,
     /// Force a user-specified FPS
     #[arg(short, long)]
     fps: Option<String>,
@@ -79,12 +79,33 @@ struct Args {
     /// Use smooth (bicubic) scaling
     #[arg(long, default_value = "false")]
     smooth: bool,
+    /// Send every change of color, even too small to see (about twice the output)
+    #[arg(long, default_value = "false")]
+    exact_colors: bool,
 }
 
 const DEFAULT_BROWSER: &str = "firefox";
 
 fn main() -> Result<(), MyError> {
     let args = Args::parse();
+    let input = match args.input.as_deref() {
+        Some("-" | "/dev/stdin" | "pipe:" | "pipe:0") | None => None,
+        Some(input) => Some(input),
+    };
+    // Checked before the screen is taken over.
+    let piped = if input.is_some() {
+        None
+    } else if stdin().is_terminal() {
+        let what = match args.input {
+            Some(_) => "nothing is piped in",
+            None => "name a file or a link to play, or pipe one in",
+        };
+        Args::command()
+            .error(ErrorKind::MissingRequiredArgument, what)
+            .exit();
+    } else {
+        Some(take_piped_input()?)
+    };
     let fps = args
         .fps
         .as_deref()
@@ -107,6 +128,7 @@ fn main() -> Result<(), MyError> {
         auto_exit: args.auto_exit,
         stretch: args.stretch,
         smooth: args.smooth,
+        exact_colors: args.exact_colors,
     };
 
     // The command is a host like any TUI: it owns the screen and the
@@ -114,12 +136,18 @@ fn main() -> Result<(), MyError> {
     execute!(
         stdout(),
         EnterAlternateScreen,
-        SetTitle(&args.input),
+        SetTitle(input.unwrap_or("tplay")),
         Hide,
         Clear(ClearType::All)
     )?;
     terminal::enable_raw_mode()?;
-    let result = play_fullscreen(&args.input, &options);
+    let result = play_fullscreen(
+        |screen| match piped {
+            Some(piped) => Player::start_reader(piped, &options, screen),
+            None => Player::start(input.unwrap_or_default(), &options, screen),
+        },
+        options.gray,
+    );
     let _ = terminal::disable_raw_mode();
     let _ = execute!(
         stdout(),
@@ -131,20 +159,47 @@ fn main() -> Result<(), MyError> {
     result
 }
 
+/// What is piped in. The terminal takes its place as the standard input: the keys
+/// are read from there. (They would be read from `/dev/tty` instead, but macOS
+/// can't wait for input on that.)
+#[cfg(unix)]
+fn take_piped_input() -> std::io::Result<Box<dyn Read + Send>> {
+    use std::os::fd::{AsFd, AsRawFd};
+    let piped = std::fs::File::from(stdin().as_fd().try_clone_to_owned()?);
+    let mut name = [0; 256];
+    // SAFETY: `name` has the given length; on success it holds a C string.
+    let terminal = unsafe {
+        (libc::ttyname_r(libc::STDOUT_FILENO, name.as_mut_ptr(), name.len()) == 0)
+            .then(|| std::ffi::CStr::from_ptr(name.as_ptr()))
+    };
+    let terminal = terminal.and_then(|name| {
+        let mut options = std::fs::OpenOptions::new();
+        (options.read(true).write(true))
+            .open(name.to_str().ok()?)
+            .ok()
+    });
+    if let Some(terminal) = terminal {
+        // SAFETY: both are open, and nothing has read the standard input yet.
+        unsafe { libc::dup2(terminal.as_raw_fd(), libc::STDIN_FILENO) };
+    }
+    Ok(Box::new(piped))
+}
+
+/// What is piped in. (On Windows, keys come from the console in any case.)
+#[cfg(not(unix))]
+fn take_piped_input() -> std::io::Result<Box<dyn Read + Send>> {
+    Ok(Box::new(stdin()))
+}
+
 /// Plays into the whole screen until the viewer quits or playback ends.
-fn play_fullscreen(input: &str, options: &Options) -> Result<(), MyError> {
+fn play_fullscreen(start: impl FnOnce(Rect) -> Player, mut gray: bool) -> Result<(), MyError> {
     let (width, height) = terminal::size()?;
-    let player = Player::start(
-        input,
-        options,
-        Rect {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        },
-    );
-    let mut gray = options.gray;
+    let player = start(Rect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    });
     while !player.is_finished() {
         if !event::poll(Duration::from_millis(50))? {
             continue;

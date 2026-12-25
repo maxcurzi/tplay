@@ -16,6 +16,7 @@ import os
 import pathlib
 import queue
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -195,10 +196,12 @@ class Screen:
 class Run:
     """tplay, run to its end or for `seconds`. `keys` are (time, bytes to type or
     (width, height) to resize to); times count from the first picture, or from the
-    start with `from_start`."""
+    start with `from_start`. `piped` is a file to pipe into it."""
 
-    def __init__(self, arguments, keys=(), seconds=8, from_start=False, env=None):
+    def __init__(self, arguments, keys=(), seconds=8, from_start=False, env=None, piped=None):
         command = [str(TPLAY), *(str(a) for a in arguments)]
+        if piped:
+            command = [sys.executable, __file__, "--feed", str(piped), *command]
         terminal = (WindowsTerminal if WINDOWS else UnixTerminal)(
             command, {**os.environ, "TERM": "xterm-256color", **(env or {})}
         )
@@ -416,6 +419,49 @@ def loops():
 
 
 @check
+def music():
+    run = Run(["-x", MUSIC], seconds=20)
+    moving(run, 1, 5, "bars")
+    assert len(set(run.screen(3).colors())) > 20, "the bars have hardly any colors"
+    assert run.exit == 0 and 5 < run.ended < 9, f"6 s of music ended after {run.ended} s with {run.exit}"
+    run = Run([MUSIC], [(1, b"0"), (1.5, b" "), (2, (100, 30))], seconds=4)
+    assert run.drawn(3) == 0, "the bars move while paused"
+    assert run.screen(width=100, height=30).colors(), "nothing is drawn after a resize while paused"
+
+
+@check
+def music_with_a_cover():
+    run = Run(["-x", COVER], seconds=20)
+    full(run.screen(1), "the cover", 0.8)
+    assert run.exit == 0 and 5 < run.ended < 9, f"6 s of music ended after {run.ended} s with {run.exit}"
+
+
+@check
+def piped_in():
+    for media, how in ((CLIP, ["-"]), (SHORT, []), (MUSIC, ["-"])):
+        run = Run(["-s", *how], [(3, b" "), (5, b"q")], 9, piped=media)
+        moving(run, 0.5, 2.5, f"{media.name} through a pipe")
+        assert run.drawn(3.7, 5) == 0, f"{media.name}: the space bar doesn't pause it"
+        assert run.exit == 0, f"{media.name}: exit code {run.exit}"
+    for media in (PICTURE, GIF):
+        full(Run(["-s", "-"], seconds=2, piped=media).screen(), f"{media.name} through a pipe")
+    run = Run(["-"], seconds=5, from_start=True)
+    assert run.exit == 2, f"nothing piped in: exit code {run.exit}"
+    run = Run([], seconds=5, from_start=True)
+    assert run.exit == 2, f"nothing to play: exit code {run.exit}"
+
+
+@check
+def leaves_out_small_changes_of_color():
+    default, exact = (Run(["-s", *options, FADE], seconds=6) for options in ([], ["--exact-colors"]))
+    sent, all_of_it = default.drawn(1, 5), exact.drawn(1, 5)
+    assert sent < 0.7 * all_of_it, f"{sent} bytes, and {all_of_it} with --exact-colors"
+    pairs = zip(default.screen().cells, exact.screen().cells)
+    off = [abs(a - b) for x, y in pairs for c, d in zip(x, y) if c[1] and d[1] for a, b in zip(c[1], d[1])]
+    assert off and max(off) <= 4, f"a color is off by {off and max(off)}"
+
+
+@check
 def pictures():
     for file in PICTURE, GIF:
         run = Run(["-s", file], [(2, b"q")], 6, from_start=False)
@@ -479,6 +525,12 @@ def make_clips():
     ffmpeg(*picture, "-t", 3, *h264, SHORT)
     ffmpeg(*picture, "-frames:v", 1, PICTURE)
     ffmpeg(*picture, "-t", 1, "-vf", "fps=10,scale=160:-1", GIF)
+    ffmpeg("-f", "lavfi", "-i", "aevalsrc=0.5*sin(2*PI*t*(200+300*t)):s=44100:d=6", "-c:a", "flac", MUSIC)
+    cover = ["-map", "0", "-map", "1", "-c", "copy", "-disposition:v", "attached_pic"]
+    ffmpeg("-i", MUSIC, "-i", PICTURE, *cover, COVER)
+    # Every pixel changes a little all the time, and stops changing before the end.
+    fade = "nullsrc=s=320x180:r=30,format=rgb24,geq=r='X/2+20*sin(min(T,4)*2)':g='Y+10':b='90+10*sin(min(T,4)*3)'"
+    ffmpeg("-f", "lavfi", "-i", fade, "-t", 8, "-c:v", "libx264rgb", "-qp", 0, "-preset", "ultrafast", FADE)
 
 
 def attempt(name):
@@ -498,7 +550,21 @@ def attempt(name):
     return "FAIL", problem
 
 
+def feed(file, command):
+    """Runs a command with a file piped into it, as a shell does."""
+    with subprocess.Popen(command, stdin=subprocess.PIPE) as process:
+        try:
+            with open(file, "rb") as source:
+                shutil.copyfileobj(source, process.stdin)
+            process.stdin.close()
+        except OSError:
+            pass  # it has quit before the end
+    return process.returncode
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--feed"]:
+        sys.exit(feed(sys.argv[2], sys.argv[3:]))
     if len(sys.argv) < 2:
         sys.exit(__doc__)
     TPLAY = pathlib.Path(sys.argv[1]).resolve()
@@ -507,6 +573,7 @@ if __name__ == "__main__":
         FOLDER = pathlib.Path(folder)
         CLIP, SHORT = FOLDER / "clip.mkv", FOLDER / "short.mp4"
         PICTURE, GIF, NOT_A_VIDEO = FOLDER / "picture.png", FOLDER / "moving.gif", FOLDER / "text.mp4"
+        MUSIC, COVER, FADE = FOLDER / "music.flac", FOLDER / "cover.flac", FOLDER / "fade.mkv"
         make_clips()
         failed = 0
         with concurrent.futures.ThreadPoolExecutor(2) as pool:

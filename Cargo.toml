@@ -4,7 +4,7 @@ version = "0.13.0"
 edition = "2024"
 rust-version = "1.88"
 authors = ["Max Curzi <massimiliano.curzi@gmail.com>"]
-description = "A media player that visualizes images and videos as ASCII art directly in the terminal (with sound)."
+description = "A media player that visualizes images, videos and music as ASCII art directly in the terminal (with sound)."
 repository = "https://github.com/maxcurzi/tplay"
 license = "MIT"
 readme = "README.md"
@@ -51,7 +51,6 @@ unicode-width = "0.2"
 serde_json = "1.0"
 ffmpeg-next = "9.0.0"
 crossbeam-channel = "0.5"
-num = "0.4"
 either = "1.8"
 serde = { version = "1.0", features = ["derive"] }
 libmpv = { version = "5.0.3", package = "libmpv2", optional = true } # MPV 0.35+

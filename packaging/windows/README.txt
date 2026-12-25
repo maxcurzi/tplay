@@ -1,4 +1,4 @@
-tplay @VERSION@ for Windows - plays videos, pictures and YouTube in the terminal
+tplay @VERSION@ for Windows - plays videos, music, pictures and YouTube in the terminal
 
 HOW TO RUN IT
 1. Unpack the whole zip somewhere, for example C:\tplay. Keep the files together.

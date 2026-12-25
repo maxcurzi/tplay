@@ -2,6 +2,7 @@
 use crate::audio::player::AudioPlayerControls;
 use crate::audio::utils::extract_audio;
 use crate::common::errors::MyError;
+use crate::pipeline::piped::PipedReader;
 use rodio;
 use std::io::{Cursor, Read};
 use std::time::Duration;
@@ -29,12 +30,17 @@ impl RodioAudioPlayer {
     /// # Arguments
     ///
     /// * input_path - The path to the audio file to be played.
+    /// * _piped - Not needed: what came through a pipe is in that file by now.
     /// * start_at - Where to start (seconds), if not at the top.
     ///
     /// # Returns
     ///
     /// A new AudioPlayer instance.
-    pub(crate) fn new(input_path: &str, start_at: Option<f64>) -> Result<Self, MyError> {
+    pub(crate) fn new(
+        input_path: &str,
+        _piped: Option<PipedReader>,
+        start_at: Option<f64>,
+    ) -> Result<Self, MyError> {
         let (_stream, stream_handle) = rodio::OutputStream::try_default().map_err(|err| {
             MyError::Audio(format!("Failed to initialize audio stream: {:?}", err))
         })?;

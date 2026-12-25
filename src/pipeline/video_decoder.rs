@@ -3,12 +3,17 @@
 //! Provides frame-by-frame video decoding, seeking, and position tracking
 //! using the `ffmpeg-next` crate (Rust bindings to libavformat/libavcodec/libswscale).
 
+use super::piped::Piped;
 use crate::common::{errors::*, sync::Cancel};
 use image::{DynamicImage, ImageBuffer, Rgb};
 
 use ffmpeg_next as ffmpeg;
 use ffmpeg_next::Dictionary;
-use ffmpeg_next::format::{Pixel, input_with_interrupt, input_with_interrupt_and_dictionary};
+use ffmpeg_next::format::{
+    Pixel,
+    context::{Input, StreamIo},
+    input_from_stream_with_interrupt, input_with_interrupt, input_with_interrupt_and_dictionary,
+};
 use ffmpeg_next::media::Type;
 use ffmpeg_next::software::scaling::{context::Context as ScalingContext, flag::Flags};
 use ffmpeg_next::util::frame::video::Video as FfmpegFrame;
@@ -139,78 +144,97 @@ pub(crate) enum OpenError {
     Other(MyError),
 }
 
-impl VideoDecoder {
-    /// Opens a video file and prepares the decoder.
-    pub fn open(path: &str) -> Result<Self, MyError> {
-        Self::open_cancellable(path, &Cancel::default())
-    }
-
-    /// Like `open`, but setting `cancel` interrupts reading from the network,
-    /// now and during playback.
-    pub fn open_cancellable(path: &str, cancel: &Cancel) -> Result<Self, MyError> {
-        Self::try_open(path, cancel).map_err(|e| match e {
+impl OpenError {
+    pub(crate) fn into_error(self, path: &str) -> MyError {
+        match self {
             OpenError::Forbidden => MyError::Application(format!(
-                "{}: {} (HTTP 403 Forbidden)",
-                ERROR_OPENING_VIDEO, path
+                "{ERROR_OPENING_VIDEO}: {path} (HTTP 403 Forbidden)"
             )),
             OpenError::Other(e) => e,
+        }
+    }
+}
+
+/// Opens a file or a network stream. Returns whether it is one that arrives slowly
+/// (see `VideoDecoder::is_streaming`) as well.
+pub(crate) fn open_input(path: &str, cancel: &Cancel) -> Result<(Input, bool), OpenError> {
+    ensure_ffmpeg_init();
+
+    let is_network = path.starts_with("http://") || path.starts_with("https://");
+    // A stream from this computer (an app's local server) reads as fast
+    // as a file: seek in it exactly, like one, rather than with the
+    // allowances made for slow, rate-limited streams.
+    let is_streaming = is_network && !is_loopback(path);
+
+    let input_ctx = if is_network {
+        let mut opts = Dictionary::new();
+        // Buffer up to 5 MB before starting playback to reduce stutter
+        opts.set("buffer_size", "5242880");
+        // Allow up to 10 seconds of analysis to detect streams properly
+        opts.set("analyzeduration", "10000000");
+        // Increase probe size for better format detection
+        opts.set("probesize", "5000000");
+        // Give up on a read that gets no data for 10 s (without this a
+        // stalled connection hangs playback, seeks included) and carry on
+        // from the same place over a new connection. After waits of 0, 1
+        // and 3 s FFmpeg stops trying. (Not `reconnect_streamed`: a video
+        // of unknown length would start over whenever it ends.)
+        opts.set("rw_timeout", "10000000");
+        opts.set("reconnect", "1");
+        opts.set("reconnect_delay_max", "5");
+        // YouTube throttles an open-ended request to about the video's
+        // average bitrate (measured: 172 KB/s), so fast-motion scenes,
+        // which need more, stall for seconds. Requests for a bounded
+        // range are served at full speed (measured: 66 MB/s), so ask in
+        // 10 MB pieces, as yt-dlp does. (FFmpeg 8.1 added this option;
+        // older versions ignore it.)
+        if path.contains(".googlevideo.com/") {
+            opts.set("request_size", "10485760");
+        }
+        let cancel = cancel.clone();
+        input_with_interrupt_and_dictionary(&path, move || cancel.is_cancelled(), opts)
+    } else {
+        let cancel = cancel.clone();
+        input_with_interrupt(&path, move || cancel.is_cancelled())
+    }
+    .map_err(|e| match e {
+        ffmpeg::Error::HttpForbidden => OpenError::Forbidden,
+        e => OpenError::Other(MyError::Application(format!(
+            "{}: {} ({:?})",
+            ERROR_OPENING_VIDEO, path, e
+        ))),
+    })?;
+    Ok((input_ctx, is_streaming))
+}
+
+/// Opens what comes through a pipe.
+pub(crate) fn open_piped_input(piped: &Piped, cancel: &Cancel) -> Result<Input, MyError> {
+    ensure_ffmpeg_init();
+    let reader = StreamIo::from_read_seek(piped.reader(cancel)?);
+    let cancel = cancel.clone();
+    reader
+        .and_then(|reader| {
+            input_from_stream_with_interrupt(reader, None, None, move || cancel.is_cancelled())
         })
+        .map_err(|e| MyError::Application(format!("{ERROR_OPENING_VIDEO}: the pipe ({e:?})")))
+}
+
+impl VideoDecoder {
+    /// Opens a video file and prepares the decoder.
+    #[cfg(test)]
+    pub fn open(path: &str) -> Result<Self, MyError> {
+        Self::try_open(path, &Cancel::default()).map_err(|e| e.into_error(path))
     }
 
-    /// Like `open_cancellable`, but tells a 403 Forbidden answer apart from
-    /// other errors.
+    /// Opens a video and prepares the decoder. Setting `cancel` interrupts reading
+    /// from the network, now and during playback.
     pub(crate) fn try_open(path: &str, cancel: &Cancel) -> Result<Self, OpenError> {
-        ensure_ffmpeg_init();
-
-        let is_network = path.starts_with("http://") || path.starts_with("https://");
-        // A stream from this computer (an app's local server) reads as fast
-        // as a file: seek in it exactly, like one, rather than with the
-        // allowances made for slow, rate-limited streams.
-        let is_streaming = is_network && !is_loopback(path);
-
-        let input_ctx = if is_network {
-            let mut opts = Dictionary::new();
-            // Buffer up to 5 MB before starting playback to reduce stutter
-            opts.set("buffer_size", "5242880");
-            // Allow up to 10 seconds of analysis to detect streams properly
-            opts.set("analyzeduration", "10000000");
-            // Increase probe size for better format detection
-            opts.set("probesize", "5000000");
-            // Give up on a read that gets no data for 10 s (without this a
-            // stalled connection hangs playback, seeks included) and carry on
-            // from the same place over a new connection. After waits of 0, 1
-            // and 3 s FFmpeg stops trying. (Not `reconnect_streamed`: a video
-            // of unknown length would start over whenever it ends.)
-            opts.set("rw_timeout", "10000000");
-            opts.set("reconnect", "1");
-            opts.set("reconnect_delay_max", "5");
-            // YouTube throttles an open-ended request to about the video's
-            // average bitrate (measured: 172 KB/s), so fast-motion scenes,
-            // which need more, stall for seconds. Requests for a bounded
-            // range are served at full speed (measured: 66 MB/s), so ask in
-            // 10 MB pieces, as yt-dlp does. (FFmpeg 8.1 added this option;
-            // older versions ignore it.)
-            if path.contains(".googlevideo.com/") {
-                opts.set("request_size", "10485760");
-            }
-            let cancel = cancel.clone();
-            input_with_interrupt_and_dictionary(&path, move || cancel.is_cancelled(), opts)
-        } else {
-            let cancel = cancel.clone();
-            input_with_interrupt(&path, move || cancel.is_cancelled())
-        }
-        .map_err(|e| match e {
-            ffmpeg::Error::HttpForbidden => OpenError::Forbidden,
-            e => OpenError::Other(MyError::Application(format!(
-                "{}: {} ({:?})",
-                ERROR_OPENING_VIDEO, path, e
-            ))),
-        })?;
+        let (input_ctx, is_streaming) = open_input(path, cancel)?;
         Self::with_input(input_ctx, is_streaming).map_err(OpenError::Other)
     }
 
     /// Prepares the decoder for an opened input.
-    fn with_input(
+    pub(crate) fn with_input(
         input_ctx: ffmpeg::format::context::Input,
         is_streaming: bool,
     ) -> Result<Self, MyError> {
@@ -249,6 +273,13 @@ impl VideoDecoder {
                 30.0 // fallback
             }
         };
+
+        // FFmpeg's converter ends the whole program when asked for this one.
+        if decoder.format() == Pixel::None {
+            return Err(MyError::Application(format!(
+                "{ERROR_OPENING_VIDEO}: its picture format can't be made out (is the file complete?)"
+            )));
+        }
 
         // Build the converter for the source size now, so a format FFmpeg
         // can't convert is reported here rather than ending playback silently.
