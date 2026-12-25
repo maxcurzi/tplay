@@ -55,6 +55,9 @@ struct Args {
     /// Custom characters to draw with, from darkest to brightest
     #[arg(short, long, default_value = DEFAULT_CHAR_MAP)]
     char_map: String,
+    /// Picture mode to start in, as the keys 0-9 (5: sharpest) [default: 0, ASCII]
+    #[arg(short, long, value_name = "0-9", value_parser = clap::value_parser!(u32).range(0..=9))]
+    mode: Option<u32>,
     /// Grayscale mode
     #[arg(short, long, default_value = "false")]
     gray: bool,
@@ -95,7 +98,7 @@ fn main() -> Result<(), MyError> {
         fps,
         loop_playback: args.loop_playback,
         char_map: args.char_map,
-        start_mode: None,
+        start_mode: args.mode,
         start_at: None,
         gray: args.gray,
         w_mod: args.w_mod,

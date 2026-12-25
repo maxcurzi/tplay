@@ -2,7 +2,8 @@
 # Builds tplay-windows-x64.zip: tplay with its own FFmpeg and mpv, for people who
 # just want to run it. Run it in the MSYS2 UCRT64 shell, with the packages the
 # README lists for building on Windows (section "Prerequisites installation on
-# Windows"). The zip ends up in target/windows/.
+# Windows"). The zip ends up in target/windows/. For a release GitHub runs it,
+# see .github/workflows/windows-zip.yml.
 #
 # FFmpeg and mpv are LGPL builds, so that tplay's own MIT license isn't affected.
 # Both sites delete old builds (mpv's after 30 days): to update, change the two

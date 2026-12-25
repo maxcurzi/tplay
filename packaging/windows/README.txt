@@ -24,6 +24,7 @@ KEYS
    g            shades of gray         Shift+C  subtitles
    q            quit
 The smaller the text in your terminal (Ctrl and -), the finer the picture.
+To start with the sharpest picture:   .\tplay.exe --mode 5 video.mp4
 All options:   .\tplay.exe --help
 
 TO REMOVE IT

@@ -285,6 +285,7 @@ it out (see [Use as a library](#use-as-a-library)).
 | `media` | Name of the file or stream to be processed (required). |
 | `-f`, `--fps` | Forces a specific frame rate (`--fps 23.976`). |
 | `-c`, `--char-map` | Custom characters to draw with, from darkest to brightest. |
+| `-m`, `--mode` | [Picture mode](#picture-modes) to start in, `0` to `9` (default: `0`, ASCII). `--mode 5` is the sharpest. |
 | `-g`, `--gray` | Start in grayscale mode |
 | `-w`, `--w-mod` | Columns per character of `--char-map` (default: 1). Use a value of 2 if it is composed of emojis. |
 | `-a`, `--allow-frame-skip` | Experimental frame skip flag. Try to use it if the playback is too slow. |
@@ -315,6 +316,9 @@ tplay https://www.youtube.com/watch?v=dQw4w9WgXcQ
 
 # Example: remote video (Other)
 tplay https://media.developer.dolby.com/Atmos/MP4/shattered-3Mb.mp4
+
+# Example: YouTube video, as sharp as it gets
+tplay https://www.youtube.com/watch?v=aqz-KE-bpKQ --mode 5
 
 # Example: YouTube video, with different char maps
 tplay https://www.youtube.com/watch?v=fShlVhCfHig --char-map " ░▒▓█"
@@ -355,6 +359,8 @@ tplay rtmp://live.server.com/app/stream_key
 - `q`, `Esc` or `Ctrl+C` - quit
 
 ## Picture modes
+Press a key to switch, or start in one with `--mode`.
+
 | Key | Picture |
 |-----|---------|
 | `0` | The characters of `--char-map` (default: 92 ASCII characters) |
