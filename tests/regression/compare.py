@@ -299,7 +299,9 @@ def main(old, new, report_file=None, ffmpeg=False):
                 if None not in pair:
                     late.append(pair)
     text = [f"# {compared} cases compared", "", f"- The same: {same}"]
-    text += [f"- {title}: {len({entry[0] for entry in out[key]})}" for key, title in SECTIONS.items()]
+    named = {key: {entry[0] for entry in entries} for key, entries in out.items()}
+    named["new"] -= named["ffmpeg"]  # (These have a section of their own.)
+    text += [f"- {title}: {len(named[key])}" for key, title in SECTIONS.items()]
     if late:
         x, y = (statistics.median(pair[i] for pair in late) * 1000 for i in (0, 1))
         text.append(f"- The sound comes {y:.0f} ms after the picture, before {x:.0f} ms (median)")
