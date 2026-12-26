@@ -18,6 +18,9 @@ python3 tests/regression/run.py play target/release/tplay /tmp/new.json 'jumps/*
 python3 tests/regression/run.py compare tests/regression/baseline.json.xz /tmp/new.json
 ```
 
+Where the pure-Rust player stands is in [parity/](parity/README.md), with a page that plays
+both versions side by side.
+
 ## What it needs
 
 Linux, and on Ubuntu 24.04:
@@ -59,12 +62,15 @@ need an fdk-aac that can make them; Ubuntu's can't.
 | `corpus.py` | The clips, and how to make them. |
 | `cases.py` | What is played, with which options and keys. |
 | `sources.py` | Links, pipes, live streams, and a stand-in for yt-dlp. |
+| `show.py`, `show.html`, `examples.json` | A page with recordings of two versions, side by side. |
+| `parity/` | How far the pure-Rust player is from 0.14. |
 | `baseline.json.xz` | What tplay 0.14 with mpv and FFmpeg showed and played (commit f6d0ce3). |
 | `accepted.json` | Differences that are known, and why. |
 
 An entry with `"needs ffmpeg": true` in `accepted.json` is something that only a tplay
-with FFmpeg built in can play. It doesn't count with `check … --ffmpeg`, where it has to
-play. Without FFmpeg, tplay has to say so: a message that doesn't name FFmpeg is reported.
+with FFmpeg built in can play. These are gaps, and `check` fails as long as there are any;
+the report lists them apart from the bugs. Until they are filled, tplay has to say that
+it needs FFmpeg. With `check … --ffmpeg` they have to play.
 
 After a change that is meant to be seen or heard, name it in `accepted.json`. New cases
 have to be played with the old version too, to add them to the baseline:

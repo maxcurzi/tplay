@@ -257,7 +257,7 @@ def load(file):
     return json.loads(lzma.decompress(file.read_bytes()) if file.suffix == ".xz" else file.read_text())
 
 
-SECTIONS = {"new": "Worse or different", "ffmpeg": "Needs FFmpeg",
+SECTIONS = {"new": "Worse or different", "ffmpeg": "Missing: plays only with FFmpeg built in",
             "accepted": "Different on purpose", "better": "Better", "both": "Fail in both"}  # fmt: skip
 
 
@@ -306,4 +306,4 @@ def main(old, new, report_file=None, ffmpeg=False):
     if report_file:
         pathlib.Path(report_file).write_text(text)
     print(text)
-    return 1 if out["new"] else 0
+    return 1 if out["new"] or out["ffmpeg"] else 0

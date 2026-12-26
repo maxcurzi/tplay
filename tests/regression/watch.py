@@ -148,11 +148,12 @@ def closeness(rgb, seconds):
 
 
 def watch(tplay, arguments, server, *, keys=(), seconds=9.0, length=6.0, pixels=True, piped=None, patience=25,
-          env=None, size=(COLUMNS, ROWS), pattern_shown=True, cell=CELL, delay=0.0):  # fmt: skip
+          env=None, size=(COLUMNS, ROWS), pattern_shown=True, cell=CELL, delay=0.0, keep=None):  # fmt: skip
     """Plays for `seconds` from the first picture on, or to the end. `keys` are (time,
     bytes to type or (columns, rows) to resize to). `length` is the length of the media
     (to tell the time from the pitch). `delay` is how many seconds the sound device takes
-    to play what it gets, as Bluetooth headphones do. Returns what was seen and heard, ready for JSON.
+    to play what it gets, as Bluetooth headphones do. `keep` (a dictionary)
+    gets the pictures, or the cells of the screen, and the sound. Returns what was seen and heard, ready for JSON.
     """
     sound = Recording(server)
     time.sleep(2.2)  # a new device plays only what comes after its first two seconds
@@ -217,6 +218,8 @@ def watch(tplay, arguments, server, *, keys=(), seconds=9.0, length=6.0, pixels=
                 small = rgb[:: max(rgb.shape[0] // 12, 1), :: max(rgb.shape[1] // 16, 1)]
                 looks.append([round(at, 2), None, None, small.reshape(-1, 3)[:200].tolist(), *rgb.shape[1::-1]])
         pictures.append(entry)
+        if keep is not None:
+            keep.setdefault("pictures", []).append([list(row) for row in screen.cells] if characters else rgb.copy())
 
     looks = []
     screen = playback.Screen(*size)
@@ -261,6 +264,8 @@ def watch(tplay, arguments, server, *, keys=(), seconds=9.0, length=6.0, pixels=
     os.close(fd) if not ended else None
     began, samples = sound.finish()
     zero_ = zero or launched
+    if keep is not None:
+        keep["sound"] = began - zero_, samples
 
     # What the characters on the screen say, after each frame.
     subtitles, last = [], None
