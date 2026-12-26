@@ -34,6 +34,8 @@ pub enum BlockMode {
     Half,
     /// 2x3 pixels per cell: a sextant glyph (U+1FB00 block) in two colors.
     Sextant,
+    /// A real picture (kitty graphics protocol), not cells at all.
+    Pixels,
 }
 
 impl BlockMode {
@@ -43,6 +45,8 @@ impl BlockMode {
             BlockMode::None => (1, 1),
             BlockMode::Half => (1, 2),
             BlockMode::Sextant => (2, 3),
+            // Not used: pictures are sized from the font in pixels.
+            BlockMode::Pixels => (1, 1),
         }
     }
 }

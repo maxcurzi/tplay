@@ -2803,12 +2803,14 @@ checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 name = "tplay"
 version = "0.14.0"
 dependencies = [
+ "base64",
  "clap",
  "crossbeam-channel",
  "crossterm",
  "either",
  "fast_image_resize",
  "ffmpeg-next",
+ "flate2",
  "gif 0.13.3",
  "gif-dispose",
  "image",
