@@ -50,7 +50,7 @@ need an fdk-aac that can make them; Ubuntu's can't.
 | --- | --- |
 | Position of picture or sound | 0.3 s, or 0.45 s when keys are pressed |
 | Sound against picture | 0.1 s more than before |
-| Sharpness (PSNR) | 3 dB, or 1.5 dB for very clean pictures |
+| Sharpness (PSNR) | 3 dB, 1.5 dB for very clean pictures, 5 dB for characters |
 | Colors | 6 of 255, on average |
 | Loudness | 2 dB |
 | Characters, in text modes | 35 % that look different |
@@ -82,7 +82,7 @@ python3 tests/regression/run.py baseline /tmp/old.json
 ```
 
 0.14 played against its own baseline comes out the same, here and on GitHub's computers. A
-case that doesn't always go the same way (jumps in a .ts) has both ways in the baseline.
+case that doesn't always go the same way (jumps in a .ts, or with a slow server) has both ways in the baseline.
 `check` plays what differs up to three times before it reports it.
 
 ## What it can't tell

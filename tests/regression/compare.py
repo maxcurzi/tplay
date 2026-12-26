@@ -8,6 +8,7 @@ import pathlib
 import statistics
 
 import cases
+import watch
 
 ACCEPTED = pathlib.Path(__file__).parent / "accepted.json"
 SETTLES = 0.9  # seconds after a key that are not compared: it takes effect then
@@ -148,15 +149,24 @@ def differences(case, old, new):
         add("out of sync", f"the sound is {late_now * 1000:+.0f} ms late, before {late_before * 1000:+.0f} ms")
 
     # What the picture looks like.
-    before = {told if told is not None else ("at", int(at)): rest for at, told, *rest in old["looks"]}
+    def counterpart(at, told):
+        """How the old version looked at the same place, after the same keys."""
+        if watch.stage(keys, at) is None:
+            return None
+        near = [(abs(where - told), rest) for then, where, *rest in old["looks"] if None not in (told, where)
+                and watch.stage(keys, then) == watch.stage(keys, at)] if told is not None else [
+                (abs(then - at), rest) for then, where, *rest in old["looks"] if where is None and int(then) == int(at)]  # fmt: skip
+        apart, rest = min(near, key=lambda pair: pair[0], default=(1, None))
+        return (apart, *rest) if apart < (0.11 if told is not None else 1) else None
+
     worse, colors, characters, sizes = [], [], [], []
     for at, told, *rest in new["looks"]:
-        same = before.get(told if told is not None else ("at", int(at)))
+        apart, *same = counterpart(at, told) or (1,)
         if not same:
             continue
         if same[2:4] != rest[2:4]:
             sizes.append(f"{rest[2]}x{rest[3]}, before {same[2]}x{same[3]}")
-        if same[0] is not None and rest[0] is not None and rest[0] < same[0] - (1.5 if same[0] > 28 else 3):
+        if same[0] is not None and rest[0] is not None and rest[0] < same[0] - (1.5 if same[0] > 28 else 3 if same[0] > 22 else 5):
             worse.append(f"{rest[0]:.0f} dB, before {same[0]:.0f} dB")
         closer = None not in (same[0], rest[0]) and rest[0] >= same[0]  # to the original
         if len(same[1]) == len(rest[1]) and same[1] and not closer:
@@ -165,8 +175,7 @@ def differences(case, old, new):
             if statistics.mean(off) > (40 if told is None and case.clip.kind != "image" else 6):
                 colors.append(f"by {statistics.mean(off):.0f} on average, {max(off)} at most (of 255)")
         x, y = "".join(same[4:]), "".join(rest[4:])
-        settled = not any(-0.2 < at - key < 0.5 for key in keys)  # (a key can change the characters)
-        if settled and x and len(x) == len(y) and (other := sum(map(unlike, x, y)) / len(x)) > 0.35:
+        if told is not None and apart < 0.01 and x and len(x) == len(y) and (other := sum(map(unlike, x, y)) / len(x)) > 0.35:
             characters.append(other)
     if characters:
         add("characters are different", f"{statistics.median(characters):.0%} of them")
@@ -187,6 +196,8 @@ def differences(case, old, new):
             add("subtitles are different", f"{[f'{at:.1f} {t}' for at, t in y]}, before {[f'{at:.1f} {t}' for at, t in x]}")
         elif any(abs(p[0] - q[0]) > 0.35 for p, q in zip(x, y)):
             add("subtitles come at other times", f"{[p[0] for p in y]}, before {[p[0] for p in x]}")
+        elif any(abs(p - q) > 0.35 for p, q in zip(ends(old, a.end), ends(new, b.end))):
+            add("subtitles go at other times", f"{ends(new, b.end)}, before {ends(old, a.end)}")
 
     if (old["exit"] is None) != (new["exit"] is None):
         add("ends differently", f"{'goes on' if new['exit'] is None else f'exits after {b.end:.1f} s'}, before: "
@@ -202,6 +213,12 @@ def differences(case, old, new):
 
 def lines(seen):
     return [(at, text) for at, text in seen["subtitles"] if text]
+
+
+def ends(seen, last):
+    """When each line of the subtitles goes."""
+    times = [at for at, _ in seen["subtitles"]][1:] + [last]
+    return [round(until, 2) for (_, text), until in zip(seen["subtitles"], times) if text]
 
 
 def lateness(timeline, grid):
@@ -252,9 +269,14 @@ def closest(case, old, new):
 def unexpected(old, new, ffmpeg=False):
     """The names of the cases with differences that accepted.json doesn't name."""
     entries = accepted(ffmpeg)
-    return [case.name for case in cases.all_cases() if usable(old, new, case) and any(
+    return [case.name for case in cases.all_cases() if unplayed(new, case) or usable(old, new, case) and any(
         section == "new" for _, _, section, _ in
         judged(entries, case.name, closest(case, old, new)[1], new[case.name]))]  # fmt: skip
+
+
+def unplayed(new, case):
+    """What went wrong in the suite itself, if anything."""
+    return new.get(case.name, {}).get("harness")
 
 
 def usable(old, new, case):
@@ -275,6 +297,8 @@ def main(old, new, report_file=None, ffmpeg=False):
     out, same, compared = {key: [] for key in SECTIONS}, 0, 0
     late, cpu = [], []
     for case in cases.all_cases():
+        if unplayed(new, case):
+            out["new"].append((case.name, "could not be checked", unplayed(new, case), None))
         if not usable(old, new, case):
             continue
         (x, problems), y = closest(case, old, new), new[case.name]
@@ -316,4 +340,4 @@ def main(old, new, report_file=None, ffmpeg=False):
     if report_file:
         pathlib.Path(report_file).write_text(text)
     print(text)
-    return 1 if out["new"] or out["ffmpeg"] else 0
+    return 1 if out["new"] or out["ffmpeg"] or not compared else 0

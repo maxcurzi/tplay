@@ -40,8 +40,8 @@ jobs:
           key: ${{ env.FFMPEG }}
       - run: cargo build --locked --release
       - name: Play everything
-        # (The system's Python: it has numpy.)
-        run: /usr/bin/python3 tests/regression/run.py check target/release/tplay report.md
+        # (The system's Python: it has numpy. --ffmpeg, as FFmpeg is built in: no format may be missing.)
+        run: /usr/bin/python3 tests/regression/run.py check target/release/tplay report.md --ffmpeg
       - name: Report
         if: ${{ !cancelled() }}
         run: test ! -f report.md || head -c 900000 report.md >> "$GITHUB_STEP_SUMMARY"

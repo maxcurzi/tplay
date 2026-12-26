@@ -88,7 +88,7 @@ def looks():
                           "frame-skip": ["-a", "-m", 3], "exact-colors": ["--exact-colors", "-m", 3],
                           "own-characters": ["-c", " .:-=+*#%@"], "fps-10": ["--fps", 10, "-m", 3]}.items():  # fmt: skip
         yield Case(f"option/{name}", h264, options, pixels=False, seconds=4)
-    yield Case("key/modes-in-turn", h264, keys=[(0.5 + i / 2, str(i).encode()) for i in range(10)], pixels=False, seconds=6)
+    yield Case("key/modes-in-turn", h264, keys=[(0.2 + i * 0.6, str(i).encode()) for i in range(10)], pixels=False, seconds=6)
     yield Case("key/gray-on-and-off", h264, ["-m", 4], keys=[(1.5, b"g"), (3.5, b"g")], pixels=False, seconds=5)
     yield Case("key/mode-while-paused", h264, ["-m", 3], keys=[(1, b" "), (2, b"4"), (3, b"g"), (4, b" ")], pixels=False, seconds=6)
     yield Case("terminal/resized", h264, ["-m", 3], keys=[(1.5, (120, 40)), (3, (40, 10))], pixels=False, seconds=5)

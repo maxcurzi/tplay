@@ -12,6 +12,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 
 import pattern
 
@@ -34,7 +35,8 @@ class Maker:
     """Makes files in a folder."""
 
     def __init__(self, folder):
-        self.folder = pathlib.Path(folder)
+        self.folder = pathlib.Path(folder).absolute()
+        self.lock = threading.Lock()
         (self.folder / "masters").mkdir(parents=True, exist_ok=True)
 
     def video(self, width=320, height=180, fps=25, seconds=SECONDS):
@@ -63,7 +65,9 @@ class Maker:
                 lines.append(f"Dialogue: 0,{clock(start, '.')[1:-1]},{clock(stop, '.')[1:-1]},"
                              f"Default,,0,0,0,,{name} at {start}")  # fmt: skip
         head = {"srt": "", "vtt": "WEBVTT\n\n"}.get(kind, ASS_HEAD)
-        path.write_text(head + "\n".join(lines) + "\n")
+        with self.lock:  # (Several clips use it.)
+            if not path.exists():
+                path.write_text(head + "\n".join(lines) + "\n")
         return path
 
     def run(self, *command):
@@ -485,7 +489,9 @@ for name, options in {
 
 def cover_image(maker, extension):
     path = maker.folder / "masters" / f"cover.{extension}"
-    maker.ffmpeg("-ss", 2, "-i", maker.video(), "-frames:v", 1, path)
+    with maker.lock:  # (Several clips use it.)
+        if not path.exists():
+            maker.ffmpeg("-ss", 2, "-i", maker.video(), "-frames:v", 1, path)
     return path
 
 

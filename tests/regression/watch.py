@@ -115,6 +115,11 @@ def take_picture(keys, payload):
     return data[: width * height * 3].reshape(height, width, 3)
 
 
+def stage(pressed, at):
+    """How many keys have had their effect at a time (None: one is just having it)."""
+    return None if any(0 <= at - key <= 0.4 for key in pressed) else sum(key < at for key in pressed)
+
+
 EMPTY = (" ", None, None)
 
 
@@ -198,17 +203,18 @@ def watch(tplay, arguments, server, *, keys=(), seconds=9.0, length=6.0, pixels=
 
     threading.Thread(target=read, daemon=True).start()
     launched = time.monotonic() + 0.3
-    zero, asked, taken, rest = None, False, 0, b""
+    zero, asked, taken, rest, question = None, False, 0, b"", b""
     text, pictures, shown_seconds = [], [], set()
     keys = sorted(keys, key=lambda key: key[0])
+    pressed = [at for at, _ in keys]
     state = {"exit": None}
 
     def saw(at, rgb, characters=()):
         """Notes what a picture says."""
         told, colors = pattern.read_picture(rgb) if pattern_shown else (None, None)
         entry = [at, None if told is None else round(told, 2)]
-        # Once a second, how good it is.
-        key = int(told + 0.02) if told is not None else -1 - int(at)
+        # Once a second, and after each key, how good it is.
+        key = int(told + 0.02) if told is not None else -1 - int(at), stage(pressed, at)
         if key not in shown_seconds:
             shown_seconds.add(key)
             if pattern_shown:
@@ -229,12 +235,13 @@ def watch(tplay, arguments, server, *, keys=(), seconds=9.0, length=6.0, pixels=
         while taken < len(output):
             at, data = output[taken]
             taken += 1
-            if not asked and b"\x1b[c" in data:
+            if not asked and b"\x1b[c" in question + data:
                 os.write(fd, SHOWS_PIXELS if pixels else b"\x1b[?62;c")
                 asked = True
+            question = (question + data)[-2:]
             data, rest = rest + data, b""
             # Keep a picture's sequence that isn't complete for the next time.
-            start = data.rfind(b"\x1b_")
+            start = len(data) - 1 if data.endswith(b"\x1b") and b"\x1b_" not in data else data.rfind(b"\x1b_")
             if start >= 0 and b"\x1b\\" not in data[start:]:
                 data, rest = data[:start], data[start:]
             for keys_, payload in PICTURE.findall(data):
@@ -261,7 +268,7 @@ def watch(tplay, arguments, server, *, keys=(), seconds=9.0, length=6.0, pixels=
     else:
         os.kill(pid, signal.SIGKILL)
         _, _, usage = os.wait4(pid, 0)
-    os.close(fd) if not ended else None
+    os.close(fd)
     began, samples = sound.finish()
     zero_ = zero or launched
     if keep is not None:
