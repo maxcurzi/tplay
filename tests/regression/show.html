@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>tplay old and new, side by side</title>
+<!-- Made by tests/regression/show.py, which puts the recordings in place of {{ data }}. -->
+<meta name="claude:search" content="A viewer that plays recordings of two versions of the tplay terminal media player side by side. Pick a check, play or scrub it, listen to either version, and see where picture and sound were. Below, a map of all regression checks can be filtered by result and by build.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#dff1f7,#06222e);--ink:light-dark(#06222e,#e4f3f8);--soft:light-dark(#3d5a66,#9dbac6);--line:light-dark(#b3d0da,#1f4353);--panel:light-dark(#f3fafc,#0c2e3c);--old:light-dark(#4d6671,#a9bfc8);--new:light-dark(#0b5cd0,#62b1ff);--bad:light-dark(#d3125f,#ff5c9a);--drop:light-dark(#06222e,#e4f3f8);--same:light-dark(#b4d2dc,#2a5162);--good:light-dark(#0b8a8f,#3cc9c6)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,sans-serif;overflow-x:clip}
+main{max-width:1240px;margin:auto;padding:clamp(20px,3vw,40px) max(16px,3vw)}
+h1,h2,h3{font-family:"Space Grotesk",Inter,sans-serif;font-weight:500;line-height:1.08;margin:0}
+h1{font-size:clamp(30px,4.4vw,46px);max-width:20ch}h2{font-size:clamp(24px,3vw,34px)}h3{font-size:18px}
+p{margin:0;max-width:68ch}
+header{display:grid;gap:12px;margin-bottom:22px}
+button{font:inherit;color:inherit;background:none;border:1px solid var(--line);border-radius:8px;min-height:44px;padding:6px 14px;cursor:pointer}
+button:focus-visible,input:focus-visible,svg:focus-visible{outline:3px solid var(--new);outline-offset:2px}
+button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+#picks{display:flex;gap:8px;overflow-x:auto;padding:4px 4px 12px;margin:0 -4px;scrollbar-width:thin}
+#picks button{flex:none;text-align:start;line-height:1.25;padding:8px 14px;background:var(--panel)}
+#picks button[aria-pressed=true]{background:var(--ink)}
+#picks b{display:block;font-weight:600;font-size:13px}
+.worse b,.missing b{color:var(--bad)}.same b,.better b{color:var(--good)}
+#picks [aria-pressed=true] b{color:inherit}
+#screens{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:6px}
+figure{margin:0}
+.name{display:flex;gap:8px;align-items:center;margin-bottom:6px;font-weight:600}
+.name i{width:18px;height:4px;border-radius:2px;background:var(--c)}
+.tv{position:relative;background:#000;border-radius:6px;overflow:hidden;aspect-ratio:640/396}
+.tv canvas{display:block;width:100%;aspect-ratio:16/9;image-rendering:pixelated}
+.sub{position:absolute;inset:auto 0 0;height:9.1%;display:grid;place-items:center;color:#fff;font:500 clamp(11px,1.7vw,17px)/1 ui-monospace,Menlo,Consolas,monospace;white-space:nowrap}
+.gone{position:absolute;inset:0;background:#000;color:#fff;padding:16px;font:14px/1.45 ui-monospace,Menlo,Consolas,monospace;overflow:auto;overflow-wrap:anywhere}
+.gone[hidden]{display:none}
+.read{font-variant-numeric:tabular-nums;font-size:14px;margin-top:6px;min-height:42px}
+.read .q{color:var(--bad);font-weight:600}
+#bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:14px 0 6px}
+#bar span{color:var(--soft);font-size:14px}#bar output{font-variant-numeric:tabular-nums;margin-inline-end:auto}
+#play{min-width:92px;background:var(--new);color:light-dark(#fff,#06222e);border-color:transparent;font-weight:600}
+#chart{display:block;width:100%;height:270px;cursor:pointer;touch-action:pan-y}
+#chart text{fill:var(--soft);font-size:13px}
+#said{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:12px 32px;margin-top:14px}
+#said h3{margin-bottom:6px}
+code{font:14px/1.5 ui-monospace,Menlo,Consolas,monospace;overflow-wrap:anywhere}
+#all{margin-top:clamp(40px,6vw,72px);display:grid;gap:16px}
+.row{display:flex;flex-wrap:wrap;gap:8px}
+.key{display:inline-block;width:13px;height:13px;border-radius:3px;background:var(--c);margin-inline-end:8px;vertical-align:-1px}
+#map{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr));gap:20px 28px}
+#map h3{font-size:15px;font-family:inherit;font-weight:600;margin-bottom:6px}
+.cells{display:flex;flex-wrap:wrap;gap:2px}
+.cells button{min-height:0;width:17px;height:17px;padding:0;border:0;border-radius:3px;background:var(--c)}
+.cells button.dim{opacity:.13}.cells button[aria-pressed=true]{outline:3px solid var(--ink);outline-offset:1px;background:var(--c)}
+#one{background:var(--panel);border-radius:10px;padding:16px;min-height:104px;position:sticky;top:8px;z-index:1}
+#one ul{margin:6px 0 0;padding-inline-start:20px}
+small{font-size:14px;color:var(--soft);display:block;max-width:80ch}
+@media(min-width:900px){#picks{flex-wrap:wrap}}
+@media(max-width:560px){#screens{gap:8px}.name{font-size:13px;line-height:1.2}.read{font-size:13px}#said{grid-template-columns:minmax(0,1fr)}.gone{font-size:11px;padding:8px}#bar output{width:100%}}
+</style></head><body><main>
+<header><h1 id="finding"></h1>
+<p>These are recordings of what both versions of tplay really showed and played, with the same file and the same keys at the same moments. The clips are test patterns that carry their own time, so any difference can be measured. <span id="sum"></span></p></header>
+<div id="picks" role="group" aria-label="Checks"></div>
+<section id="screens"></section>
+<div id="bar"><button id="play">Play</button><button id="back" aria-label="One picture back">&minus;1</button><button id="next" aria-label="One picture on">+1</button><output id="time"></output><span>Listen to</span><button data-ear="none" aria-pressed="true">Nothing</button><button data-ear="old" aria-pressed="false">Old</button><button data-ear="new" aria-pressed="false">New</button></div>
+<svg id="chart" tabindex="0" role="slider" aria-label="Time in the recording" aria-valuemin="0"></svg>
+<div id="said"><div><h3 id="what"></h3><p id="why"></p></div><div><p><code id="cmd"></code></p><p id="keys"></p></div></div>
+<section id="all"><h2 id="count"></h2>
+<div class="row" id="builds" role="group" aria-label="Build of the new player"></div>
+<div class="row" id="legend" role="group" aria-label="Show only one result"></div>
+<div id="one" aria-live="polite"></div>
+<div id="map"></div>
+<small><span id="note"></span> Pixel mode shows the pictures that tplay hands to the terminal. For text mode, the characters and colors on the screen were drawn with a common font. Sound is one channel of the recording. The recordings were made for this page, after the full run.</small></section>
+</main>
+<script type="application/json" id="data">{{data}}</script>
+<script>{
+const $=q=>document.querySelector(q),esc=s=>String(s).replace(/[&<>"']/g,c=>`&#${c.charCodeAt()};`)
+const WHO=['old','new'],DATA=JSON.parse($('#data').textContent),NAME={old:'Old: '+DATA.old,new:'New: '+DATA.new}
+const KIND={worse:'Fails',missing:'Missing',same:'Passes',better:'Better now',both:'Fails in both'}
+const cases=DATA.examples,all=Object.fromEntries(Object.entries(DATA.builds).map(([k,list])=>[k,list.map(([n,g,r,d])=>({n,g,r,d}))]))
+const video=document.createElement('video');video.muted=true;video.playsInline=true;video.preload='auto'
+$('#screens').innerHTML=WHO.map(w=>`<figure style="--c:var(--${w})"><div class="name"><i></i>${esc(NAME[w])}</div><div class="tv"><canvas id="tv-${w}" width="640" height="360"></canvas><div class="sub" id="sub-${w}"></div><div class="gone" id="gone-${w}" hidden></div></div><div class="read" id="read-${w}"></div></figure>`).join('')
+$('#picks').innerHTML=cases.map((c,i)=>`<button class="${c.how}" data-i="${i}" aria-pressed="false"><b>${KIND[c.how]}</b>${esc(c.title)}</button>`).join('')
+let now=cases[0],t=0,urls={},audio
+const at=(list,time)=>{let k=-1;for(let i=0;i<list.length&&list[i][0]<=time;i++)k=i;return k<0?null:list[k]}
+const KEYS={'\x1b[C':'→','\x1b[D':'←','\x1b[A':'↑','\x1b[B':'↓',' ':'space'},key=k=>KEYS[k]||k
+const over=(r,time)=>r.exit!==null&&time>r.ended+.02
+const loud=s=>s&&Math.max(s[3],s[4])>-55
+function show(){
+  t=Math.min(video.currentTime||0,now.seconds)
+  WHO.forEach((w,i)=>{
+    const r=now[w],g=$('#tv-'+w).getContext('2d')
+    if(video.readyState>1){const v=video.videoWidth/2;g.imageSmoothingEnabled=false;g.drawImage(video,i*v,0,v,video.videoHeight,0,0,640,360)}
+    const end=over(r,t),pic=at(r.pictures,t),snd=at(r.sound,t),sub=at(r.subtitles,t)
+    $('#gone-'+w).hidden=!end
+    $('#sub-'+w).textContent=end||!sub?'':sub[1]
+    const quiet=!loud(snd)
+    $('#read-'+w).innerHTML=end?(r.exit?'<span class="q">Stopped with an error</span>':'Played to the end'):
+      `Picture: ${pic&&pic[1]!==null?pic[1].toFixed(1)+' s into the clip':'none'}<br>${quiet?'<span class="q">Sound: none</span>':'Sound: '+(snd[1]===null?'not readable':snd[1].toFixed(1)+' s into the clip')}`
+  })
+  $('#time').textContent=`${t.toFixed(2)} of ${now.seconds.toFixed(1)} s`
+  $('#play').textContent=video.paused?'Play':'Pause'
+  const h=$('#head');if(h){h.setAttribute('x1',X(t));h.setAttribute('x2',X(t))}
+  $('#chart').setAttribute('aria-valuenow',t.toFixed(1))
+}
+let X=v=>v
+function chart(){
+  const el=$('#chart'),W=el.clientWidth,H=270,L=66,R=10,top=28,bottom=172;if(!W)return
+  X=v=>L+(W-L-R)*v/now.seconds
+  const places=WHO.flatMap(w=>now[w].pictures.map(p=>p[1])).filter(p=>p!==null),max=Math.max(1,...places)
+  const Y=v=>bottom-(bottom-top)*v/max
+  const step=now.seconds>12?4:now.seconds>7?2:1
+  let s=`<text x="0" y="${top+4}">${max.toFixed(0)} s</text><text x="0" y="${bottom+4}">0 s</text><text x="0" y="${(top+bottom)/2-6}">Place in</text><text x="0" y="${(top+bottom)/2+10}">the clip</text>`
+  for(let v=0;v<=now.seconds;v+=step)s+=`<line x1="${X(v)}" x2="${X(v)}" y1="${top}" y2="${bottom+62}" stroke="var(--line)"/><text x="${X(v)}" y="${H-12}" text-anchor="middle">${v}${v?'':' s'}</text>`
+  let last=-99
+  now.keys.forEach(([v,k])=>{s+=`<line x1="${X(v)}" x2="${X(v)}" y1="${top-8}" y2="${bottom}" stroke="var(--soft)" stroke-dasharray="2 3"/>`;if(X(v)-last>16){s+=`<text x="${X(v)}" y="14" text-anchor="middle" style="fill:var(--ink);font-weight:600">${esc(key(k))}</text>`;last=X(v)}})
+  WHO.forEach((w,i)=>{
+    let d='',before=null
+    for(const [v,p] of now[w].pictures){if(p===null){before=null;continue}d+=(before===null?'M':'L')+X(v).toFixed(1)+' '+Y(p).toFixed(1);before=p}
+    s+=`<path d="${d}" fill="none" stroke="var(--${w})" stroke-width="${i?2.5:6}" stroke-linejoin="round" ${i?'':'opacity=".55"'}/>`
+    const y=bottom+18+i*22;s+=`<text x="0" y="${y+11}">${i?'New':'Old'} ${i?'':'sound'}</text><rect x="${L}" y="${y}" width="${W-L-R}" height="14" rx="3" fill="var(--panel)"/>`
+    let from=null;const snd=now[w].sound,put=(a,b)=>s+=`<rect x="${X(Math.max(a,0))}" y="${y}" width="${Math.max(X(Math.min(b,now.seconds))-X(Math.max(a,0)),1)}" height="14" rx="3" fill="var(--${w})"/>`
+    snd.forEach((e,k)=>{if(loud(e)){from??=e[0]}else if(from!==null){put(from,e[0]);from=null}});if(from!==null)put(from,snd.at(-1)[0]+.1)
+    if(now[w].exit){const x=X(now[w].ended);s+=`<line x1="${x}" x2="${x}" y1="${top}" y2="${y+14}" stroke="var(--bad)" stroke-width="2.5"/><text x="${x>W/2?x-6:x+6}" y="${top+14}" text-anchor="${x>W/2?'end':'start'}" style="fill:var(--bad);font-weight:600">${i?'New':'Old'} stops here</text>`}
+  })
+  s+=`<line id="head" x1="0" x2="0" y1="18" y2="${bottom+62}" stroke="var(--ink)" stroke-width="2"/>`
+  el.setAttribute('viewBox',`0 0 ${W} ${H}`);el.innerHTML=s;el.setAttribute('aria-valuemax',now.seconds);show()
+}
+function choose(i,time){
+  video.pause();now=cases[i]
+  document.querySelectorAll('#picks button').forEach((b,k)=>b.setAttribute('aria-pressed',k==i))
+  $('#what').textContent=now.said[0]||'The same in both';$('#why').textContent=now.why
+  $('#cmd').textContent=now.command
+  $('#keys').textContent=now.keys.length?'Keys: '+now.keys.map(([v,k])=>`${key(k)} at ${v} s`).join(', '):'No keys pressed.'
+  WHO.forEach(w=>{$('#gone-'+w).textContent=now[w].exit?now[w].message:'The program has ended.'})
+  chart()
+  urls[i]??=URL.createObjectURL(new Blob([Uint8Array.from(atob(now.video),c=>c.charCodeAt())],{type:'video/mp4'}))
+  video.src=urls[i];video.currentTime=time??now.start
+}
+const seek=v=>{video.currentTime=Math.min(Math.max(v,0),now.seconds-.05)}
+const loop=()=>{show();if(!video.paused)requestAnimationFrame(loop)}
+for(const e of ['seeked','loadeddata','pause','ended'])video.addEventListener(e,show)
+video.addEventListener('play',loop)
+$('#picks').onclick=e=>{const b=e.target.closest('button');if(b){choose(+b.dataset.i);b.scrollIntoView({block:'nearest',inline:'nearest'})}}
+$('#play').onclick=()=>{if(video.paused){if(video.ended||t>=now.seconds-.1)seek(0);video.play().catch(()=>{})}else video.pause()}
+$('#back').onclick=()=>{video.pause();seek(t-.04)};$('#next').onclick=()=>{video.pause();seek(t+.04)}
+const point=e=>{const r=$('#chart').getBoundingClientRect();seek((e.clientX-r.left-66)/(r.width-76)*now.seconds)}
+$('#chart').onpointerdown=e=>{e.currentTarget.setPointerCapture(e.pointerId);point(e)}
+$('#chart').onpointermove=e=>{if(e.buttons)point(e)}
+$('#chart').onkeydown=e=>{const d={ArrowLeft:-.2,ArrowRight:.2}[e.key];if(d){e.preventDefault();seek(t+d)}else if(e.key===' '){e.preventDefault();$('#play').click()}}
+$('#bar').addEventListener('click',e=>{
+  const ear=e.target.dataset.ear;if(!ear)return
+  if(!audio&&ear!=='none'){
+    const c=new AudioContext(),split=c.createChannelSplitter(2);c.createMediaElementSource(video).connect(split)
+    audio={c};WHO.forEach((w,i)=>{const g=audio[w]=c.createGain();split.connect(g,i);g.connect(c.destination)})
+  }
+  if(audio){audio.c.resume();WHO.forEach(w=>audio[w].gain.value=w===ear?.5:0)}
+  video.muted=ear==='none'
+  document.querySelectorAll('[data-ear]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.ear===ear))
+})
+// All checks.
+const RESULT={worse:['Worse or different','bad'],missing:['Missing: plays only with FFmpeg','drop'],same:['The same','same'],better:['Better, or changed on purpose','good'],both:['Fails in both','old'],unchecked:['Not checked','old']}
+let build=Object.keys(all)[0],only=null,picked=null
+function map(){
+  const list=all[build],count={};list.forEach(c=>count[c.r]=(count[c.r]||0)+1)
+  $('#legend').innerHTML=Object.entries(RESULT).filter(([k])=>count[k]).map(([k,[n,c]])=>`<button data-r="${k}" aria-pressed="${only===k}"><span class="key" style="--c:var(--${c})"></span>${n}: ${count[k]}</button>`).join('')
+  const groups=new Map();list.forEach((c,i)=>groups.has(c.g)?groups.get(c.g).push(i):groups.set(c.g,[i]))
+  $('#map').innerHTML=[...groups].map(([g,ids])=>`<div><h3>${esc(g)}</h3><div class="cells">${ids.map(i=>`<button data-c="${i}" class="${only&&list[i].r!==only?'dim':''}" aria-pressed="${picked===list[i].n}" style="--c:var(--${RESULT[list[i].r][1]})" aria-label="${esc(list[i].n)}: ${RESULT[list[i].r][0]}" title="${esc(list[i].n)}"></button>`).join('')}</div></div>`).join('')
+  one()
+}
+function one(){
+  const c=all[build].find(c=>c.n===picked)
+  $('#one').innerHTML=`<code>${esc(c.n)}</code><br><strong>${RESULT[c.r][0]}</strong>${c.d.length?`<ul>${c.d.map(d=>`<li>${esc(d)}</li>`).join('')}</ul>`:''}`
+}
+$('#map').onclick=e=>{const i=e.target.dataset.c;if(i===undefined)return;picked=all[build][i].n;document.querySelectorAll('.cells button').forEach(b=>b.setAttribute('aria-pressed',b===e.target));one()}
+$('#legend').onclick=e=>{const b=e.target.closest('button');if(b){only=only===b.dataset.r?null:b.dataset.r;map()}}
+$('#builds').onclick=e=>{const b=e.target.dataset.build;if(b){build=b;document.querySelectorAll('[data-build]').forEach(x=>x.setAttribute('aria-pressed',x.dataset.build===b));sum();map()}}
+const first=all[build]
+function sum(){
+  const list=all[build],n=k=>list.filter(c=>c.r===k).length,bad=n('worse')+n('missing'),not=n('unchecked'),checked=list.length-not
+  $('#finding').textContent=bad?"The new player isn't on par yet":not?'Not everything was checked':'The new player is on par'
+  $('#sum').textContent=`${build}: of ${checked} checks, ${n('worse')} came out worse, ${n('missing')} need a build with FFmpeg to play, and ${checked-bad} are as good as before.`+(not?` ${not} more could not be checked.`:'')
+}
+picked=(first.find(c=>c.r==='worse'&&c.g.startsWith('Loops'))||first.find(c=>c.r==='worse')||first[0]).n
+sum()
+$('#count').textContent=`All ${first.length} checks`
+$('#note').textContent=DATA.note
+$('#builds').innerHTML=Object.keys(all).map(b=>`<button data-build="${esc(b)}" aria-pressed="${b===build}">${esc(b)}</button>`).join('')
+map()
+new ResizeObserver(chart).observe($('#chart'))
+choose(0)
+}</script></body></html>
