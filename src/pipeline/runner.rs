@@ -22,6 +22,9 @@ use crossterm::terminal;
 use image::DynamicImage;
 use std::{sync::Arc, thread, time::Duration};
 
+/// How long the clock can take to follow a jump.
+const CLOCK_FOLLOWS: Duration = Duration::from_millis(250);
+
 /// Represents the playback state of the Runner.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum State {
@@ -64,6 +67,8 @@ pub struct Runner {
     /// Where the sound was, after that. (A jump concerns both. When this runner gets to
     /// it, the clock may have been moved already.)
     sound_at: Option<Duration>,
+    /// When the last jump was.
+    jumped_at: Option<std::time::Instant>,
     /// Source media dimensions for aspect ratio preservation
     source_dimensions: Option<(u32, u32)>,
     /// Whether the source is a network stream (affects sync behavior)
@@ -174,6 +179,7 @@ impl Runner {
             sought_back: false,
             ended: false,
             sound_at: None,
+            jumped_at: None,
             source_dimensions,
             is_streaming,
             last_audio_resync: None,
@@ -710,7 +716,11 @@ impl Runner {
             let sound_at = clock.get_position();
             // A jump that waits here may have moved the sound already: it counts from
             // where the sound was before. (This hears of it first.)
-            if self.rx_controls.is_empty() {
+            // And the clock follows a jump only a little later.
+            let follows = self
+                .jumped_at
+                .is_some_and(|at| at.elapsed() < CLOCK_FOLLOWS);
+            if self.rx_controls.is_empty() && !follows {
                 self.sound_at = Some(sound_at);
             }
             thread::sleep(Duration::from_millis(5));
@@ -898,6 +908,7 @@ impl Runner {
     fn seek_media_absolute(&mut self, seconds: f64) {
         self.media.seek_to_seconds(seconds, self.runner_options.fps);
         self.sought_back = false;
+        self.jumped_at = Some(std::time::Instant::now());
         self.sound_at = Some(duration_from_secs(seconds));
         self.show_seek_target_if_paused();
         if self.is_streaming {
@@ -907,6 +918,7 @@ impl Runner {
 
     /// Seeks the media forward or backward by the specified number of seconds.
     fn seek_media(&mut self, seconds: f64) {
+        self.jumped_at = Some(std::time::Instant::now());
         if let Some(sound_at) = self.sound_at.take().filter(|_| self.media.is_at_end()) {
             // The sound has gone on without a picture, and the clock without either.
             let from = (self.media.duration_secs())
@@ -1320,18 +1332,28 @@ mod tests {
             Some(Arc::clone(&clock)),
         );
         runner.ended = true;
-        runner.state = State::Paused;
+        runner.state = State::Running;
+        clock.set_paused(false);
         clock.set_position(Duration::from_secs(50));
         runner.should_process_frame_synced();
-        assert_eq!(runner.sound_at, Some(Duration::from_secs(50)));
+        let before = runner.sound_at.unwrap();
+        assert!(before >= Duration::from_secs(50));
 
         // A jump that the sound has made already, and the picture is still to make.
         tx_controls.send(PipelineControl::Seek(-5.0)).unwrap();
         clock.set_position(Duration::from_secs(45));
         runner.should_process_frame_synced();
-        assert_eq!(runner.sound_at, Some(Duration::from_secs(50)));
+        assert_eq!(runner.sound_at, Some(before));
         runner.process_control_commands();
-        assert_eq!(runner.sound_at, Some(Duration::from_secs(45)));
+        let target = before.as_secs_f64() - 5.0;
+        assert!((runner.sound_at.unwrap().as_secs_f64() - target).abs() < 0.001);
+
+        // Another one, before the clock has followed.
+        clock.set_position(Duration::from_secs(50));
+        runner.should_process_frame_synced();
+        tx_controls.send(PipelineControl::Seek(-5.0)).unwrap();
+        runner.process_control_commands();
+        assert!((runner.sound_at.unwrap().as_secs_f64() - (target - 5.0)).abs() < 0.001);
     }
 
     #[test]

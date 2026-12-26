@@ -265,8 +265,9 @@ impl OutputState {
     /// after `delay`.
     ///
     /// A device that throws away what is [outdated](Self::outdated) says up to which change
-    /// it has done so. If there was another since, it gets nothing, and this returns
-    /// `false`: the sound after a jump would be thrown away with the rest.
+    /// it has done so. If there was another since, it gets only silence, and this returns
+    /// `false`: the sound after a jump would be thrown away with the rest. The same once
+    /// the silent pacemaker has taken over.
     pub(crate) fn fill_delayed(
         &self,
         out: &mut [f32],
@@ -282,7 +283,9 @@ impl OutputState {
         // if it had been.
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         // (It changes only while the queue is locked.)
-        if emptied_at.is_some_and(|at| at != self.outdated.load(Ordering::Acquire)) {
+        let is_outdated = emptied_at.is_some_and(|at| at != self.outdated.load(Ordering::Acquire));
+        if is_outdated || self.is_silent_instead() {
+            out.fill(0.0);
             return false;
         }
         while queue.given_out.get(1).is_some_and(|p| p.heard_at <= now) {
@@ -593,6 +596,11 @@ mod tests {
         assert_eq!(state.buffered_frames(), 100);
 
         assert!(fill(state.outdated()));
+        assert_eq!(state.buffered_frames(), 50);
+
+        // The silent pacemaker has taken over: what is left is for it.
+        state.fallback_active.store(true, Ordering::Release);
+        assert!(!fill(state.outdated()));
         assert_eq!(state.buffered_frames(), 50);
     }
 

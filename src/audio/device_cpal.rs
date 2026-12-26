@@ -83,10 +83,6 @@ where
         .build_output_stream(
             config,
             move |data: &mut [T], info| {
-                if state.is_silent_instead() {
-                    data.fill(T::from_sample(0.0));
-                    return;
-                }
                 if scratch.len() != data.len() {
                     scratch.resize(data.len(), 0.0);
                 }
