@@ -240,12 +240,19 @@ def judged(entries, name, problems, new):
     return out
 
 
+def closest(case, old, new):
+    """The run of the old version that the new one differs from the least, and how it
+    differs. (Some cases don't always go the same way: see `run.py baseline`.)"""
+    runs = [old[case.name], *(old[name] for i in range(2, 9) if (name := f"{case.name}~{i}") in old)]
+    return min(((run, differences(case, run, new[case.name])) for run in runs), key=lambda found: len(found[1]))
+
+
 def unexpected(old, new, ffmpeg=False):
     """The names of the cases with differences that accepted.json doesn't name."""
     entries = accepted(ffmpeg)
     return [case.name for case in cases.all_cases() if usable(old, new, case) and any(
         section == "new" for _, _, section, _ in
-        judged(entries, case.name, differences(case, old[case.name], new[case.name]), new[case.name]))]  # fmt: skip
+        judged(entries, case.name, closest(case, old, new)[1], new[case.name]))]  # fmt: skip
 
 
 def usable(old, new, case):
@@ -268,9 +275,8 @@ def main(old, new, report_file=None, ffmpeg=False):
     for case in cases.all_cases():
         if not usable(old, new, case):
             continue
-        x, y = old[case.name], new[case.name]
+        (x, problems), y = closest(case, old, new), new[case.name]
         compared += 1
-        problems = differences(case, x, y)
         for what, details, section, why in judged(entries, case.name, problems, y):
             out[section].append((case.name, what, details, why))
         if not failed(x) and not failed(y):

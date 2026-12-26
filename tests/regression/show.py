@@ -163,8 +163,8 @@ def everything(old, new, ffmpeg):
     out = []
     for case in cases.all_cases():
         if compare.usable(old, new, case):
-            x, y = old[case.name], new[case.name]
-            how, said = result(x, y, compare.differences(case, x, y), case, ffmpeg)
+            x, problems = compare.closest(case, old, new)
+            how, said = result(x, new[case.name], problems, case, ffmpeg)
             said = [line.replace(f"{run.FOLDER.absolute()}/", "") for line in said]
             out.append([case.name, area(case.name), how, said])
     return out

@@ -4,12 +4,13 @@
     python3 tests/regression/run.py check TPLAY [REPORT.md] [--ffmpeg]
     python3 tests/regression/run.py play TPLAY RESULTS.json [case ...]
     python3 tests/regression/run.py compare OLD.json NEW.json [REPORT.md] [--ffmpeg]
-    python3 tests/regression/run.py baseline RESULTS.json
+    python3 tests/regression/run.py baseline RESULTS.json [MORE.json ...]
     python3 tests/regression/run.py list [case ...]
 
 `check` plays everything, plays what differs from baseline.json.xz again, and fails if
 it is still worse in a way that accepted.json doesn't name. `--ffmpeg` is for a tplay
-that has FFmpeg built in. `case` is a part of a name, or a pattern with `*`.
+that has FFmpeg built in. `baseline` replaces baseline.json.xz. MORE.json are other runs
+of the same version: where one went differently, both ways count as right. `case` is a part of a name, or a pattern with `*`.
 See README.md in this folder.
 """
 
@@ -113,6 +114,21 @@ def check(tplay, report=None, ffmpeg=False):
     return compare.main(old, new, report, ffmpeg)
 
 
+def baseline(results, more):
+    import compare
+
+    names = {case.name for case in cases.all_cases()}
+    kept = {name: seen for name, seen in compare.load(results).items() if name.split("~")[0] in names}
+    for file in more:
+        other = compare.load(file)
+        for name in compare.unexpected(kept, other):
+            number = next(i for i in range(2, 9) if f"{name}~{i}" not in kept)
+            kept[f"{name}~{number}"] = other[name]
+            print(f"goes more than one way: {name}")
+    data = json.dumps(kept, separators=(",", ":"), default=float).encode()
+    BASELINE.write_bytes(lzma.compress(data, preset=9 | lzma.PRESET_EXTREME))
+
+
 if __name__ == "__main__":
     with_ffmpeg = "--ffmpeg" in sys.argv
     match [argument for argument in sys.argv[1:] if argument != "--ffmpeg"]:
@@ -124,11 +140,8 @@ if __name__ == "__main__":
             import compare
 
             sys.exit(compare.main(compare.load(old), compare.load(new), *report, ffmpeg=with_ffmpeg))
-        case ["baseline", results]:
-            names = {case.name for case in cases.all_cases()}
-            kept = {name: seen for name, seen in json.loads(pathlib.Path(results).read_text()).items() if name in names}
-            data = json.dumps(kept, separators=(",", ":")).encode()
-            BASELINE.write_bytes(lzma.compress(data, preset=9 | lzma.PRESET_EXTREME))
+        case ["baseline", results, *more]:
+            baseline(results, more)
         case ["list", *parts]:
             for case_ in selected(parts):
                 print(case_.name)
