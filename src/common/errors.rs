@@ -2,6 +2,10 @@
 //! as well as various error message constants.
 use std::io;
 use thiserror::Error;
+use tplay_media::Unsupported;
+
+/// How to get a tplay that uses FFmpeg.
+pub const FFMPEG_HELP: &str = "https://github.com/maxcurzi/tplay/blob/main/docs/ffmpeg.md";
 
 /// Custom error type used throughout the application.
 ///
@@ -25,6 +29,11 @@ pub enum MyError {
     #[error("Terminal error: {0}")]
     Terminal(String),
 
+    /// It may well be fine, but only tplay with FFmpeg can play it: the feature `ffmpeg`
+    /// of this crate. (Only without that feature.)
+    #[error("{0} FFmpeg: see {FFMPEG_HELP}")]
+    NeedsFfmpeg(String),
+
     /// Playing the sound.
     #[error("Audio error: {0}")]
     Audio(String),
@@ -46,6 +55,13 @@ impl From<tplay_media::MediaError> for MyError {
     fn from(error: tplay_media::MediaError) -> Self {
         match error {
             tplay_media::MediaError::Audio(msg) => MyError::Audio(msg),
+            tplay_media::MediaError::Unsupported(what) => MyError::NeedsFfmpeg(match what {
+                Unsupported::Format(Some(name)) => format!("{name} files need tplay with"),
+                Unsupported::VideoCodec(name) => format!("{name} video needs tplay with"),
+                Unsupported::AudioCodec(name) => format!("{name} sound needs tplay with"),
+                _ => "This isn't a kind of file that tplay knows. If it plays elsewhere, try tplay with"
+                    .to_string(),
+            }),
             other => MyError::Application(other.to_string()),
         }
     }

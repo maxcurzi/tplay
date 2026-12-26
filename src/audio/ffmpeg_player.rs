@@ -82,9 +82,9 @@ impl FfmpegAudioPlayer {
                 .map_err(|e| MyError::Audio(e.to_string()))?;
                 (input, None, None)
             }
-            AudioSource::PureOpened { .. } => {
+            AudioSource::Pure(_) => {
                 return Err(MyError::Audio(
-                    "PureOpened source passed to FfmpegAudioPlayer".to_string(),
+                    "this sound isn't FFmpeg's to play".to_string(),
                 ));
             }
         };
@@ -260,7 +260,7 @@ impl AudioPlayerControls for FfmpegAudioPlayer {
             100.0
         };
         self.volume_percent = clamped;
-        self.state.set_volume((clamped / 100.0) as f32);
+        self.state.set_volume_percent(clamped);
         Ok(())
     }
 

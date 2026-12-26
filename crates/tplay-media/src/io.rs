@@ -471,6 +471,20 @@ impl MediaInput {
         }
     }
 
+    /// Reads the first bytes, for [`sniff_container`](crate::sniff_container), and goes
+    /// back to the start.
+    pub fn sniff(mut self) -> std::io::Result<(Self, Vec<u8>)> {
+        let mut head = Vec::new();
+        let limit = crate::SNIFFED_BYTES as u64;
+        (&mut self).take(limit).read_to_end(&mut head)?;
+        let input = if self.seek(SeekFrom::Start(0)).is_ok() {
+            self
+        } else {
+            self.with_prefix(head.clone())
+        };
+        Ok((input, head))
+    }
+
     /// Also stops reading as soon as `flag` is set.
     #[must_use]
     pub fn or_stop_on(mut self, flag: &Arc<AtomicBool>) -> Self {
@@ -495,6 +509,21 @@ impl MediaInput {
             MediaInput::Http(h) => h.seekable,
             MediaInput::Prefixed { .. } => false,
         }
+    }
+
+    /// Reads the last bytes of a file that can be read from anywhere, but not many over a
+    /// network. Returns where they start, too.
+    pub(crate) fn read_end(&mut self) -> Option<(u64, Vec<u8>)> {
+        let limit = match self {
+            MediaInput::File { .. } => 4 << 20,
+            _ => 256 << 10,
+        };
+        let len = self.byte_len().filter(|_| self.is_seekable())?;
+        let start = len.saturating_sub(limit);
+        self.seek(SeekFrom::Start(start)).ok()?;
+        let mut end = Vec::new();
+        self.take(limit).read_to_end(&mut end).ok()?;
+        Some((start, end))
     }
 
     /// Total byte length if known without seeking to end.

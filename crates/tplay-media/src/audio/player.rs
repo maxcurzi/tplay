@@ -1,182 +1,84 @@
-//! Pure-Rust audio player built on Symphonia 0.6 + `symphonia-opus`, driving
-//! [`AudioSink`] (`cpal` or silent wall-clock fallback) through [`Wsola`] for
-//! pitch-preserving speed control (`0.5x..=2.0x`).
+//! Decodes sound on a thread of its own, and plays it with [`AudioSink`] (`cpal`, or a
+//! clock if there is no sound card), through [`Wsola`] to change the speed but not the
+//! pitch (`0.5x..=2.0x`).
 
 use crate::audio::output::{AudioSink, OutputState};
+use crate::audio::reader::{Item, Sought, SoundReader, Track};
 use crate::audio::stretch::Wsola;
 use crate::audio::tap::AudioTap;
-use crate::container::{SubtitleFormat, SubtitleSink};
-use crate::io::{MediaInput, PipeStream, StopFn};
-use crate::{MediaError, OpenError, duration_from_secs};
+use crate::container::{DemuxPacket, PacketStream, SubtitleSink, SubtitleTrackInfo};
+use crate::io::{MediaInput, StopFn};
+use crate::{MediaError, duration_from_secs};
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use std::collections::HashMap;
 use std::f32::consts::FRAC_1_SQRT_2;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use symphonia_core::audio::{Channels, Position};
-use symphonia_core::codecs::CodecParameters;
-use symphonia_core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
-use symphonia_core::codecs::registry::CodecRegistry;
-use symphonia_core::codecs::subtitle::well_known::{
-    CODEC_ID_ASS, CODEC_ID_MOV_TEXT, CODEC_ID_SRT, CODEC_ID_SSA, CODEC_ID_TEXT_UTF8,
-    CODEC_ID_WEBVTT,
-};
-use symphonia_core::common::Tier;
-use symphonia_core::errors::{Error as SymphoniaError, SeekErrorKind};
-use symphonia_core::formats::probe::Hint;
-use symphonia_core::formats::{
-    Attachment, FormatOptions, FormatReader, SeekMode, SeekTo, TrackType,
-};
-use symphonia_core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
-use symphonia_core::meta::MetadataOptions;
-use symphonia_core::units::{Time, TimeBase};
+use symphonia_core::codecs::audio::AudioDecoder;
+use symphonia_core::errors::Error as SymphoniaError;
+use symphonia_core::packet::Packet;
 
-/// Subtitle side-channel passed to [`PureAudioPlayer`] for audio-only containers.
-pub struct PureAudioSubtitles {
-    pub sink: Arc<dyn SubtitleSink>,
-    pub tracks: HashMap<u32, (usize, SubtitleFormat)>,
-}
-
-/// Where [`PureAudioPlayer`] reads audio from.
-pub enum PureAudioSource {
-    /// Reuse an already-probed Symphonia demuxer (single-open music).
-    Opened {
-        format: Box<dyn FormatReader>,
-        track_id: u32,
-        /// The time in the file that is 0 for the viewer, if it isn't this track that
-        /// tells (see [`OpenedAudio::in_time_with`]).
-        start_secs: Option<f64>,
-        tap: Option<Arc<Mutex<AudioTap>>>,
-        subtitles: Option<PureAudioSubtitles>,
-        /// Interrupts the read that `format` may be waiting in.
-        interrupt: Arc<AtomicBool>,
-    },
-    /// Open a local file or HTTP(S) URL.
-    Path(String),
-    /// Read from a buffered streaming pipe.
-    Pipe(Box<dyn PipeStream>),
-}
-
-/// Result of probing an audio stream with Symphonia before starting playback.
+/// Sound that is ready to be played: see [`probe_audio`].
 pub struct OpenedAudio {
-    format: Box<dyn FormatReader>,
-    track_id: u32,
-    start_secs: Option<f64>,
-    duration_secs: Option<f64>,
+    reader: SoundReader,
+    track: Track,
+    tap: Option<Arc<Mutex<AudioTap>>>,
+    subtitles: Option<Arc<dyn SubtitleSink>>,
+    /// Interrupts the read that `reader` may be waiting in.
     interrupt: Arc<AtomicBool>,
 }
 
 impl OpenedAudio {
-    /// Duration in seconds of the selected audio track, if known.
+    /// How long it is in seconds, if known.
     pub fn duration_secs(&self) -> Option<f64> {
-        self.duration_secs
+        self.reader.duration_secs()
     }
 
-    /// Has the sound start together with the video that it belongs to:
-    /// `sound_start_secs` is for each sound track the time that is 0 seconds for the
-    /// viewer.
+    /// The codec of the track that the file wants to be played, if another one will be
+    /// because that can't be decoded.
+    pub fn passed_over(&self) -> Option<&str> {
+        self.track.passed_over.as_deref()
+    }
+
+    /// Returns the first of the pictures that come with the music that `decode` accepts.
+    pub fn extract_cover_art<T>(&mut self, decode: impl FnMut(&[u8]) -> Option<T>) -> Option<T> {
+        let pictures = self.reader.pictures();
+        pictures.iter().map(Vec::as_slice).find_map(decode)
+    }
+
+    /// The subtitles that come with it.
+    pub fn subtitle_tracks(&self) -> &[SubtitleTrackInfo] {
+        self.reader.subtitle_tracks()
+    }
+
+    /// Also gives the sound to `tap`, to draw it.
     #[must_use]
-    pub fn in_time_with(mut self, sound_start_secs: &HashMap<u32, f64>) -> Self {
-        self.start_secs = sound_start_secs.get(&self.track_id).copied();
+    pub fn with_tap(mut self, tap: Arc<Mutex<AudioTap>>) -> Self {
+        self.tap = Some(tap);
         self
     }
 
-    /// Scans metadata visuals and image attachments, returning the first item
-    /// accepted by `decode`.
-    pub fn extract_cover_art<T>(
-        &mut self,
-        mut decode: impl FnMut(&[u8]) -> Option<T>,
-    ) -> Option<T> {
-        if let Some(rev) = self.format.metadata().current() {
-            for visual in &rev.media.visuals {
-                if let Some(img) = decode(&visual.data) {
-                    return Some(img);
-                }
-            }
-        }
-        for att in self.format.attachments() {
-            if let Attachment::File(file) = att {
-                let is_image_mime = file
-                    .media_type
-                    .as_deref()
-                    .is_some_and(|m| m.starts_with("image/"));
-                let is_image_name = std::path::Path::new(&file.name)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| {
-                        matches!(
-                            ext.to_ascii_lowercase().as_str(),
-                            "jpg" | "jpeg" | "png" | "webp" | "bmp"
-                        )
-                    });
-                if is_image_mime || is_image_name {
-                    if let Some(img) = decode(&file.data) {
-                        return Some(img);
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    /// Returns embedded text subtitle tracks as `(container_track_id, language, format)`.
-    pub fn subtitle_tracks(&self) -> Vec<(u32, Option<String>, SubtitleFormat)> {
-        let mut out = Vec::new();
-        for track in self.format.tracks() {
-            let Some(CodecParameters::Subtitle(sub)) = &track.codec_params else {
-                continue;
-            };
-            let fmt = if sub.codec == CODEC_ID_TEXT_UTF8
-                || sub.codec == CODEC_ID_SRT
-                || sub.codec == CODEC_ID_WEBVTT
-            {
-                SubtitleFormat::PlainText
-            } else if sub.codec == CODEC_ID_ASS || sub.codec == CODEC_ID_SSA {
-                SubtitleFormat::MkvAss
-            } else if sub.codec == CODEC_ID_MOV_TEXT {
-                SubtitleFormat::MovText
-            } else {
-                continue;
-            };
-            out.push((track.id, track.language.clone(), fmt));
-        }
-        out
-    }
-
-    /// Converts this probed handle into a [`PureAudioSource`] for [`PureAudioPlayer::new`].
-    pub fn into_source(
-        self,
-        tap: Option<Arc<Mutex<AudioTap>>>,
-        subtitles: Option<PureAudioSubtitles>,
-    ) -> PureAudioSource {
-        PureAudioSource::Opened {
-            format: self.format,
-            track_id: self.track_id,
-            start_secs: self.start_secs,
-            tap,
-            subtitles,
-            interrupt: self.interrupt,
-        }
+    /// Gives the subtitles to `sink` while it plays.
+    #[must_use]
+    pub fn with_subtitles(mut self, sink: Arc<dyn SubtitleSink>) -> Self {
+        self.subtitles = Some(sink);
+        self
     }
 }
 
-/// Probes `input` with Symphonia and verifies a pure-Rust decoder exists for its
-/// selected audio track.
-pub fn probe_audio(
-    input: MediaInput,
-    hint_ext_or_path: Option<&str>,
-) -> Result<OpenedAudio, MediaError> {
+/// Opens the sound of a file or a stream, and makes sure that it can be decoded. `name`
+/// is that of the file, if it has one.
+pub fn probe_audio(input: MediaInput, name: Option<&str>) -> Result<OpenedAudio, MediaError> {
     let interrupt = Arc::new(AtomicBool::new(false));
-    let format = probe_format(input.or_stop_on(&interrupt), hint_ext_or_path)?;
-    let track_id = open_a_track(format.as_ref())?.id;
-    let duration_secs = track_duration_secs(format.as_ref(), track_id);
+    let mut reader = SoundReader::open(input.or_stop_on(&interrupt), name)?;
+    let track = reader.open_a_track(true)?;
     Ok(OpenedAudio {
-        format,
-        track_id,
-        start_secs: None,
-        duration_secs,
+        reader,
+        track,
+        tap: None,
+        subtitles: None,
         interrupt,
     })
 }
@@ -187,147 +89,8 @@ const TIMELINE_DRIFT_TOLERANCE: f64 = 0.05;
 /// How long the sound may let the video go ahead, in seconds. (A damaged file can
 /// claim that it starts in a year.)
 const MAX_SILENCE: f64 = 60.0;
-const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 32;
-
-/// Builds a Symphonia codec registry with all enabled decoders plus `symphonia-opus`.
-pub(crate) fn build_codec_registry() -> CodecRegistry {
-    let mut registry = CodecRegistry::new();
-    symphonia::default::register_enabled_codecs(&mut registry);
-    registry.register_audio_decoder_at_tier::<symphonia_opus::OpusDecoder>(Tier::Fallback);
-    registry
-}
-
-/// Wraps a seekable reader and replaces selected 4-byte MP4 box tags (e.g.
-/// oversized `hvcC`/`avcC` atoms rejected by `symphonia-format-isomp4`) with
-/// `free`, preserving every byte offset in the file.
-struct PatchingMediaSource<R> {
-    inner: R,
-    pos: u64,
-    patches: Vec<u64>,
-}
-
-impl<R: std::io::Read> std::io::Read for PatchingMediaSource<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        let read_start = self.pos;
-        let read_end = read_start.saturating_add(n as u64);
-        for &patch_off in &self.patches {
-            let patch_end = patch_off.saturating_add(4);
-            let ov_start = read_start.max(patch_off);
-            let ov_end = read_end.min(patch_end);
-            if ov_start < ov_end {
-                let dst_start = (ov_start - read_start) as usize;
-                let dst_end = (ov_end - read_start) as usize;
-                let src_start = (ov_start - patch_off) as usize;
-                let src_end = (ov_end - patch_off) as usize;
-                buf[dst_start..dst_end].copy_from_slice(&b"free"[src_start..src_end]);
-            }
-        }
-        self.pos = read_end;
-        Ok(n)
-    }
-}
-
-impl<R: std::io::Seek> std::io::Seek for PatchingMediaSource<R> {
-    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        let new_pos = self.inner.seek(pos)?;
-        self.pos = new_pos;
-        Ok(new_pos)
-    }
-}
-
-impl<R: MediaSource> MediaSource for PatchingMediaSource<R> {
-    fn is_seekable(&self) -> bool {
-        self.inner.is_seekable()
-    }
-
-    fn byte_len(&self) -> Option<u64> {
-        self.inner.byte_len()
-    }
-}
-
-/// Probes a [`MediaInput`] using Symphonia 0.6.
-pub(crate) fn probe_format(
-    mut input: MediaInput,
-    hint_ext_or_path: Option<&str>,
-) -> Result<Box<dyn FormatReader>, MediaError> {
-    let mut hint = Hint::new();
-    if let Some(name) = hint_ext_or_path {
-        let path_part = name.split(['?', '#']).next().unwrap_or(name);
-        if let Some(ext) = std::path::Path::new(path_part)
-            .extension()
-            .and_then(|e| e.to_str())
-        {
-            if !ext.is_empty() {
-                hint.with_extension(ext);
-            }
-        }
-    }
-    let patches = if input.is_seekable() {
-        crate::mp4_demux::find_oversized_video_config_boxes(&mut input)
-    } else {
-        Vec::new()
-    };
-    let source: Box<dyn MediaSource> = if patches.is_empty() {
-        Box::new(input)
-    } else {
-        Box::new(PatchingMediaSource {
-            inner: input,
-            pos: 0,
-            patches,
-        })
-    };
-    let mss = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
-    symphonia::default::get_probe()
-        .probe(
-            &hint,
-            mss,
-            FormatOptions::default(),
-            MetadataOptions::default(),
-        )
-        .map_err(|e| MediaError::Audio(format!("failed to probe audio: {e}")))
-}
-
-/// Computes the duration in seconds for a Symphonia track, if known.
-pub(crate) fn track_duration_secs(format: &dyn FormatReader, track_id: u32) -> Option<f64> {
-    let track = format.tracks().iter().find(|t| t.id == track_id)?;
-    if let (Some(tb), Some(dur)) = (track.time_base, track.duration) {
-        if let Some(secs) = tb.calc_duration(dur).map(|t| t.as_secs_f64()) {
-            if secs.is_finite() && secs > 0.0 {
-                return Some(secs);
-            }
-        }
-    }
-    if let (Some(tb), Some(nframes), Some(CodecParameters::Audio(ap))) = (
-        track.time_base,
-        track.num_frames,
-        track.codec_params.as_ref(),
-    ) {
-        if let Some(rate) = ap.sample_rate.filter(|&r| r > 0) {
-            let secs = nframes as f64 / rate as f64;
-            if secs.is_finite() && secs > 0.0 {
-                return Some(secs);
-            }
-        }
-        if let Some(secs) = tb
-            .calc_duration(symphonia_core::units::Duration::from(nframes))
-            .map(|t| t.as_secs_f64())
-        {
-            if secs.is_finite() && secs > 0.0 {
-                return Some(secs);
-            }
-        }
-    }
-    let mi = format.media_info();
-    if let (Some(tb), Some(dur)) = (mi.time_base, mi.duration) {
-        if let Some(secs) = tb.calc_duration(dur).map(|t| t.as_secs_f64()) {
-            if secs.is_finite() && secs > 0.0 {
-                return Some(secs);
-            }
-        }
-    }
-    None
-}
+/// What a decoder needs to hear before a place in the sound to get it right, in seconds.
+const PREROLL: f64 = 0.1;
 
 enum DecodeCmd {
     Seek(f64, u64),
@@ -351,53 +114,24 @@ pub struct PureAudioPlayer {
 }
 
 impl PureAudioPlayer {
-    /// Opens `source` to play from `start_at` seconds (or the top), stopping when `stop` returns `true`.
+    /// Plays `sound` from `start_at` seconds (or the top), stopping when `stop` returns `true`.
     pub fn new(
-        source: PureAudioSource,
+        sound: OpenedAudio,
         start_at: Option<f64>,
         stop: StopFn,
     ) -> Result<Self, MediaError> {
-        let mut stop_flag = Arc::new(AtomicBool::new(false));
         let seek_gen = Arc::new(AtomicU64::new(0));
         let fatal_error = Arc::new(Mutex::new(None));
 
-        let (mut format, track, start_secs, tap, subtitles) = match source {
-            PureAudioSource::Opened {
-                format,
-                track_id,
-                start_secs,
-                tap,
-                subtitles,
-                interrupt,
-            } => {
-                stop_flag = interrupt;
-                let track = open_track(format.as_ref(), track_id)?;
-                (format, track, start_secs, tap, subtitles)
-            }
-            PureAudioSource::Path(path) => {
-                let (input, _) = MediaInput::open_path(&path, Arc::clone(&stop))
-                    .map_err(|e: OpenError| MediaError::Audio(e.into_error(&path).to_string()))?;
-                let format = probe_format(input.or_stop_on(&stop_flag), Some(&path))?;
-                let track = open_a_track(format.as_ref())?;
-                (format, track, None, None, None)
-            }
-            PureAudioSource::Pipe(reader) => {
-                let input = MediaInput::from_pipe(reader, Arc::clone(&stop));
-                let format = probe_format(input.or_stop_on(&stop_flag), None)?;
-                let track = open_a_track(format.as_ref())?;
-                (format, track, None, None, None)
-            }
-        };
-
-        let OpenedTrack {
-            id: track_id,
-            decoder,
-            time_base,
-            start_offset,
-        } = track;
-        let duration_secs = track_duration_secs(format.as_ref(), track_id);
-        let start_offset = start_secs.or(start_offset);
-        let sub_time_bases = subtitle_time_bases(format.as_ref());
+        let duration_secs = sound.duration_secs();
+        let OpenedAudio {
+            mut reader,
+            track,
+            tap,
+            subtitles,
+            interrupt: stop_flag,
+        } = sound;
+        let start_offset = track.start_secs;
 
         let initial_secs = start_at
             .filter(|s| s.is_finite() && *s > 0.0)
@@ -408,14 +142,7 @@ impl PureAudioPlayer {
             start_offset
         };
         if initial_secs > 0.0 {
-            let abs_secs = initial_secs + pts_offset_secs.unwrap_or(0.0);
-            let _ = format.seek(
-                SeekMode::Coarse,
-                SeekTo::Time {
-                    time: Time::try_from_secs_f64(abs_secs).unwrap_or(Time::ZERO),
-                    track_id: Some(track_id),
-                },
-            );
+            reader.seek(initial_secs - PREROLL + pts_offset_secs.unwrap_or(0.0));
         }
 
         let sink = AudioSink::new(initial_secs);
@@ -425,15 +152,12 @@ impl PureAudioPlayer {
         let (cmd_tx, cmd_rx) = unbounded();
 
         let worker_ctx = DecodeWorker {
-            format,
-            decoder,
-            track_id,
-            time_base,
+            reader,
+            decoder: track.decoder,
             subtitles,
-            sub_time_bases,
             pts_offset_secs,
             start_offset,
-            start_may_be_later: start_secs.is_none() && initial_secs == 0.0,
+            start_may_be_later: track.may_start_later && initial_secs == 0.0,
             stream_start_secs: 0.0,
             state: Arc::clone(&state),
             out_rate,
@@ -445,7 +169,8 @@ impl PureAudioPlayer {
             seek_gen: Arc::clone(&seek_gen),
             seen_gen: 0,
             fatal_error: Arc::clone(&fatal_error),
-            consecutive_errors: 0,
+            some_decoded: false,
+            some_damaged: false,
             resampler: CubicResampler::new(out_channels),
             stretcher: Wsola::new(out_rate, out_channels),
             discard_until_secs: (initial_secs > 0.0).then_some(initial_secs),
@@ -526,7 +251,7 @@ impl PureAudioPlayer {
             100.0
         };
         self.volume_percent = clamped;
-        self.state.set_volume((clamped / 100.0) as f32);
+        self.state.set_volume_percent(clamped);
         Ok(())
     }
 
@@ -602,73 +327,10 @@ impl Drop for PureAudioPlayer {
     }
 }
 
-/// Opens the default sound track, or else the first one that can be decoded.
-fn open_a_track(format: &dyn FormatReader) -> Result<OpenedTrack, MediaError> {
-    let default = format.default_track(TrackType::Audio).map(|t| t.id);
-    let tracks = format.tracks().iter();
-    let sound = tracks.filter(|t| t.track_type() == Some(TrackType::Audio));
-    let mut first_error = None;
-    for id in default.into_iter().chain(sound.map(|t| t.id)) {
-        match open_track(format, id) {
-            Ok(track) => return Ok(track),
-            Err(error) => {
-                first_error.get_or_insert(error);
-            }
-        }
-    }
-    Err(first_error.unwrap_or_else(|| MediaError::Audio("no audio stream found".to_string())))
-}
-
-/// What decoding a track takes.
-struct OpenedTrack {
-    id: u32,
-    decoder: Box<dyn AudioDecoder>,
-    time_base: Option<TimeBase>,
-    /// The time of its first packet.
-    start_offset: Option<f64>,
-}
-
-fn open_track(format: &dyn FormatReader, track_id: u32) -> Result<OpenedTrack, MediaError> {
-    let track = format
-        .tracks()
-        .iter()
-        .find(|t| t.id == track_id)
-        .ok_or_else(|| MediaError::Audio("no audio track found".to_string()))?;
-    let Some(CodecParameters::Audio(audio_params)) = &track.codec_params else {
-        return Err(MediaError::Audio("selected track is not audio".to_string()));
-    };
-    let decoder = build_codec_registry()
-        .make_audio_decoder(audio_params, &AudioDecoderOptions::default())
-        .map_err(|e| {
-            MediaError::Audio(format!(
-                "can't decode the sound: {e} (tplay built with --features ffmpeg may play it)"
-            ))
-        })?;
-    let start = track.time_base.and_then(|tb| tb.calc_time(track.start_ts));
-    Ok(OpenedTrack {
-        id: track_id,
-        decoder,
-        time_base: track.time_base,
-        start_offset: start.map(|t| t.as_secs_f64()),
-    })
-}
-
-fn subtitle_time_bases(format: &dyn FormatReader) -> HashMap<u32, Option<TimeBase>> {
-    format
-        .tracks()
-        .iter()
-        .filter(|t| t.track_type() == Some(TrackType::Subtitle))
-        .map(|t| (t.id, t.time_base))
-        .collect()
-}
-
 struct DecodeWorker {
-    format: Box<dyn FormatReader>,
+    reader: SoundReader,
     decoder: Box<dyn AudioDecoder>,
-    track_id: u32,
-    time_base: Option<TimeBase>,
-    subtitles: Option<PureAudioSubtitles>,
-    sub_time_bases: HashMap<u32, Option<TimeBase>>,
+    subtitles: Option<Arc<dyn SubtitleSink>>,
     pts_offset_secs: Option<f64>,
     start_offset: Option<f64>,
     /// Nobody says when the sound starts, and there has been none yet: some
@@ -687,7 +349,8 @@ struct DecodeWorker {
     seek_gen: Arc<AtomicU64>,
     seen_gen: u64,
     fatal_error: Arc<Mutex<Option<String>>>,
-    consecutive_errors: u32,
+    some_decoded: bool,
+    some_damaged: bool,
     resampler: CubicResampler,
     stretcher: Wsola,
     discard_until_secs: Option<f64>,
@@ -796,27 +459,17 @@ impl DecodeWorker {
             self.pts_offset_secs = Some(self.start_offset.unwrap_or(0.0));
         }
         let seek_time = if target <= stream_start {
-            self.start_offset.unwrap_or(0.0).max(0.0)
+            self.start_offset.unwrap_or(0.0)
         } else {
-            target + self.pts_offset_secs.or(self.start_offset).unwrap_or(0.0)
+            target - PREROLL + self.pts_offset_secs.or(self.start_offset).unwrap_or(0.0)
         };
-        let sought = self.format.seek(
-            SeekMode::Coarse,
-            SeekTo::Time {
-                time: Time::try_from_secs_f64(seek_time).unwrap_or(Time::ZERO),
-                track_id: Some(self.track_id),
-            },
-        );
-        let past_the_end = matches!(
-            sought,
-            Err(SymphoniaError::SeekError(SeekErrorKind::OutOfRange))
-        );
-        if sought.is_ok() {
+        let sought = self.reader.seek(seek_time);
+        if sought == Sought::Done {
             self.decoder.reset();
             if target <= stream_start {
                 self.pts_offset_secs = self.stream_pts_offset();
                 if let Some(subs) = &self.subtitles {
-                    subs.sink.clear();
+                    subs.clear();
                 }
             }
             self.discard_until_secs = (target > stream_start).then_some(target);
@@ -830,7 +483,7 @@ impl DecodeWorker {
         self.last_pts_secs = target;
         self.eof = false;
         self.tap_finished = false;
-        if past_the_end {
+        if sought == Sought::PastTheEnd {
             self.finish_eof();
         }
     }
@@ -848,12 +501,9 @@ impl DecodeWorker {
     /// Goes on with the next stream of a chained Ogg file, such as the next song of
     /// a recorded web radio: it has tracks, a codec and times of its own.
     fn start_next_stream(&mut self) -> Result<(), MediaError> {
-        let track = open_a_track(self.format.as_ref())?;
-        self.track_id = track.id;
+        let track = self.reader.open_a_track(false)?;
         self.decoder = track.decoder;
-        self.time_base = track.time_base;
-        self.start_offset = track.start_offset;
-        self.sub_time_bases = subtitle_time_bases(self.format.as_ref());
+        self.start_offset = track.start_secs;
         self.stream_start_secs = self.last_pts_secs;
         self.pts_offset_secs = self.stream_pts_offset();
         Ok(())
@@ -863,114 +513,103 @@ impl DecodeWorker {
         if self.should_stop() || self.is_seek_stale() {
             return false;
         }
-        let packet = match self.format.next_packet() {
-            Ok(Some(pkt)) => pkt,
-            Ok(None) => {
-                self.finish_eof();
-                return false;
+        let (packet, pts_secs) = match self.reader.next() {
+            Ok(Item::Sound(packet, pts_secs)) => (packet, pts_secs),
+            Ok(Item::Subtitle(packet)) => {
+                self.handle_subtitle_packet(&packet);
+                return true;
             }
-            Err(SymphoniaError::ResetRequired) => {
-                if let Err(err) = self.start_next_stream() {
-                    if let Ok(mut slot) = self.fatal_error.lock() {
-                        slot.get_or_insert_with(|| err.to_string());
-                    }
-                    self.finish_eof();
+            Ok(Item::Nothing) => return true,
+            Ok(Item::NewStream) => {
+                if let Err(error) = self.start_next_stream() {
+                    self.fail(error.to_string());
                     return false;
                 }
                 return true;
             }
-            Err(SymphoniaError::IoError(ref e))
-                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
-                self.finish_eof();
+            Ok(Item::End) => {
+                // (A video goes on without its sound.)
+                if self.some_damaged && !self.some_decoded && self.tap.is_some() {
+                    self.fail("the sound is damaged".to_string());
+                } else {
+                    self.finish_eof();
+                }
                 return false;
             }
-            Err(err) => {
-                self.consecutive_errors += 1;
-                // The input has already tried to go on reading for a while.
-                if matches!(err, SymphoniaError::IoError(_))
-                    || self.consecutive_errors >= MAX_CONSECUTIVE_DECODE_ERRORS
-                {
-                    if let Ok(mut slot) = self.fatal_error.lock() {
-                        slot.get_or_insert_with(|| format!("audio read error: {err}"));
-                    }
-                    self.finish_eof();
-                    return false;
-                }
-                return true;
+            Err(error) => {
+                self.fail(format!("audio read error: {error}"));
+                return false;
             }
         };
 
-        if packet.track_id != self.track_id {
-            self.handle_subtitle_packet(&packet);
+        // Far from where to go on after a jump: not worth decoding.
+        let secs = pts_secs.zip(self.pts_offset_secs);
+        let secs = secs.map(|(pts, offset)| pts - offset);
+        if let Some((secs, target)) = secs.zip(self.discard_until_secs)
+            && secs < target - 2.0 * PREROLL
+        {
             return true;
         }
-
-        let pkt_pts_secs = self
-            .time_base
-            .and_then(|tb| tb.calc_time(packet.pts).map(|t| t.as_secs_f64()));
-
-        let (frames, in_rate, channels) = match self.decoder.decode(&packet) {
-            Ok(decoded) => {
-                self.consecutive_errors = 0;
-                let frames = decoded.frames();
-                let in_rate = decoded.spec().rate();
-                let channels = decoded.spec().channels().clone();
-                if frames == 0 || in_rate == 0 || channels.count() == 0 {
-                    return true;
-                }
-                let total = frames * channels.count();
-                self.f32_buf.resize(total, 0.0);
-                decoded.copy_to_slice_interleaved(&mut self.f32_buf[..total]);
-                (frames, in_rate, channels)
-            }
-            Err(SymphoniaError::DecodeError(_)) => {
-                self.consecutive_errors += 1;
-                if self.consecutive_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
-                    if let Ok(mut slot) = self.fatal_error.lock() {
-                        slot.get_or_insert_with(|| "too many corrupt audio packets".to_string());
-                    }
-                    self.finish_eof();
-                    return false;
-                }
-                return true;
-            }
-            Err(SymphoniaError::ResetRequired) => {
-                self.decoder.reset();
-                return true;
-            }
-            Err(err) => {
-                if let Ok(mut slot) = self.fatal_error.lock() {
-                    slot.get_or_insert_with(|| format!("audio decode error: {err}"));
-                }
-                self.finish_eof();
-                return false;
-            }
-        };
-
-        self.handle_decoded_f32(frames, in_rate, &channels, pkt_pts_secs);
+        self.decode(&packet, pts_secs);
         true
     }
 
-    fn handle_subtitle_packet(&self, packet: &symphonia_core::packet::Packet) {
-        let Some(subs) = &self.subtitles else {
+    /// Ends the sound because of an error.
+    fn fail(&mut self, error: String) {
+        if let Ok(mut slot) = self.fatal_error.lock() {
+            slot.get_or_insert(error);
+        }
+        self.finish_eof();
+    }
+
+    fn decode(&mut self, packet: &Packet, pts_secs: Option<f64>) {
+        let decoded = match self.decoder.decode(packet) {
+            Ok(decoded) => decoded,
+            Err(SymphoniaError::ResetRequired) => {
+                self.decoder.reset();
+                return;
+            }
+            // Damaged: there will be silence instead of it.
+            Err(_) => {
+                self.some_damaged = true;
+                return;
+            }
+        };
+        self.some_decoded = true;
+        let frames = decoded.frames();
+        let in_rate = decoded.spec().rate();
+        let channels = decoded.spec().channels().clone();
+        if frames == 0 || in_rate == 0 || channels.count() == 0 {
+            return;
+        }
+        let total = frames * channels.count();
+        self.f32_buf.resize(total, 0.0);
+        decoded.copy_to_slice_interleaved(&mut self.f32_buf[..total]);
+        self.handle_decoded_f32(frames, in_rate, &channels, pts_secs);
+    }
+
+    fn handle_subtitle_packet(&self, packet: &DemuxPacket) {
+        let (
+            Some(sink),
+            PacketStream::Subtitle {
+                store_track_idx,
+                format,
+            },
+        ) = (&self.subtitles, packet.stream)
+        else {
             return;
         };
-        let Some(&(track_idx, format)) = subs.tracks.get(&packet.track_id) else {
-            return;
-        };
-        let tb = self.sub_time_bases.get(&packet.track_id).copied().flatten();
         let offset = self.pts_offset_secs.or(self.start_offset).unwrap_or(0.0);
-        let start_secs = tb
-            .and_then(|tb| tb.calc_time(packet.pts).map(|t| t.as_secs_f64() - offset))
-            .unwrap_or(self.last_pts_secs);
-        let dur_secs = tb.and_then(|tb| {
-            (packet.dur.get() > 0)
-                .then(|| tb.calc_duration(packet.dur).map(|t| t.as_secs_f64()))
-                .flatten()
-        });
-        subs.sink
-            .push_packet(track_idx, format, &packet.data, start_secs, dur_secs);
+        let start_secs = packet
+            .pts_secs
+            .map_or(self.last_pts_secs, |pts| pts - offset);
+        sink.push_packet(
+            store_track_idx,
+            format,
+            &packet.data,
+            start_secs,
+            packet.duration_secs,
+        );
     }
 
     fn handle_decoded_f32(
@@ -1053,12 +692,14 @@ impl DecodeWorker {
             self.state.clear_and_seek(seg_pts, self.seen_gen);
             self.emitted_media_secs = seg_pts;
         }
+        // Silence until the sound starts, and instead of what is missing or damaged.
+        let queued_until = self.emitted_media_secs + self.stretcher.buffered_input_secs();
+        if (TIMELINE_DRIFT_TOLERANCE..=MAX_SILENCE).contains(&(seg_pts - queued_until)) {
+            self.flush_stretcher();
+            self.after_silence = Some((samples.to_vec(), seg_pts));
+            return;
+        }
         if !self.have_timeline_anchor {
-            let silence = seg_pts - self.emitted_media_secs;
-            if (TIMELINE_DRIFT_TOLERANCE..=MAX_SILENCE).contains(&silence) {
-                self.after_silence = Some((samples.to_vec(), seg_pts));
-                return;
-            }
             self.emitted_media_secs = seg_pts;
             self.have_timeline_anchor = true;
         }
@@ -1137,29 +778,44 @@ impl DecodeWorker {
         if self.is_seek_stale() {
             return;
         }
-        let chs = self.out_channels.max(1);
-        let out_rate = self.out_rate as f64;
-        let speed = self.stretcher.speed();
-        self.stretched_buf.clear();
-        self.stretcher.flush(&mut self.stretched_buf);
-        let out_frames = self.stretched_buf.len() / chs;
-        if out_frames > 0 && !self.is_seek_stale() {
-            let secs_per_frame = speed / out_rate;
-            let seg = std::mem::take(&mut self.stretched_buf);
-            let start = self.emitted_media_secs;
-            self.emitted_media_secs = start + out_frames as f64 * secs_per_frame;
-            self.state
-                .push_segment(seg, start, secs_per_frame, speed as f32, chs, self.seen_gen);
-        }
+        self.flush_stretcher();
         if !self.is_seek_stale() {
             let (speed, rate) = (self.stretcher.speed(), self.out_rate);
             self.state.go_on_after_end(speed, rate, self.seen_gen);
             self.eof = true;
         }
     }
+
+    /// Queues what is left in the stretcher.
+    fn flush_stretcher(&mut self) {
+        let chs = self.out_channels.max(1);
+        let speed = self.stretcher.speed();
+        self.stretched_buf.clear();
+        self.stretcher.flush(&mut self.stretched_buf);
+        let out_frames = self.stretched_buf.len() / chs;
+        if out_frames == 0 || self.is_seek_stale() {
+            return;
+        }
+        let secs_per_frame = speed / f64::from(self.out_rate);
+        let start = self.emitted_media_secs;
+        self.emitted_media_secs = start + out_frames as f64 * secs_per_frame;
+        self.state.push_segment(
+            std::mem::take(&mut self.stretched_buf),
+            start,
+            secs_per_frame,
+            speed as f32,
+            chs,
+            self.seen_gen,
+        );
+    }
 }
 
-/// How loud each channel is in the left and right one of a stereo downmix.
+/// How much quieter surround sound is made for stereo: several channels add up in each
+/// one. (PulseAudio does about the same.)
+const DOWNMIX: f32 = 0.62;
+
+/// How loud each channel is in the left and right one of a stereo downmix, before it is
+/// all made quieter.
 fn downmix_gains(channels: &Channels) -> Vec<(f32, f32)> {
     const LEFT: Position = Position::FRONT_LEFT
         .union(Position::FRONT_LEFT_CENTER)
@@ -1242,7 +898,7 @@ fn remix_channels(src: &[f32], channels: &Channels, out_ch: usize, dst: &mut Vec
                 left += sample * to_left;
                 right += sample * to_right;
             }
-            dst.extend([left, right]);
+            dst.extend([left * DOWNMIX, right * DOWNMIX]);
         }
         return;
     }
@@ -1344,6 +1000,7 @@ fn hermite(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PipeStream;
 
     #[test]
     fn test_remix_channels_mono_stereo_and_51() {
@@ -1357,7 +1014,7 @@ mod tests {
 
         let surround = Channels::Discrete(6);
         remix_channels(&[0.2, 0.4, 0.0, 0.0, 0.0, 0.0], &surround, 2, &mut out);
-        assert_eq!(out, vec![0.2, 0.4]);
+        assert_eq!(out, vec![0.2 * DOWNMIX, 0.4 * DOWNMIX]);
     }
 
     #[test]
@@ -1437,7 +1094,7 @@ mod tests {
         let never: StopFn = Arc::new(|| false);
         let pipe = StalledPipe(std::io::Cursor::new(wav));
         let input = MediaInput::from_pipe(Box::new(pipe), Arc::clone(&never));
-        let source = probe_audio(input, None).unwrap().into_source(None, None);
+        let source = probe_audio(input, None).unwrap();
         let (done, stopped) = unbounded();
         thread::spawn(move || {
             let mut player = PureAudioPlayer::new(source, Some(6.0), never).unwrap();
@@ -1466,11 +1123,10 @@ mod tests {
         let position_after = |start: f64, speed: f64| {
             let path = file.path().to_str().unwrap();
             let (input, _) = MediaInput::open_path(path, Arc::clone(&never)).unwrap();
-            let opened = probe_audio(input, None).unwrap();
-            let starts = opened.format.tracks().iter().map(|t| (t.id, start));
-            let starts: HashMap<u32, f64> = starts.collect();
-            let source = opened.in_time_with(&starts).into_source(None, None);
-            let mut player = PureAudioPlayer::new(source, None, Arc::clone(&never)).unwrap();
+            let mut opened = probe_audio(input, None).unwrap();
+            opened.track.start_secs = Some(start);
+            opened.track.may_start_later = false;
+            let mut player = PureAudioPlayer::new(opened, None, Arc::clone(&never)).unwrap();
             player.resume().unwrap();
             thread::sleep(Duration::from_millis(200));
             let before = player.get_position().as_secs_f64();
@@ -1512,7 +1168,7 @@ mod tests {
         let (input, _) = MediaInput::open_path(path, Arc::clone(&never)).unwrap();
         let tap = Arc::new(Mutex::new(AudioTap::default()));
         let opened = probe_audio(input, Some(path)).unwrap();
-        let source = opened.into_source(Some(Arc::clone(&tap)), None);
+        let source = opened.with_tap(Arc::clone(&tap));
         let mut player = PureAudioPlayer::new(source, None, never).unwrap();
         player.resume().unwrap();
         for _ in 0..500 {
@@ -1545,32 +1201,5 @@ mod tests {
         r.reset();
         r.process(&src, 24_000, 48_000, &mut out);
         assert!(out.len() > 180 && out.len() < 210, "len={}", out.len());
-    }
-
-    #[test]
-    fn test_patching_media_source_split_and_seek() {
-        use std::io::{Cursor, Read, Seek, SeekFrom};
-
-        let raw = b"0123hvcC89ab".to_vec();
-        let mut src = PatchingMediaSource {
-            inner: Cursor::new(raw),
-            pos: 0,
-            patches: vec![4],
-        };
-        let mut out = Vec::new();
-        let mut chunk = [0u8; 3];
-        loop {
-            let n = src.read(&mut chunk).unwrap();
-            if n == 0 {
-                break;
-            }
-            out.extend_from_slice(&chunk[..n]);
-        }
-        assert_eq!(&out, b"0123free89ab");
-
-        src.seek(SeekFrom::Start(6)).unwrap();
-        let mut tail = [0u8; 4];
-        src.read_exact(&mut tail).unwrap();
-        assert_eq!(&tail, b"ee89");
     }
 }

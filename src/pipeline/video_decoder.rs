@@ -9,15 +9,14 @@ use crate::pipeline::ffmpeg_video::FfmpegVideoDecoder;
 use crate::subtitle::{SubtitleEntry, SubtitleStore, parse_ass_dialogue, strip_formatting};
 use crate::{common::errors::ERROR_OPENING_VIDEO, common::errors::MyError, common::sync::Cancel};
 use image::DynamicImage;
-use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::time::Duration;
 #[cfg(target_os = "linux")]
 use tplay_media::V4l2Capture;
 pub(crate) use tplay_media::is_stream_url;
 use tplay_media::{
-    ContainerKind, MediaError, MediaInput, MkvDemuxer, Mp4Demuxer, PureVideoDecoder,
-    SubtitleFormat, SubtitleSink, SubtitleTrackInfo, VideoDemuxer, sniff_container,
+    MediaError, MediaInput, ProbedMedia, PureVideoDecoder, SubtitleFormat, SubtitleSink,
+    SubtitleTrackInfo, VideoDemuxer, probe_video,
 };
 
 /// Why a video or audio source could not be opened.
@@ -96,6 +95,11 @@ pub(crate) fn push_subtitle_packet(
             let raw = String::from_utf8_lossy(data);
             strip_formatting(&raw)
         }
+        SubtitleFormat::WebVtt => {
+            let raw = String::from_utf8_lossy(data);
+            // After the name of the cue and its settings.
+            strip_formatting(raw.splitn(3, '\n').nth(2).unwrap_or_default())
+        }
         SubtitleFormat::MkvAss | SubtitleFormat::Ass => {
             let raw = String::from_utf8_lossy(data);
             parse_ass_dialogue(&raw)
@@ -142,58 +146,15 @@ pub(crate) fn push_subtitle_packet(
 pub(crate) fn open_pure_decoder(
     demuxer: Box<dyn VideoDemuxer>,
     is_streaming: bool,
-) -> Result<(PureVideoDecoder, Option<Arc<SubtitleStore>>), MyError> {
-    let (store, sink) = make_subtitle_store_and_sink(demuxer.subtitle_tracks());
+) -> Result<VideoDecoder, MyError> {
+    let (subtitles, sink) = make_subtitle_store_and_sink(demuxer.subtitle_tracks());
     match PureVideoDecoder::new(demuxer, is_streaming, sink) {
-        Ok(decoder) => Ok((decoder, store)),
-        Err(e @ MediaError::Decode(_)) => Err(MyError::Application(format!(
-            "{ERROR_OPENING_VIDEO}: {e} (tplay built with --features ffmpeg may play it)"
+        Ok(decoder) => Ok(VideoDecoder(VideoBackend::Pure(decoder, subtitles))),
+        // A kind of it that is rare, or else it is damaged.
+        Err(MediaError::Decode(error)) => Err(MyError::NeedsFfmpeg(format!(
+            "{error}. It may play in tplay with"
         ))),
-        Err(e) => Err(MyError::from(e)),
-    }
-}
-
-/// Probes a [`MediaInput`] as a video container (`MkvDemuxer` or `Mp4Demuxer`).
-pub(crate) fn try_open_pure_video(
-    mut input: MediaInput,
-    is_streaming: bool,
-) -> Result<(PureVideoDecoder, Option<Arc<SubtitleStore>>), OpenError> {
-    let mut head = [0u8; 16];
-    let mut n = 0;
-    while n < head.len() {
-        match input.read(&mut head[n..]) {
-            Ok(0) => break,
-            Ok(k) => n += k,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(OpenError::Other(MyError::from(e))),
-        }
-    }
-    if input.seek(SeekFrom::Start(0)).is_err() {
-        input = input.with_prefix(head[..n].to_vec());
-    }
-    match sniff_container(&head[..n]) {
-        ContainerKind::Mkv => {
-            let probe = MkvDemuxer::probe(input).map_err(|e| OpenError::Other(MyError::from(e)))?;
-            let demuxer = probe.demuxer.ok_or_else(|| {
-                OpenError::Other(MyError::Application(
-                    "no supported video stream".to_string(),
-                ))
-            })?;
-            open_pure_decoder(Box::new(demuxer), is_streaming).map_err(OpenError::Other)
-        }
-        ContainerKind::Mp4 => {
-            let probe = Mp4Demuxer::probe(input).map_err(|e| OpenError::Other(MyError::from(e)))?;
-            let demuxer = probe.demuxer.ok_or_else(|| {
-                OpenError::Other(MyError::Application(
-                    "no supported video stream".to_string(),
-                ))
-            })?;
-            open_pure_decoder(Box::new(demuxer), is_streaming).map_err(OpenError::Other)
-        }
-        ContainerKind::Unknown => Err(OpenError::Other(MyError::Application(
-            "unsupported container format (build with --features ffmpeg for more formats)"
-                .to_string(),
-        ))),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -210,13 +171,6 @@ enum VideoBackend {
 pub struct VideoDecoder(VideoBackend);
 
 impl VideoDecoder {
-    pub(crate) fn from_pure(
-        decoder: PureVideoDecoder,
-        subtitles: Option<Arc<SubtitleStore>>,
-    ) -> Self {
-        Self(VideoBackend::Pure(decoder, subtitles))
-    }
-
     #[cfg(target_os = "linux")]
     pub(crate) fn from_v4l2(capture: V4l2Capture) -> Self {
         Self(VideoBackend::V4l2(capture))
@@ -234,8 +188,17 @@ impl VideoDecoder {
         let stop: tplay_media::StopFn = Arc::new(move || cancel_stop.is_cancelled());
         let open_file = || {
             let (input, is_streaming) = MediaInput::open_path(path, stop.clone())?;
-            let (decoder, subtitles) = try_open_pure_video(input, is_streaming)?;
-            Ok(Self::from_pure(decoder, subtitles))
+            match probe_video(input)
+                .map_err(MyError::from)
+                .map_err(OpenError::Other)?
+            {
+                ProbedMedia::Video { demuxer, .. } => {
+                    open_pure_decoder(demuxer, is_streaming).map_err(OpenError::Other)
+                }
+                ProbedMedia::NoVideo(_) => Err(OpenError::Other(MyError::Application(format!(
+                    "{ERROR_OPENING_VIDEO}: there is none"
+                )))),
+            }
         };
         #[cfg(target_os = "linux")]
         let opened = if V4l2Capture::is_device_path(path) {
@@ -437,6 +400,14 @@ pub(crate) mod tests {
 
     /// Creates a tiny synthetic test video (10 frames, 16x16, 10fps, red solid color).
     pub(crate) fn create_test_video() -> NamedTempFile {
+        create(&["-an"])
+    }
+
+    pub(crate) fn create_test_video_with_sound() -> NamedTempFile {
+        create(&["-c:a", "aac"])
+    }
+
+    fn create(sound: &[&str]) -> NamedTempFile {
         let tmp = tempfile::Builder::new()
             .suffix(".mp4")
             .tempfile()
@@ -450,14 +421,19 @@ pub(crate) mod tests {
                 "lavfi",
                 "-i",
                 "color=c=red:s=16x16:r=10:d=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=d=1",
                 "-c:v",
                 "libx264",
                 "-pix_fmt",
                 "yuv420p",
                 "-t",
                 "1",
-                &path,
             ])
+            .args(sound)
+            .arg(&path)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
@@ -747,7 +723,7 @@ pub(crate) mod tests {
         let opened = tplay_media::probe_audio(input, tmp.path().to_str()).unwrap();
         let tap = Arc::new(Mutex::new(AudioTap::default()));
         let mut player = AudioPlayer::new(
-            AudioSource::PureOpened(opened.into_source(Some(Arc::clone(&tap)), None)),
+            AudioSource::Pure(Box::new(opened.with_tap(Arc::clone(&tap)))),
             None,
             &Cancel::default(),
         )

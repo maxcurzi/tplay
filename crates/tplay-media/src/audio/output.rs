@@ -16,6 +16,11 @@ const NULL_CHANNELS: usize = 2;
 /// before falling back to the silent wall-clock pacemaker.
 const WATCHDOG_TIMEOUT_MS: u64 = 2_000;
 const WATCHDOG_POLL: Duration = Duration::from_millis(250);
+/// How far off what a device says about its delay may be, in seconds. More than that means
+/// that it has been interrupted.
+const MAX_DELAY_ERROR: f64 = 0.1;
+/// The longest delay that is believed.
+const MAX_DELAY: Duration = Duration::from_secs(2);
 
 /// One chunk of stretched interleaved `f32` PCM tagged with its media timeline.
 struct AudioSegment {
@@ -30,10 +35,26 @@ struct AudioSegment {
     speed: f32,
 }
 
+/// Sound that has been given to the device, which plays it later.
+struct GivenOut {
+    /// When it starts to be heard, in seconds since the output was opened.
+    heard_at: f64,
+    secs: f64,
+    /// The media timestamps of its start and its end.
+    from: f64,
+    until: f64,
+}
+
 struct SampleQueue {
     segments: VecDeque<AudioSegment>,
     buffered_frames: usize,
+    /// The media timestamp of what comes next.
     media_pos_secs: f64,
+    /// What isn't heard yet, or not for long.
+    given_out: VecDeque<GivenOut>,
+    /// When the device has played everything it was given, in seconds since the output was
+    /// opened.
+    device_end: f64,
     seek_gen: u64,
     /// Once there is no more sound: the speed that the clock goes on at, and the media
     /// seconds per output frame.
@@ -51,6 +72,7 @@ pub struct OutputState {
     stream_failed: AtomicBool,
     fallback_active: AtomicBool,
     callbacks_seen: AtomicU64,
+    opened: Instant,
 }
 
 impl OutputState {
@@ -60,6 +82,8 @@ impl OutputState {
                 segments: VecDeque::new(),
                 buffered_frames: 0,
                 media_pos_secs: start_secs.max(0.0),
+                given_out: VecDeque::new(),
+                device_end: 0.0,
                 seek_gen: 0,
                 after_end: None,
             }),
@@ -71,6 +95,7 @@ impl OutputState {
             stream_failed: AtomicBool::new(false),
             fallback_active: AtomicBool::new(false),
             callbacks_seen: AtomicU64::new(0),
+            opened: Instant::now(),
         }
     }
 
@@ -113,6 +138,7 @@ impl OutputState {
         queue.segments.clear();
         queue.buffered_frames = 0;
         queue.media_pos_secs = target_secs.max(0.0);
+        queue.given_out.clear();
         queue.after_end = None;
     }
 
@@ -123,11 +149,19 @@ impl OutputState {
             .buffered_frames
     }
 
+    /// The media timestamp of what is heard now.
     pub fn media_pos_secs(&self) -> f64 {
-        self.queue
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .media_pos_secs
+        let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.opened.elapsed().as_secs_f64();
+        let heard = queue.given_out.iter().rfind(|part| part.heard_at <= now);
+        match (heard, queue.given_out.front()) {
+            (Some(part), _) => {
+                let share = ((now - part.heard_at) / part.secs).clamp(0.0, 1.0);
+                part.from + (part.until - part.from) * share
+            }
+            (None, Some(first)) => first.from,
+            (None, None) => queue.media_pos_secs,
+        }
     }
 
     pub fn active_speed(&self) -> f32 {
@@ -159,15 +193,16 @@ impl OutputState {
         self.muted.load(Ordering::Acquire)
     }
 
-    pub fn set_volume(&self, linear: f32) {
-        let clamped = if linear.is_finite() {
-            linear.clamp(0.0, 1.5)
-        } else {
-            1.0
-        };
-        self.volume_bits.store(clamped.to_bits(), Ordering::Release);
+    /// Sets the volume, from 0 to 150 %. Each step sounds about as large as the next: half
+    /// the percentage is an eighth of the amplitude, as in mpv.
+    pub fn set_volume_percent(&self, percent: f64) {
+        let percent = if percent.is_finite() { percent } else { 100.0 };
+        let amplitude = (percent.clamp(0.0, 150.0) / 100.0).powi(3) as f32;
+        self.volume_bits
+            .store(amplitude.to_bits(), Ordering::Release);
     }
 
+    /// What the samples are multiplied by.
     pub fn volume(&self) -> f32 {
         f32::from_bits(self.volume_bits.load(Ordering::Acquire))
     }
@@ -180,17 +215,59 @@ impl OutputState {
         self.stopped.load(Ordering::Acquire)
     }
 
+    /// The same as [`fill_output`](Self::fill_output), for a device that plays it only
+    /// after `delay`.
+    fn fill_delayed(&self, out: &mut [f32], channels: usize, sample_rate: u32, delay: Duration) {
+        let now = self.opened.elapsed().as_secs_f64();
+        let secs_per_frame = 1.0 / f64::from(sample_rate.max(1));
+        let secs = (out.len() / channels.max(1)) as f64 * secs_per_frame;
+        let from = {
+            let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            while queue.given_out.get(1).is_some_and(|p| p.heard_at <= now) {
+                queue.given_out.pop_front();
+            }
+            let from = queue.segments.front();
+            let from = from.map(|s| s.start_secs + (s.offset / channels) as f64 * s.secs_per_frame);
+            (from.unwrap_or(queue.media_pos_secs), queue.seek_gen)
+        };
+        let frames = self.fill_output(out, channels);
+
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        // It follows what the device was given before. What it says about its delay is not
+        // exact, so it is followed slowly.
+        let said = now + delay.as_secs_f64();
+        let expected = queue.device_end;
+        let heard_at = if (said - expected).abs() > MAX_DELAY_ERROR {
+            said
+        } else {
+            expected + (said - expected) * 0.05
+        };
+        queue.device_end = heard_at + secs;
+        let (from, seek_gen) = from;
+        if frames > 0 && queue.seek_gen == seek_gen {
+            let until = queue.media_pos_secs;
+            queue.given_out.push_back(GivenOut {
+                heard_at,
+                secs: frames as f64 * secs_per_frame,
+                from,
+                until,
+            });
+        }
+    }
+
     /// Fills `out` with interleaved `f32` audio and advances the media clock
-    /// only for decoded frames actually consumed, or after the end of the sound.
-    pub fn fill_output(&self, out: &mut [f32], channels: usize) {
+    /// only for decoded frames actually consumed, or after the end of the sound. Returns
+    /// for how many frames that was.
+    pub fn fill_output(&self, out: &mut [f32], channels: usize) -> usize {
         self.callbacks_seen.fetch_add(1, Ordering::Relaxed);
         if self.is_paused() || self.is_stopped() {
             out.fill(0.0);
-            return;
+            return 0;
         }
         let channels = channels.max(1);
         let gain = if self.is_muted() { 0.0 } else { self.volume() };
         let mut written = 0;
+        let mut frames_advanced = 0;
 
         {
             let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -220,6 +297,7 @@ impl OutputState {
                 seg.offset += take;
                 written += take;
                 let frames_taken = take / channels;
+                frames_advanced += frames_taken;
                 let frames_consumed = seg.offset / channels;
                 let next_pos = seg.start_secs + frames_consumed as f64 * seg.secs_per_frame;
                 let seg_speed = seg.speed;
@@ -236,6 +314,7 @@ impl OutputState {
                 (queue.segments.is_empty(), queue.after_end)
             {
                 let frames = (out.len() - written) / channels;
+                frames_advanced += frames;
                 queue.media_pos_secs += frames as f64 * secs_per_frame;
                 self.active_speed_bits
                     .store(speed.to_bits(), Ordering::Release);
@@ -245,6 +324,7 @@ impl OutputState {
         if written < out.len() {
             out[written..].fill(0.0);
         }
+        frames_advanced
     }
 }
 
@@ -375,6 +455,9 @@ fn run_watchdog(state: Arc<OutputState>, stop_rx: Receiver<()>, sample_rate: u32
         };
         if stalled {
             state.fallback_active.store(true, Ordering::Release);
+            let mut queue = state.queue.lock().unwrap_or_else(|e| e.into_inner());
+            queue.given_out.clear();
+            drop(queue);
             run_null_sink(state, sample_rate, channels);
             return;
         }
@@ -477,6 +560,7 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let channels = config.channels as usize;
+    let sample_rate = config.sample_rate.0;
     let mut scratch = Vec::<f32>::new();
     let error_state = Arc::clone(&state);
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -485,7 +569,7 @@ where
     device
         .build_output_stream(
             config,
-            move |data: &mut [T], _| {
+            move |data: &mut [T], info| {
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 if !alsa_silenced {
                     alsa_silenced = true;
@@ -498,7 +582,12 @@ where
                 if scratch.len() != data.len() {
                     scratch.resize(data.len(), 0.0);
                 }
-                state.fill_output(&mut scratch, channels);
+                let time = info.timestamp();
+                let delay = time
+                    .playback
+                    .duration_since(&time.callback)
+                    .unwrap_or_default();
+                state.fill_delayed(&mut scratch, channels, sample_rate, delay.min(MAX_DELAY));
                 for (dst, &src) in data.iter_mut().zip(&scratch) {
                     *dst = T::from_sample(src);
                 }
@@ -617,7 +706,9 @@ mod tests {
         assert_eq!(state.media_pos_secs(), 0.0);
 
         state.set_paused(false);
-        state.set_volume(1.5);
+        state
+            .volume_bits
+            .store(1.5_f32.to_bits(), Ordering::Release);
         state.fill_output(&mut buf, 2);
         // Frame 0: 0.5 * 1.5 = 0.75 (linear); Frame 1: 1.0 * 1.5 soft-limited < 1.0.
         assert_eq!(buf[0], 0.75);
@@ -661,6 +752,37 @@ mod tests {
         state.fill_output(&mut tiny, 2);
         assert_eq!(tiny, [0.0]);
         assert_eq!(state.buffered_frames(), 1);
+    }
+
+    #[test]
+    fn test_volume_steps() {
+        let state = OutputState::new(0.0);
+        for (percent, amplitude) in [(100.0, 1.0), (50.0, 0.125), (0.0, 0.0), (500.0, 3.375)] {
+            state.set_volume_percent(percent);
+            assert_eq!(state.volume(), amplitude);
+        }
+    }
+
+    #[test]
+    fn test_position_of_a_device_that_plays_later() {
+        const RATE: u32 = 1000;
+        let state = OutputState::new(5.0);
+        state.set_paused(false);
+        state.push_segment(vec![0.5; 100], 5.0, 0.001, 1.0, 1, 0);
+        let mut buf = [0.0; 50];
+        let delay = Duration::from_millis(60);
+        state.fill_delayed(&mut buf, 1, RATE, delay);
+        state.fill_delayed(&mut buf, 1, RATE, delay + Duration::from_millis(50));
+        // Nothing is heard yet, then it all is.
+        assert_eq!(state.media_pos_secs(), 5.0);
+        thread::sleep(Duration::from_millis(110));
+        let at = state.media_pos_secs();
+        assert!((5.03..=5.1).contains(&at), "{at}");
+        thread::sleep(Duration::from_millis(100));
+        assert!((state.media_pos_secs() - 5.1).abs() < 1e-9);
+        // A jump counts at once.
+        state.clear_and_seek(1.0, 1);
+        assert_eq!(state.media_pos_secs(), 1.0);
     }
 
     #[test]

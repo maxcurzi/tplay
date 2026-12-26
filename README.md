@@ -65,7 +65,7 @@ View images, videos (files or YouTube links), webcam, etc directly in the termin
 # Features
 This crate is still in early development, but it already has a lot of features. Here's a list of what it can or can't do:
 - [x] Converts and shows any media to ASCII art in the terminal
-- [x] Supports images/gifs/videos/webcam, music, **YouTube** links, and **streaming protocols** (RTSP, RTMP, SRT, UDP, TCP, RTP, MMS, HLS; these need [`--features ffmpeg`](#feature-flags))
+- [x] Supports images/gifs/videos/webcam, music, **YouTube** links, and **streaming protocols** (RTSP, RTMP, SRT, UDP, TCP, RTP, MMS, HLS; these [need FFmpeg](docs/ffmpeg.md))
 - [x] Any resolution, aspect ratio, and framerate
 - [x] Use any character set as supported by your terminal
 - [x] Color blocks with up to six pixels per character ([picture modes](#picture-modes))
@@ -105,11 +105,10 @@ Being a Rust crate, you will need to have Rust 1.88 or later installed on your s
 The default build is **pure Rust** for media decoding (no FFmpeg, `libmpv`, `rodio`, or `clang` required):
 - Containers: MP4/MOV/fMP4 (including chunked YouTube DASH streams), Matroska/WebM, OGG, FLAC, MP3, WAV, AIFF, CAF, ADTS/AAC
 - Video codecs: H.264, H.265/HEVC, VP9, AV1, MJPEG (plus Linux `/dev/video*` V4L2 webcams)
-  - Only with `--features ffmpeg`: 4:2:2, 4:4:4 and lossless H.264, and 4:2:2 H.265
-- Audio codecs: AAC, ALAC, FLAC, MP1/MP2/MP3, Opus, Vorbis, PCM, ADPCM
+- Audio codecs: AAC (also HE-AAC and surround), ALAC, FLAC, MP1/MP2/MP3, Opus, Vorbis, PCM, ADPCM
 - Text subtitles: SRT, WebVTT, ASS/SSA, MP4 `tx3g`
 - Optional dependency for YouTube playback support: [yt-dlp](https://github.com/yt-dlp/yt-dlp/wiki/installation). Keep it up to date: YouTube changes often, and an old version stops working
-- Optional `--features ffmpeg` backend for RTSP/RTMP/SRT/UDP/TCP/RTP/MMS/HLS streams, AC-3/DTS/TrueHD, and legacy codecs/containers: requires [FFmpeg](https://ffmpeg.org/download.html) development libraries (tested with FFmpeg 6.1, 7.1, 8.x on Linux and 9.x on macOS/Windows)
+- For everything else, such as AVI, MPEG-TS, AC-3, DTS, or RTSP and HLS streams, build it with FFmpeg: see [Playing more formats with FFmpeg](docs/ffmpeg.md)
 
 On Linux, install `libasound2-dev` and `libssl-dev` (plus `pkg-config`). On macOS and Windows, `cargo install tplay` needs only Rust!
 
@@ -121,7 +120,7 @@ sudo apt install curl
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
-Then install `tplay`'s prerequisite dependencies (add `ffmpeg libavfilter-dev libavdevice-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev clang` only if building with `--features ffmpeg`):
+Then install `tplay`'s prerequisite dependencies:
 
 ```bash
 sudo apt install libssl-dev libasound2-dev pkg-config
@@ -144,14 +143,6 @@ brew install yt-dlp   # optional, for YouTube
 cargo install tplay
 ```
 
-If you want the optional `--features ffmpeg` backend (for RTSP/RTMP/SRT/HLS/legacy formats):
-
-```bash
-brew install pkg-config cmake ffmpeg
-export PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig:$(brew --prefix)/share/pkgconfig:$(brew --prefix ffmpeg)/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
-cargo install tplay --features ffmpeg
-```
-
 ## Prerequisites installation on Windows
 To just use `tplay`, download the standalone ready-made [tplay-windows-x64.zip](#windows) instead.
 
@@ -160,18 +151,6 @@ To build from source with the default pure-Rust backend, install [Rust](https://
 ```powershell
 cargo install tplay
 ```
-
-Only if you want the optional `--features ffmpeg` backend, install [MSYS2](https://www.msys2.org), open **MSYS2 UCRT64**, and run:
-
-```bash
-pacman -Syu
-pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,rust,clang,pkgconf,ffmpeg,yt-dlp}
-export LIBCLANG_PATH="$(cygpath -m /ucrt64/bin)"
-export BINDGEN_EXTRA_CLANG_ARGS="-D__IMMINTRIN_H -D__X86INTRIN_H"
-cargo install tplay --features ffmpeg
-```
-
-(When building with `--features ffmpeg` in MSYS2, add `C:\msys64\ucrt64\bin` to your Windows `Path` so the FFmpeg DLLs are found at runtime.)
 
 Using WSL with the [Linux instructions](#prerequisites-installation-on-ubuntu-linux) works as well.
 
@@ -244,9 +223,12 @@ cargo run --release -- <media> [options]
 
 ## Feature flags
 - `cli` (on by default): builds the `tplay` command; programs using `tplay` as a library can leave it out with `default-features = false` (see [Use as a library](#use-as-a-library)).
-- `ffmpeg` (off by default): adds an optional FFmpeg fallback backend for RTSP/RTMP/SRT/HLS/DASH manifests, AC-3/DTS/TrueHD, and legacy video/container formats.
+- `ffmpeg` (off by default): plays with FFmpeg what `tplay` can't play by itself: see [Playing more formats with FFmpeg](docs/ffmpeg.md).
 
 By default, media decoding, audio playback, pitch-preserving speed control, and text subtitle decoding are pure Rust (no `ffmpeg`, `libmpv`, `rodio`, or `ffprobe` needed).
+
+## FFmpeg
+`tplay` plays the common formats by itself. When it says that something needs FFmpeg (AVI, MPEG-TS, AC-3, DTS, HLS and more), install it again with the `ffmpeg` feature: [Playing more formats with FFmpeg](docs/ffmpeg.md) says how.
 
 # Usage
 `tplay <media> [options]`
@@ -307,7 +289,7 @@ tplay https://www.youtube.com/watch?v=FtutLA63Cp8 --char-map "🌑🌒🌓🌔�
 # Example: webcam on Linux (YMMV on other OSes)
 tplay /dev/video0
 
-# The streams below need a tplay built with --features ffmpeg.
+# The streams below need tplay with FFmpeg (see docs/ffmpeg.md).
 # Example: RTSP stream (e.g. IP camera)
 tplay rtsp://192.168.1.100:554/live
 

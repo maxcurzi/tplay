@@ -2,10 +2,10 @@
 //! [`VideoCodecDecoder`] + [`FrameConverter`] with full parity with the
 //! Step 1 FFmpeg video decoder.
 
-use crate::MediaError;
 use crate::container::{DemuxPacket, PacketStream, SubtitleSink, VideoDemuxer};
 use crate::convert::{DecodedPicture, FrameConverter};
 use crate::video_codec::{self, VideoCodecDecoder};
+use crate::{ContainerKind, MediaError, MediaInput, MkvDemuxer, Mp4Demuxer, sniff_container};
 use image::DynamicImage;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -142,9 +142,8 @@ impl PureVideoDecoder {
             }
         }
         if self.ready.is_empty() {
-            return Err(first_error.unwrap_or_else(|| {
-                MediaError::Decode("there is no picture in this video".into())
-            }));
+            return Err(first_error
+                .unwrap_or_else(|| MediaError::Open("there is no picture in this video".into())));
         }
         Ok(())
     }
@@ -448,10 +447,46 @@ fn worth_decoding_on(
     until_first.as_secs_f64() + since_first.as_secs_f64() / share <= budget.as_secs_f64()
 }
 
+/// What there is in a file or a stream: see [`probe_video`].
+pub enum ProbedMedia {
+    Video {
+        demuxer: Box<dyn VideoDemuxer>,
+        /// There is also sound: [`probe_audio`](crate::probe_audio) opens it, in an input
+        /// of its own.
+        has_audio: bool,
+    },
+    /// Only sound, or something unknown. If the input isn't returned, it has to be opened
+    /// again.
+    NoVideo(Option<MediaInput>),
+}
+
+/// Looks for a video in a file or a stream.
+pub fn probe_video(input: MediaInput) -> Result<ProbedMedia, MediaError> {
+    let (input, head) = input.sniff()?;
+    let (demuxer, has_audio): (Option<Box<dyn VideoDemuxer>>, bool) = match sniff_container(&head) {
+        ContainerKind::Mkv => {
+            let probe = MkvDemuxer::probe(input)?;
+            (probe.demuxer.map(|d| Box::new(d) as _), probe.has_audio)
+        }
+        ContainerKind::Mp4 => {
+            let probe = Mp4Demuxer::probe(input)?;
+            (probe.demuxer.map(|d| Box::new(d) as _), probe.has_audio)
+        }
+        ContainerKind::Unsupported(what) => return Err(MediaError::Unsupported(what)),
+        ContainerKind::Sound | ContainerKind::Unknown => {
+            return Ok(ProbedMedia::NoVideo(Some(input)));
+        }
+    };
+    Ok(match demuxer {
+        Some(demuxer) => ProbedMedia::Video { demuxer, has_audio },
+        None => ProbedMedia::NoVideo(None),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MediaInput, MkvDemuxer, Mp4Demuxer};
+    use crate::audio::reader::{Item, SoundReader};
 
     /// What FFmpeg makes of a test picture with these options.
     fn make(suffix: &str, source: &str, options: &[&str]) -> tempfile::NamedTempFile {
@@ -466,26 +501,31 @@ mod tests {
         file
     }
 
-    /// Opens it, also with the start of the first sound track.
-    fn open_file(path: &str) -> Result<(PureVideoDecoder, Arc<Cues>, Option<f64>), MediaError> {
+    fn open_file(path: &str) -> Result<(PureVideoDecoder, Arc<Cues>), MediaError> {
         let (input, _) = MediaInput::open_path(path, Arc::new(|| false)).unwrap();
-        let demuxer: Box<dyn VideoDemuxer>;
-        let sound;
-        if path.ends_with(".mkv") {
-            let probe = MkvDemuxer::probe(input)?;
-            (demuxer, sound) = (Box::new(probe.demuxer.unwrap()), probe.sound_start_secs);
-        } else {
-            let probe = Mp4Demuxer::probe(input)?;
-            (demuxer, sound) = (Box::new(probe.demuxer.unwrap()), probe.sound_start_secs);
-        }
+        let ProbedMedia::Video { demuxer, .. } = probe_video(input)? else {
+            panic!("no video in {path}");
+        };
         let cues = Arc::new(Cues::default());
         let decoder = PureVideoDecoder::new(demuxer, false, Some(cues.clone()))?;
-        Ok((decoder, cues, sound.values().next().copied()))
+        Ok((decoder, cues))
+    }
+
+    /// When the sound starts, in the time of the viewer.
+    fn start_of_sound(path: &str) -> f64 {
+        let (input, _) = MediaInput::open_path(path, Arc::new(|| false)).unwrap();
+        let mut sound = SoundReader::open(input, None).unwrap();
+        let start = sound.open_a_track(false).unwrap().start_secs.unwrap();
+        loop {
+            if let Item::Sound(_, pts_secs) = sound.next().unwrap() {
+                return pts_secs.unwrap() - start;
+            }
+        }
     }
 
     fn open(suffix: &str, source: &str, options: &[&str]) -> Result<PureVideoDecoder, MediaError> {
         let file = make(suffix, source, options);
-        open_file(file.path().to_str().unwrap()).map(|(decoder, ..)| decoder)
+        open_file(file.path().to_str().unwrap()).map(|(decoder, _)| decoder)
     }
 
     /// Notes when subtitles start.
@@ -519,8 +559,7 @@ mod tests {
             &["-c:v", "libx264", "-g", "10", "-output_ts_offset", "5"],
         ];
         let file = make(".mkv", "testsrc2=s=64x64:r=10:d=3", &options.concat());
-        let (decoder, cues, _) = open_file(file.path().to_str().unwrap()).unwrap();
-        (decoder, cues)
+        open_file(file.path().to_str().unwrap()).unwrap()
     }
 
     #[test]
@@ -553,26 +592,27 @@ mod tests {
             // `-itsoffset` is for the sound, which comes second.
             let options = [&["-itsoffset", delay], &sound[..], &codecs, options].concat();
             let file = make(suffix, "testsrc2=s=64x64:r=10:d=2", &options);
-            let (mut decoder, _, sound) = open_file(file.path().to_str().unwrap()).unwrap();
+            let path = file.path().to_str().unwrap();
+            let (mut decoder, _) = open_file(path).unwrap();
             assert!(decoder.next_frame().is_some());
             (
                 decoder.position_secs(),
-                sound.unwrap(),
+                start_of_sound(path),
                 decoder.duration_secs(),
             )
         };
         // All of it is later in the file than 0.
         let (first, sound_start, _) = open(".mkv", "0", &["-output_ts_offset", "3.5"]);
         assert!(
-            close(first, 0.0) && close(sound_start, 3.5),
+            close(first, 0.0) && close(sound_start, 0.0),
             "{first} {sound_start}"
         );
 
         // The sound comes a second later, or the pictures do. Only an edit list
-        // says so in an MP4, and its sound is known to start at 0 without that.
+        // says so in an MP4.
         let (first, sound_start, _) = open(".mp4", "1", &[]);
         assert!(
-            close(first, 0.0) && close(sound_start, -1.0),
+            close(first, 0.0) && close(sound_start, 1.0),
             "{first} {sound_start}"
         );
         let later = ["-vf", "setpts=PTS+1/TB"];
@@ -585,7 +625,7 @@ mod tests {
         // An edit list can also leave out the first second of the sound.
         let (first, sound_start, _) = open(".mp4", "-1", &[]);
         assert!(
-            close(first, 0.0) && close(sound_start, 1.0),
+            close(first, 0.0) && close(sound_start, -1.0),
             "{first} {sound_start}"
         );
         let (first, sound_start, _) = open(".mkv", "-1", &[]);
@@ -638,7 +678,7 @@ mod tests {
         let options = ["-i", srt.path().to_str().unwrap(), "-c:s", "mov_text"];
         let options = [&options[..], &["-c:v", "libx264", "-g", "10"]].concat();
         let file = make(".mp4", "testsrc2=s=64x64:r=10:d=6", &options);
-        let (mut decoder, cues, _) = open_file(file.path().to_str().unwrap()).unwrap();
+        let (mut decoder, cues) = open_file(file.path().to_str().unwrap()).unwrap();
         cues.clear();
         assert!(decoder.seek_to_seconds_abs(4.0) && decoder.next_frame().is_some());
         let starts = cues.0.lock().unwrap().clone();

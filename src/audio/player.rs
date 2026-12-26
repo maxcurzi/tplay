@@ -2,6 +2,7 @@
 //! [`AudioPlayerControls`] trait.
 #[cfg(feature = "ffmpeg")]
 use crate::audio::ffmpeg_player::FfmpegAudioPlayer;
+#[cfg(feature = "ffmpeg")]
 use crate::pipeline::piped::PipedReader;
 #[cfg(feature = "ffmpeg")]
 use crate::subtitle::SubtitleStore;
@@ -12,18 +13,20 @@ use std::sync::Mutex;
 use std::time::Duration;
 #[cfg(feature = "ffmpeg")]
 use tplay_media::audio::AudioTap;
-use tplay_media::audio::{PureAudioPlayer, PureAudioSource};
+use tplay_media::audio::{OpenedAudio, PureAudioPlayer};
 use tplay_media::io::StopFn;
 
 /// Where [`AudioPlayer`] reads audio from.
 pub(crate) enum AudioSource {
-    /// Reuse an already-opened pure-Rust `tplay-media` demuxer (single-open music).
-    PureOpened(PureAudioSource),
-    /// Open a local file or URL (separate audio stream, or video file with audio).
+    /// Sound that `tplay-media` can play.
+    Pure(Box<OpenedAudio>),
+    /// A local file or URL, for FFmpeg.
+    #[cfg(feature = "ffmpeg")]
     Path(String),
-    /// Read from a pipe while data is still arriving.
+    /// What comes through a pipe, for FFmpeg.
+    #[cfg(feature = "ffmpeg")]
     Piped(PipedReader),
-    /// Reuse an already-opened FFmpeg demuxer (opt-in `--features ffmpeg`).
+    /// Reuse an already-opened FFmpeg demuxer.
     #[cfg(feature = "ffmpeg")]
     FfmpegOpened {
         input: ffmpeg_next::format::context::Input,
@@ -74,45 +77,11 @@ impl AudioPlayer {
     ) -> Result<Self, MyError> {
         let stop = cancel_to_stop(cancel);
         let backend = match source {
-            #[cfg(feature = "ffmpeg")]
-            s @ AudioSource::FfmpegOpened { .. } => {
-                AudioBackend::Ffmpeg(FfmpegAudioPlayer::new(s, start_at, cancel)?)
-            }
-            AudioSource::PureOpened(src) => {
-                AudioBackend::Pure(PureAudioPlayer::new(src, start_at, stop)?)
-            }
-            #[cfg(not(feature = "ffmpeg"))]
-            AudioSource::Path(path) => AudioBackend::Pure(PureAudioPlayer::new(
-                PureAudioSource::Path(path),
-                start_at,
-                stop,
-            )?),
-            #[cfg(not(feature = "ffmpeg"))]
-            AudioSource::Piped(reader) => AudioBackend::Pure(PureAudioPlayer::new(
-                PureAudioSource::Pipe(Box::new(reader)),
-                start_at,
-                stop,
-            )?),
-            #[cfg(feature = "ffmpeg")]
-            AudioSource::Path(path) => {
-                match PureAudioPlayer::new(PureAudioSource::Path(path.clone()), start_at, stop) {
-                    Ok(pure) => AudioBackend::Pure(pure),
-                    Err(_) if cancel.is_cancelled() => {
-                        return Err(MyError::Audio("stopped".to_string()));
-                    }
-                    Err(_) => AudioBackend::Ffmpeg(FfmpegAudioPlayer::new(
-                        AudioSource::Path(path),
-                        start_at,
-                        cancel,
-                    )?),
-                }
+            AudioSource::Pure(sound) => {
+                AudioBackend::Pure(PureAudioPlayer::new(*sound, start_at, stop)?)
             }
             #[cfg(feature = "ffmpeg")]
-            AudioSource::Piped(reader) => AudioBackend::Ffmpeg(FfmpegAudioPlayer::new(
-                AudioSource::Piped(reader),
-                start_at,
-                cancel,
-            )?),
+            source => AudioBackend::Ffmpeg(FfmpegAudioPlayer::new(source, start_at, cancel)?),
         };
         Ok(Self {
             player: AudioPlayerInner {

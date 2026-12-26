@@ -2,15 +2,18 @@
 //!
 //! Designed for local files, HTTP byte-range streams, and growing pipes (never
 //! calls `SeekFrom::End`). Supports `Cues`-based keyframe seeking, Xiph/EBML/
-//! fixed lacing, video codec private data, audio track detection, and embedded
-//! text subtitles (`S_TEXT/UTF8`, `S_TEXT/ASS`, `S_TEXT/SSA`, `S_TEXT/WEBVTT`).
+//! fixed lacing, video codec private data, sound tracks, and embedded text
+//! subtitles (`S_TEXT/UTF8`, `S_TEXT/ASS`, `S_TEXT/SSA`, WebVTT).
 
 use crate::container::{
-    ColorInfo, DemuxPacket, PacketStream, SubtitleFormat, SubtitleTrackInfo, VideoCodec,
-    VideoDemuxer, VideoTrackInfo,
+    ColorInfo, DemuxPacket, PacketStream, SoundDemuxer, SoundTrackInfo, SubtitleFormat,
+    SubtitleTrackInfo, VideoCodec, VideoDemuxer, VideoTrackInfo,
 };
 use crate::io::MediaInput;
-use crate::{ERROR_OPENING_VIDEO, MediaError};
+use crate::names::video_codec_name;
+use crate::sound_params;
+use crate::{ERROR_OPENING_VIDEO, MediaError, Unsupported};
+use flate2::read::ZlibDecoder;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
 
@@ -29,14 +32,20 @@ const ID_TRACKS: u32 = 0x1654_AE6B;
 const ID_TRACK_ENTRY: u32 = 0xAE;
 const ID_TRACK_NUMBER: u32 = 0xD7;
 const ID_TRACK_TYPE: u32 = 0x83;
+const ID_FLAG_DEFAULT: u32 = 0x88;
 const ID_CODEC_ID: u32 = 0x86;
 const ID_CODEC_PRIVATE: u32 = 0x63A2;
+const ID_CODEC_DELAY: u32 = 0x56AA;
 const ID_DEFAULT_DURATION: u32 = 0x23E3_83;
 const ID_LANGUAGE: u32 = 0x22B5_9C;
 const ID_LANGUAGE_BCP47: u32 = 0x22B5_9D;
 const ID_VIDEO: u32 = 0xE0;
 const ID_PIXEL_WIDTH: u32 = 0xB0;
 const ID_PIXEL_HEIGHT: u32 = 0xBA;
+const ID_AUDIO: u32 = 0xE1;
+const ID_SAMPLING_FREQUENCY: u32 = 0xB5;
+const ID_CHANNELS: u32 = 0x9F;
+const ID_BIT_DEPTH: u32 = 0x6264;
 const ID_COLOUR: u32 = 0x55B0;
 const ID_MATRIX_COEFFICIENTS: u32 = 0x55B1;
 const ID_RANGE: u32 = 0x55B9;
@@ -44,8 +53,14 @@ const ID_CONTENT_ENCODINGS: u32 = 0x6D80;
 const ID_CONTENT_ENCODING: u32 = 0x6240;
 const ID_CONTENT_ENCODING_SCOPE: u32 = 0x5032;
 const ID_CONTENT_COMPRESSION: u32 = 0x5034;
+const ID_CONTENT_ENCRYPTION: u32 = 0x5035;
 const ID_CONTENT_COMP_ALGO: u32 = 0x4254;
 const ID_CONTENT_COMP_SETTINGS: u32 = 0x4255;
+const ID_ATTACHMENTS: u32 = 0x1941_A469;
+const ID_ATTACHED_FILE: u32 = 0x61A7;
+const ID_FILE_MEDIA_TYPE: u32 = 0x4660;
+const ID_FILE_NAME: u32 = 0x466E;
+const ID_FILE_DATA: u32 = 0x465C;
 const ID_CUES: u32 = 0x1C53_BB6B;
 const ID_CUE_POINT: u32 = 0xBB;
 const ID_CUE_TIME: u32 = 0xB3;
@@ -65,23 +80,56 @@ const TRACK_TYPE_AUDIO: u64 = 2;
 const TRACK_TYPE_SUBTITLE: u64 = 0x11;
 
 const MAX_HEADER_ELEMENT_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_SMALL_ELEMENT_BYTES: u64 = 64 * 1024;
 const MAX_BLOCK_BYTES: u64 = 64 * 1024 * 1024;
+/// Track number, relative timestamp and flags, at most.
+const BLOCK_HEADER_BYTES: u64 = 8 + 3;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct MkvTrack {
     number: u64,
     track_type: u64,
+    is_default: bool,
     codec_id: String,
     codec_private: Vec<u8>,
+    /// What the decoder needs to get going, in nanoseconds: the times of the track are
+    /// later than its pictures or sound by this.
+    codec_delay_ns: u64,
     default_duration_ns: Option<u64>,
     language: Option<String>,
     pixel_width: u32,
     pixel_height: u32,
     color: ColorInfo,
-    /// Whether its frames are stored as they are, or only without `stripped`.
-    readable: bool,
-    stripped: Vec<u8>,
+    sampling_frequency: f64,
+    channels: u64,
+    bit_depth: u64,
+    /// How its frames are stored, if they can be read.
+    packing: Option<Packing>,
+}
+
+/// What has been done to the frames of a track to save space.
+#[derive(Debug, Clone, Default)]
+enum Packing {
+    #[default]
+    None,
+    /// They all begin with this, which is left out.
+    Stripped(Vec<u8>),
+    Zlib,
+}
+
+impl Packing {
+    fn unpack(&self, mut frame: Vec<u8>) -> Option<Vec<u8>> {
+        match self {
+            Packing::None => {}
+            Packing::Stripped(start) => drop(frame.splice(..0, start.iter().copied())),
+            Packing::Zlib => {
+                let mut unpacked = Vec::new();
+                let mut decoder = ZlibDecoder::new(&frame[..]).take(MAX_BLOCK_BYTES);
+                decoder.read_to_end(&mut unpacked).ok()?;
+                frame = unpacked;
+            }
+        }
+        Some(frame)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -93,29 +141,171 @@ struct CueEntry {
 
 /// Container probe summary for MKV/WebM files.
 pub struct MkvProbe {
-    pub has_video: bool,
+    /// It also has sound.
     pub has_audio: bool,
-    /// For each sound track, by its number, the time in the file that is 0 for the
-    /// viewer: see [`VideoTrackInfo::start_secs`].
-    pub sound_start_secs: HashMap<u32, f64>,
+    /// Reads the video, if there is one.
     pub demuxer: Option<MkvDemuxer>,
 }
 
-/// Pure-Rust Matroska / WebM demuxer.
+/// Pure-Rust Matroska / WebM demuxer for a video and its subtitles.
 pub struct MkvDemuxer {
+    file: MkvFile,
+    video_info: VideoTrackInfo,
+}
+
+impl MkvDemuxer {
+    /// Opens an MKV/WebM container and classifies its tracks.
+    pub fn probe(reader: MediaInput) -> Result<MkvProbe, MediaError> {
+        let (mut file, tracks) = MkvFile::open(reader)?;
+        let of_kind = |kind| tracks.iter().filter(move |t| t.track_type == kind);
+        let has_audio = of_kind(TRACK_TYPE_AUDIO).next().is_some();
+        let video = of_kind(TRACK_TYPE_VIDEO).find_map(|t| {
+            let codec = map_video_codec(&t.codec_id).filter(|_| t.packing.is_some())?;
+            Some((t, codec))
+        });
+        let mut demuxer = None;
+        if let Some((track, codec)) = video {
+            file.play(track, PacketStream::Video)?;
+            let video_info = VideoTrackInfo {
+                track_id: track.number,
+                codec,
+                width: track.pixel_width,
+                height: track.pixel_height,
+                fps: (track.default_duration_ns).map_or(0.0, |ns| 1_000_000_000.0 / ns as f64),
+                duration_secs: file.duration_secs,
+                start_secs: file.start_secs,
+                color: track.color,
+                extra_data: track.codec_private.clone(),
+            };
+            demuxer = Some(MkvDemuxer { file, video_info });
+        } else if let Some(track) = of_kind(TRACK_TYPE_VIDEO).next() {
+            // For the codecs of AVI files, the private data tell which one it is.
+            let fourcc = (track.codec_id == "V_MS/VFW/FOURCC" || track.codec_id == "V_QUICKTIME")
+                .then(|| track.codec_private.get(16..20))
+                .flatten();
+            let name = fourcc.map(String::from_utf8_lossy);
+            let name = video_codec_name(&name.unwrap_or((&track.codec_id).into()));
+            return Err(MediaError::Unsupported(Unsupported::VideoCodec(name)));
+        }
+        Ok(MkvProbe { has_audio, demuxer })
+    }
+}
+
+impl VideoDemuxer for MkvDemuxer {
+    fn video_info(&self) -> &VideoTrackInfo {
+        &self.video_info
+    }
+
+    fn subtitle_tracks(&self) -> &[SubtitleTrackInfo] {
+        &self.file.subtitle_tracks
+    }
+
+    fn next_packet(&mut self) -> Result<Option<DemuxPacket>, MediaError> {
+        self.file.next_packet()
+    }
+
+    fn seek_keyframe(&mut self, target_abs_secs: f64) -> Result<bool, MediaError> {
+        self.file.seek_keyframe(target_abs_secs)
+    }
+
+    fn reset(&mut self) -> Result<(), MediaError> {
+        self.file.reset()
+    }
+}
+
+/// The same for a sound track.
+pub(crate) struct MkvSoundDemuxer {
+    file: MkvFile,
+    tracks: Vec<MkvTrack>,
+    sound_tracks: Vec<SoundTrackInfo>,
+}
+
+impl MkvSoundDemuxer {
+    pub(crate) fn open(reader: MediaInput) -> Result<Self, MediaError> {
+        let (file, mut tracks) = MkvFile::open(reader)?;
+        tracks.retain(|t| t.track_type == TRACK_TYPE_AUDIO);
+        let sound_tracks = (tracks.iter())
+            .map(|t| SoundTrackInfo {
+                track_id: t.number,
+                codec: t.codec_id.clone(),
+                is_default: t.is_default,
+                params: t.packing.as_ref().and_then(|_| {
+                    let (rate, channels) = (t.sampling_frequency, t.channels);
+                    sound_params::of_mkv(&t.codec_id, &t.codec_private, rate, channels, t.bit_depth)
+                }),
+            })
+            .collect();
+        Ok(Self {
+            file,
+            tracks,
+            sound_tracks,
+        })
+    }
+}
+
+impl SoundDemuxer for MkvSoundDemuxer {
+    fn sound_tracks(&self) -> &[SoundTrackInfo] {
+        &self.sound_tracks
+    }
+
+    fn subtitle_tracks(&self) -> &[SubtitleTrackInfo] {
+        &self.file.subtitle_tracks
+    }
+
+    fn play(&mut self, track_id: u64, with_subtitles: bool) -> Result<(), MediaError> {
+        if !with_subtitles {
+            self.file.subtitle_map.clear();
+        }
+        match self.tracks.iter().find(|t| t.number == track_id) {
+            Some(track) => self.file.play(track, PacketStream::Sound),
+            None => Err(MediaError::Audio("no such sound track".to_string())),
+        }
+    }
+
+    fn start_secs(&self) -> f64 {
+        self.file.start_secs
+    }
+
+    fn duration_secs(&self) -> Option<f64> {
+        self.file.duration_secs
+    }
+
+    fn pictures(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.file.pictures)
+    }
+
+    fn next_packet(&mut self) -> Result<Option<DemuxPacket>, MediaError> {
+        self.file.next_packet()
+    }
+
+    fn seek(&mut self, target_abs_secs: f64) -> Result<bool, MediaError> {
+        self.file.seek_keyframe(target_abs_secs)
+    }
+}
+
+/// Reads the packets of one track, and of the subtitles.
+struct MkvFile {
     reader: MediaInput,
     pos: u64,
     segment_end: Option<u64>,
     first_cluster_pos: u64,
+    /// Where the first cluster ends, if known, while the reader is at its start.
+    in_first_cluster: Option<Option<u64>>,
     /// The time of the first cluster.
     first_cluster_ticks: Option<u64>,
+    /// The same in seconds: this is when the picture or the sound starts.
+    start_secs: f64,
+    duration_secs: Option<f64>,
     timestamp_scale_ns: u64,
-    video_default_duration_ns: Option<u64>,
-    video_info: VideoTrackInfo,
+    /// The track that is played, and what its packets are.
+    track_id: u64,
+    stream: PacketStream,
+    codec_delay_secs: f64,
+    default_duration_secs: Option<f64>,
     subtitle_tracks: Vec<SubtitleTrackInfo>,
     subtitle_map: HashMap<u64, (usize, SubtitleFormat)>,
-    /// What every frame of a track begins with, left out to save space.
-    stripped: HashMap<u64, Vec<u8>>,
+    packing: HashMap<u64, Packing>,
+    pictures: Vec<Vec<u8>>,
     cues: Vec<CueEntry>,
     cluster_end: Option<u64>,
     cluster_ts_ticks: u64,
@@ -123,9 +313,10 @@ pub struct MkvDemuxer {
     eof: bool,
 }
 
-impl MkvDemuxer {
-    /// Opens an MKV/WebM container and classifies its tracks.
-    pub fn probe(mut reader: MediaInput) -> Result<MkvProbe, MediaError> {
+impl MkvFile {
+    /// Reads what comes before the first cluster. A track has to be chosen before the
+    /// first packet: see [`play`](Self::play).
+    fn open(mut reader: MediaInput) -> Result<(Self, Vec<MkvTrack>), MediaError> {
         let mut pos = 0u64;
         let ebml_hdr = read_element_header(&mut reader, &mut pos)
             .map_err(|e| MediaError::Open(format!("{ERROR_OPENING_VIDEO}: {e}")))?
@@ -178,8 +369,8 @@ impl MkvDemuxer {
         let mut cues: Vec<CueEntry> = Vec::new();
         let mut seek_positions: Vec<(u32, u64)> = Vec::new();
         let mut first_cluster_pos: Option<u64> = None;
-        // Where the first cluster ends, if known, while the reader is at its start.
         let mut in_first_cluster: Option<Option<u64>> = None;
+        let mut pictures = Vec::new();
 
         // Parse top-level Segment headers until the first Cluster.
         while segment_end.is_none_or(|end| pos < end) {
@@ -217,12 +408,7 @@ impl MkvDemuxer {
                 }
                 ID_TRACKS => {
                     if let Some(s) = hdr.size.filter(|&s| s <= MAX_HEADER_ELEMENT_BYTES) {
-                        let end = pos.saturating_add(s);
-                        tracks = parse_tracks(&mut reader, &mut pos, end)?;
-                        if pos < end {
-                            let rem = end - pos;
-                            skip_bytes(&mut reader, &mut pos, rem)?;
-                        }
+                        tracks = parse_tracks(&read_exact_vec(&mut reader, &mut pos, s as usize)?);
                     } else if let Some(s) = hdr.size {
                         skip_bytes(&mut reader, &mut pos, s)?;
                     }
@@ -235,6 +421,14 @@ impl MkvDemuxer {
                             let rem = end - pos;
                             skip_bytes(&mut reader, &mut pos, rem)?;
                         }
+                    } else if let Some(s) = hdr.size {
+                        skip_bytes(&mut reader, &mut pos, s)?;
+                    }
+                }
+                ID_ATTACHMENTS => {
+                    if let Some(s) = hdr.size.filter(|&s| s <= MAX_HEADER_ELEMENT_BYTES) {
+                        let files = read_exact_vec(&mut reader, &mut pos, s as usize)?;
+                        pictures = attached_pictures(&files);
                     } else if let Some(s) = hdr.size {
                         skip_bytes(&mut reader, &mut pos, s)?;
                     }
@@ -285,9 +479,9 @@ impl MkvDemuxer {
                     if let Ok(Some(hdr)) = read_element_header(&mut reader, &mut tpos) {
                         if hdr.id == ID_TRACKS {
                             if let Some(s) = hdr.size.filter(|&s| s <= MAX_HEADER_ELEMENT_BYTES) {
-                                let end = tpos.saturating_add(s);
-                                if let Ok(parsed) = parse_tracks(&mut reader, &mut tpos, end) {
-                                    tracks = parsed;
+                                if let Ok(data) = read_exact_vec(&mut reader, &mut tpos, s as usize)
+                                {
+                                    tracks = parse_tracks(&data);
                                 }
                             }
                         }
@@ -296,49 +490,14 @@ impl MkvDemuxer {
             }
         }
 
-        let has_audio = tracks.iter().any(|t| t.track_type == TRACK_TYPE_AUDIO);
-        let video_track = tracks.iter().find(|t| {
-            t.track_type == TRACK_TYPE_VIDEO && t.readable && map_video_codec(&t.codec_id).is_some()
-        });
-        let has_video = tracks.iter().any(|t| t.track_type == TRACK_TYPE_VIDEO);
-
-        let Some(vt) = video_track.cloned() else {
-            return Ok(MkvProbe {
-                has_video,
-                has_audio,
-                sound_start_secs: HashMap::new(),
-                demuxer: None,
-            });
-        };
-        let codec = map_video_codec(&vt.codec_id).expect("checked above");
-        let first_cluster = first_cluster_pos.unwrap_or(segment_data_offset);
-        let mut cluster_end = None;
-        match (
-            reader.seek(SeekFrom::Start(first_cluster)),
-            in_first_cluster,
-        ) {
-            (Ok(start), _) => pos = start,
-            // A server that sends the file only from the start, for example. The
-            // jumps above need seeking, so the reader is still where it was.
-            (Err(_), Some(end)) if !reader.is_seekable() => cluster_end = end,
-            (Err(e), _) => return Err(e.into()),
-        }
-
-        let fps = vt
-            .default_duration_ns
-            .filter(|&ns| ns > 0)
-            .map_or(0.0, |ns| 1_000_000_000.0 / ns as f64);
         let duration_secs = raw_duration
             .filter(|d| d.is_finite() && *d > 0.0)
             .map(|d| d * timestamp_scale_ns as f64 / 1_000_000_000.0);
 
-        let width = vt.pixel_width;
-        let height = vt.pixel_height;
-
         let mut subtitle_tracks = Vec::new();
         let mut subtitle_map = HashMap::new();
         for t in &tracks {
-            if t.track_type != TRACK_TYPE_SUBTITLE || !t.readable {
+            if t.track_type != TRACK_TYPE_SUBTITLE || t.packing.is_none() {
                 continue;
             }
             let Some(format) = map_subtitle_format(&t.codec_id) else {
@@ -356,60 +515,108 @@ impl MkvDemuxer {
 
         cues.sort_by_key(|c| c.time_ticks);
 
-        let stripped = (tracks.iter())
-            .filter(|t| !t.stripped.is_empty())
-            .map(|t| (t.number, t.stripped.clone()))
+        let packing = (tracks.iter())
+            .filter_map(|t| Some((t.number, t.packing.clone()?)))
             .collect();
-        let mut demuxer = MkvDemuxer {
+        let file = MkvFile {
             reader,
             pos,
             segment_end,
-            first_cluster_pos: first_cluster,
+            first_cluster_pos: first_cluster_pos.unwrap_or(segment_data_offset),
+            in_first_cluster,
             first_cluster_ticks: None,
+            start_secs: 0.0,
+            duration_secs,
             timestamp_scale_ns,
-            video_default_duration_ns: vt.default_duration_ns.filter(|&ns| ns > 0),
-            video_info: VideoTrackInfo {
-                track_id: vt.number,
-                codec,
-                width,
-                height,
-                fps,
-                duration_secs,
-                start_secs: 0.0,
-                color: vt.color,
-                extra_data: vt.codec_private,
-            },
+            track_id: 0,
+            stream: PacketStream::Video,
+            codec_delay_secs: 0.0,
+            default_duration_secs: None,
             subtitle_tracks,
             subtitle_map,
-            stripped,
+            packing,
+            pictures,
             cues,
-            cluster_end,
+            cluster_end: None,
             cluster_ts_ticks: 0,
             pending: VecDeque::new(),
             eof: false,
         };
+        Ok((file, tracks))
+    }
 
+    /// Chooses the track to read, and goes to its first packet.
+    fn play(&mut self, track: &MkvTrack, stream: PacketStream) -> Result<(), MediaError> {
+        let secs = |ns| ns as f64 / 1_000_000_000.0;
+        (self.track_id, self.stream) = (track.number, stream);
+        self.codec_delay_secs = secs(track.codec_delay_ns);
+        self.default_duration_secs = track.default_duration_ns.map(secs);
+
+        let end_secs = (self.duration_secs.is_none())
+            .then(|| self.end_of_last_cluster())
+            .flatten();
+        let first_cluster = self.first_cluster_pos;
+        match (
+            self.reader.seek(SeekFrom::Start(first_cluster)),
+            self.in_first_cluster.take(),
+        ) {
+            (Ok(start), _) => self.pos = start,
+            // A server that sends the file only from the start, for example. The
+            // jumps above need seeking, so the reader is still where it was.
+            (Err(_), Some(end)) if !self.reader.is_seekable() => self.cluster_end = end,
+            (Err(e), _) => return Err(e.into()),
+        }
         // Clusters begin with the time of their first picture or sound, or earlier.
         // (An error here comes up again, or costs a packet, when it is played.)
-        while demuxer.first_cluster_ticks.is_none() && demuxer.pending.is_empty() {
-            match demuxer.read_element() {
+        while self.first_cluster_ticks.is_none() && self.pending.is_empty() {
+            match self.read_element() {
                 Ok(true) => {}
                 Ok(false) | Err(_) => break,
             }
         }
-        let start_ticks = demuxer.first_cluster_ticks.unwrap_or(0);
-        let start_secs = demuxer.ticks_to_secs(start_ticks.into());
-        demuxer.video_info.start_secs = start_secs;
-        let sound_start_secs = (tracks.iter())
-            .filter(|t| t.track_type == TRACK_TYPE_AUDIO)
-            .map(|t| (t.number as u32, start_secs))
-            .collect();
+        self.start_secs = self.ticks_to_secs(self.first_cluster_ticks.unwrap_or(0).into());
+        if let Some(end) = end_secs {
+            self.duration_secs = Some(end - self.start_secs).filter(|secs| *secs > 0.0);
+        }
+        Ok(())
+    }
 
-        Ok(MkvProbe {
-            has_video: true,
-            has_audio,
-            sound_start_secs,
-            demuxer: Some(demuxer),
+    /// When the last picture or sound starts or ends, for a file that doesn't say how
+    /// long it is.
+    fn end_of_last_cluster(&mut self) -> Option<f64> {
+        let (_, end) = self.reader.read_end()?;
+        let starts = (0..end.len()).rev();
+        let mut starts = starts.filter(|&at| end[at..].starts_with(&ID_CLUSTER.to_be_bytes()));
+        starts.find_map(|at| {
+            let mut data = &end[at..];
+            read_element_header(&mut data, &mut 0).ok()??;
+            let mut cluster_ticks = 0;
+            let mut last = None;
+            for (id, element) in elements(data) {
+                let mut block = None;
+                let mut duration = 0;
+                match id {
+                    ID_CLUSTER_TIMESTAMP => cluster_ticks = uint(element),
+                    ID_SIMPLE_BLOCK => block = Some(element),
+                    ID_BLOCK_GROUP => {
+                        for (id, element) in elements(element) {
+                            match id {
+                                ID_BLOCK => block = Some(element),
+                                ID_BLOCK_DURATION => duration = uint(element),
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let ticks = block.and_then(|block| {
+                    let (_, header) = read_vint_slice(block)?;
+                    let ticks = i16::from_be_bytes(*block.get(header..)?.first_chunk()?);
+                    Some(i128::from(cluster_ticks) + i128::from(ticks) + i128::from(duration))
+                });
+                last = ticks.max(last);
+            }
+            last.map(|ticks| self.ticks_to_secs(ticks))
         })
     }
 
@@ -424,6 +631,34 @@ impl MkvDemuxer {
         (secs * 1_000_000_000.0 / self.timestamp_scale_ns.max(1) as f64).round() as u64
     }
 
+    /// Whether anybody wants the packets of this track.
+    fn stream_of(&self, track_id: u64) -> Option<PacketStream> {
+        if track_id == self.track_id {
+            return Some(self.stream);
+        }
+        let &(store_track_idx, format) = self.subtitle_map.get(&track_id)?;
+        Some(PacketStream::Subtitle {
+            store_track_idx,
+            format,
+        })
+    }
+
+    /// Reads a block of `size` bytes, or skips one that nobody wants.
+    fn read_block(&mut self, size: u64) -> Result<Option<Vec<u8>>, MediaError> {
+        let start = size.min(BLOCK_HEADER_BYTES);
+        let mut block = read_exact_vec(&mut self.reader, &mut self.pos, start as usize)?;
+        let track = read_vint_slice(&block).map(|(track, _)| track);
+        let is_wanted = track.is_some_and(|track| self.stream_of(track).is_some());
+        // (Over a network, reading on is faster than a new request.)
+        if !is_wanted && matches!(self.reader, MediaInput::File { .. }) {
+            skip_bytes(&mut self.reader, &mut self.pos, size - start)?;
+            return Ok(None);
+        }
+        let rest = read_exact_vec(&mut self.reader, &mut self.pos, (size - start) as usize)?;
+        block.extend(rest);
+        Ok(is_wanted.then_some(block))
+    }
+
     fn queue_block(&mut self, block: &[u8], block_duration_ticks: Option<u64>, is_keyframe: bool) {
         let Some((track_num, hdr_len)) = read_vint_slice(block) else {
             return;
@@ -434,65 +669,58 @@ impl MkvDemuxer {
         let rel_ts = i16::from_be_bytes([block[hdr_len], block[hdr_len + 1]]) as i128;
         let flags = block[hdr_len + 2];
         let payload = &block[hdr_len + 3..];
-        let is_video = track_num == self.video_info.track_id;
-        let sub_info = self.subtitle_map.get(&track_num).copied();
-        if !is_video && sub_info.is_none() {
+        let Some(stream) = self.stream_of(track_num) else {
             return;
-        }
+        };
+        let is_played = track_num == self.track_id;
         let lacing = (flags >> 1) & 0x03;
         let frames = match parse_laced_frames(payload, lacing) {
             Some(f) => f,
             None => return,
         };
         let pts_ticks = self.cluster_ts_ticks as i128 + rel_ts;
-        let pts_secs = self.ticks_to_secs(pts_ticks);
-        let duration_secs = block_duration_ticks.map(|d| self.ticks_to_secs(d as i128));
-        let frame_count = frames.len();
-        let frame_duration_secs = if frame_count > 1 {
-            duration_secs.map(|d| d / frame_count as f64).or_else(|| {
-                is_video
-                    .then_some(self.video_default_duration_ns)?
-                    .map(|ns| ns as f64 / 1_000_000_000.0)
-            })
-        } else {
-            duration_secs
-        };
-        let step_secs = if frame_count > 1 {
-            frame_duration_secs.unwrap_or(0.0)
+        let delay = if is_played {
+            self.codec_delay_secs
         } else {
             0.0
         };
-        let stream = if is_video {
-            PacketStream::Video
+        let pts_secs = self.ticks_to_secs(pts_ticks) - delay;
+        let duration_secs = block_duration_ticks.map(|d| self.ticks_to_secs(d as i128));
+        let frame_count = frames.len();
+        let step_secs = if frame_count > 1 {
+            let of_each = duration_secs.map(|d| d / frame_count as f64);
+            of_each.or(self.default_duration_secs.filter(|_| is_played))
         } else {
-            let (store_track_idx, format) = sub_info.expect("checked above");
-            PacketStream::Subtitle {
-                store_track_idx,
-                format,
-            }
+            duration_secs
         };
-        for (idx, mut frame_data) in frames.into_iter().enumerate() {
-            if let Some(start) = self.stripped.get(&track_num) {
-                frame_data.splice(..0, start.iter().copied());
-            }
+        for (idx, frame) in frames.into_iter().enumerate() {
+            let packing = self.packing.get(&track_num);
+            let Some(data) = packing.and_then(|packing| packing.unpack(frame)) else {
+                continue;
+            };
             self.pending.push_back(DemuxPacket {
                 stream,
-                pts_secs: Some(pts_secs + idx as f64 * step_secs),
-                duration_secs: frame_duration_secs,
+                pts_secs: match (idx, step_secs) {
+                    (0, _) => Some(pts_secs),
+                    (_, Some(step)) => Some(pts_secs + idx as f64 * step),
+                    // Sound: it goes on where the last frame ends.
+                    (_, None) => None,
+                },
+                duration_secs: step_secs,
                 is_keyframe,
-                data: frame_data,
+                data,
             });
         }
     }
 
     fn find_cluster_before(&mut self, target_ticks: u64) -> Result<u64, MediaError> {
-        // Prefer cues matching the video track; otherwise use any cue point.
-        let video_id = self.video_info.track_id;
+        // Prefer cues matching the track; otherwise use any cue point.
+        let track_id = self.track_id;
         let cue = self
             .cues
             .iter()
             .rev()
-            .find(|c| c.track == video_id && c.time_ticks <= target_ticks)
+            .find(|c| c.track == track_id && c.time_ticks <= target_ticks)
             .or_else(|| {
                 self.cues
                     .iter()
@@ -512,6 +740,7 @@ impl MkvDemuxer {
             return Ok(self.first_cluster_pos);
         }
         // Decoding can start only at a cluster whose video starts with a keyframe.
+        // (All sound is keyframes.)
         let mut scan_pos = self.first_cluster_pos;
         let mut best_cluster = self.first_cluster_pos;
         while self.segment_end.is_none_or(|end| scan_pos < end) {
@@ -531,7 +760,7 @@ impl MkvDemuxer {
             // whether the first video block is a keyframe.
             let mut ts = None;
             let mut starts_with_keyframe = false;
-            let limit = next_cluster.unwrap_or(scan_pos.saturating_add(4096));
+            let limit = next_cluster.unwrap_or(u64::MAX);
             while scan_pos < limit {
                 let Ok(Some(ch)) = read_element_header(&mut self.reader, &mut scan_pos) else {
                     break;
@@ -547,7 +776,7 @@ impl MkvDemuxer {
                 }
                 let Some(s) = ch.size else { break };
                 if matches!(ch.id, ID_SIMPLE_BLOCK | ID_BLOCK_GROUP) {
-                    let Ok(keyframe) = self.peek_video_keyframe(ch.id, &mut scan_pos, s) else {
+                    let Ok(keyframe) = self.peek_keyframe(ch.id, &mut scan_pos, s) else {
                         break;
                     };
                     if let Some(keyframe) = keyframe {
@@ -568,7 +797,9 @@ impl MkvDemuxer {
                     best_cluster = cluster_start;
                 }
             }
-            let Some(next) = next_cluster else { break };
+            // One of unknown size ends where the next one begins.
+            let next = next_cluster.or_else(|| self.next_cluster_after(scan_pos));
+            let Some(next) = next else { break };
             if self.reader.seek(SeekFrom::Start(next)).is_err() {
                 break;
             }
@@ -577,21 +808,31 @@ impl MkvDemuxer {
         Ok(best_cluster)
     }
 
+    /// Where the next cluster begins, looking from the element at `pos` on.
+    fn next_cluster_after(&mut self, mut pos: u64) -> Option<u64> {
+        loop {
+            let start = pos;
+            let header = read_element_header(&mut self.reader, &mut pos).ok()??;
+            if header.id == ID_CLUSTER {
+                return Some(start);
+            }
+            skip_bytes(&mut self.reader, &mut pos, header.size?).ok()?;
+        }
+    }
+
     /// Skips a block or block group of `size` bytes. Returns whether it is a
-    /// keyframe if it belongs to the video track.
-    fn peek_video_keyframe(
+    /// keyframe if it belongs to the track that is played.
+    fn peek_keyframe(
         &mut self,
         id: u32,
         pos: &mut u64,
         size: u64,
     ) -> Result<Option<bool>, MediaError> {
-        // Track number, relative timestamp and flags.
-        const BLOCK_HEADER: u64 = 8 + 3;
         let end = pos.saturating_add(size);
         let mut head = Vec::new();
         let mut has_reference = false;
         if id == ID_SIMPLE_BLOCK {
-            head = read_exact_vec(&mut self.reader, pos, size.min(BLOCK_HEADER) as usize)?;
+            head = read_exact_vec(&mut self.reader, pos, size.min(BLOCK_HEADER_BYTES) as usize)?;
         } else {
             while *pos < end {
                 let Some(ch) = read_element_header(&mut self.reader, pos)? else {
@@ -601,7 +842,7 @@ impl MkvDemuxer {
                 let ch_end = pos.saturating_add(s);
                 match ch.id {
                     ID_BLOCK => {
-                        let len = s.min(BLOCK_HEADER) as usize;
+                        let len = s.min(BLOCK_HEADER_BYTES) as usize;
                         head = read_exact_vec(&mut self.reader, pos, len)?;
                     }
                     ID_REFERENCE_BLOCK => has_reference = true,
@@ -620,7 +861,7 @@ impl MkvDemuxer {
         } else {
             !has_reference
         };
-        Ok((track == self.video_info.track_id).then_some(keyframe))
+        Ok((track == self.track_id).then_some(keyframe))
     }
 
     /// Reads the next element, and queues what is in it. False at the end.
@@ -658,11 +899,12 @@ impl MkvDemuxer {
             }
             ID_SIMPLE_BLOCK => {
                 if let Some(s) = hdr.size.filter(|&s| s <= MAX_BLOCK_BYTES) {
-                    let block = read_exact_vec(&mut self.reader, &mut self.pos, s as usize)?;
-                    let is_key = read_vint_slice(&block)
-                        .and_then(|(_, len)| block.get(len + 2))
-                        .is_some_and(|flags| flags & 0x80 != 0);
-                    self.queue_block(&block, None, is_key);
+                    if let Some(block) = self.read_block(s)? {
+                        let is_key = read_vint_slice(&block)
+                            .and_then(|(_, len)| block.get(len + 2))
+                            .is_some_and(|flags| flags & 0x80 != 0);
+                        self.queue_block(&block, None, is_key);
+                    }
                 } else if let Some(s) = hdr.size {
                     skip_bytes(&mut self.reader, &mut self.pos, s)?;
                 }
@@ -680,11 +922,7 @@ impl MkvDemuxer {
                         match ch.id {
                             ID_BLOCK => {
                                 if let Some(bs) = ch.size.filter(|&bs| bs <= MAX_BLOCK_BYTES) {
-                                    block_data = Some(read_exact_vec(
-                                        &mut self.reader,
-                                        &mut self.pos,
-                                        bs as usize,
-                                    )?);
+                                    block_data = self.read_block(bs)?;
                                 } else if let Some(bs) = ch.size {
                                     skip_bytes(&mut self.reader, &mut self.pos, bs)?;
                                 }
@@ -733,16 +971,6 @@ impl MkvDemuxer {
             }
         }
         Ok(true)
-    }
-}
-
-impl VideoDemuxer for MkvDemuxer {
-    fn video_info(&self) -> &VideoTrackInfo {
-        &self.video_info
-    }
-
-    fn subtitle_tracks(&self) -> &[SubtitleTrackInfo] {
-        &self.subtitle_tracks
     }
 
     fn next_packet(&mut self) -> Result<Option<DemuxPacket>, MediaError> {
@@ -797,6 +1025,7 @@ fn map_video_codec(codec_id: &str) -> Option<VideoCodec> {
 fn map_subtitle_format(codec_id: &str) -> Option<SubtitleFormat> {
     match codec_id {
         "S_TEXT/UTF8" | "S_TEXT/WEBVTT" => Some(SubtitleFormat::PlainText),
+        "D_WEBVTT/SUBTITLES" | "D_WEBVTT/CAPTIONS" => Some(SubtitleFormat::WebVtt),
         "S_TEXT/ASS" | "S_TEXT/SSA" => Some(SubtitleFormat::MkvAss),
         _ => None,
     }
@@ -1170,37 +1399,67 @@ fn uint(data: &[u8]) -> u64 {
     data.iter().fold(0, |n, byte| (n << 8) | u64::from(*byte))
 }
 
-/// What the frames of a track with these encodings begin with, if leaving that out
-/// is all that has been done to them.
-fn parse_stripped_start(encodings: &[u8]) -> Option<Vec<u8>> {
-    const HEADER_STRIPPING: u64 = 3;
-    let mut stripped = Vec::new();
-    for (i, (_, encoding)) in elements(encodings)
-        .filter(|(id, _)| *id == ID_CONTENT_ENCODING)
-        .enumerate()
-    {
-        let mut algorithm = 0;
-        for (id, data) in elements(encoding) {
-            match id {
-                // Of the frames alone, not of the codec's private data.
-                ID_CONTENT_ENCODING_SCOPE if uint(data) != 1 => return None,
-                ID_CONTENT_COMPRESSION => {
-                    for (id, data) in elements(data) {
-                        match id {
-                            ID_CONTENT_COMP_ALGO => algorithm = uint(data),
-                            ID_CONTENT_COMP_SETTINGS => stripped = data.to_vec(),
-                            _ => {}
-                        }
+fn float(data: &[u8]) -> f64 {
+    match *data {
+        [a, b, c, d] => f32::from_be_bytes([a, b, c, d]).into(),
+        [a, b, c, d, e, f, g, h] => f64::from_be_bytes([a, b, c, d, e, f, g, h]),
+        _ => 0.0,
+    }
+}
+
+fn string(data: &[u8]) -> String {
+    let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+    String::from_utf8_lossy(&data[..end]).into_owned()
+}
+
+/// How the frames of a track with these encodings are stored, if it is one of the
+/// ways that are known.
+fn parse_encodings(encodings: &[u8]) -> Option<Packing> {
+    let mut encodings = elements(encodings).filter(|(id, _)| *id == ID_CONTENT_ENCODING);
+    let Some((_, encoding)) = encodings.next() else {
+        return Some(Packing::None);
+    };
+    let (mut algorithm, mut settings) = (0, Vec::new());
+    for (id, data) in elements(encoding) {
+        match id {
+            // Of the frames alone, not of the codec's private data.
+            ID_CONTENT_ENCODING_SCOPE if uint(data) != 1 => return None,
+            ID_CONTENT_COMPRESSION => {
+                for (id, data) in elements(data) {
+                    match id {
+                        ID_CONTENT_COMP_ALGO => algorithm = uint(data),
+                        ID_CONTENT_COMP_SETTINGS => settings = data.to_vec(),
+                        _ => {}
                     }
                 }
-                _ => {}
             }
-        }
-        if i > 0 || algorithm != HEADER_STRIPPING {
-            return None;
+            ID_CONTENT_ENCRYPTION => return None,
+            _ => {}
         }
     }
-    Some(stripped)
+    match (algorithm, encodings.next()) {
+        (0, None) => Some(Packing::Zlib),
+        (3, None) => Some(Packing::Stripped(settings)),
+        _ => None,
+    }
+}
+
+/// The images among attached files.
+fn attached_pictures(attachments: &[u8]) -> Vec<Vec<u8>> {
+    let is_image = |media_type: &str, name: &str| {
+        let extensions = [".jpg", ".jpeg", ".png", ".webp", ".bmp"];
+        let name = name.to_ascii_lowercase();
+        media_type.starts_with("image/") || extensions.iter().any(|end| name.ends_with(end))
+    };
+    let files = elements(attachments).filter(|(id, _)| *id == ID_ATTACHED_FILE);
+    files
+        .filter_map(|(_, file)| {
+            let part = |wanted| elements(file).find(|(id, _)| *id == wanted);
+            let text = |id| part(id).map(|(_, data)| string(data)).unwrap_or_default();
+            let (_, data) = part(ID_FILE_DATA)?;
+            is_image(&text(ID_FILE_MEDIA_TYPE), &text(ID_FILE_NAME)).then(|| data.to_vec())
+        })
+        .collect()
 }
 
 fn parse_colour(colour: &[u8]) -> ColorInfo {
@@ -1216,160 +1475,58 @@ fn parse_colour(colour: &[u8]) -> ColorInfo {
     color
 }
 
-fn parse_tracks<R: Read + Seek>(
-    r: &mut R,
-    pos: &mut u64,
-    end: u64,
-) -> Result<Vec<MkvTrack>, MediaError> {
-    let mut tracks = Vec::new();
-    while *pos < end {
-        let Some(hdr) = read_element_header(r, pos)? else {
-            break;
-        };
-        if hdr.id == ID_TRACK_ENTRY {
-            let Some(s) = hdr.size else { break };
-            let sub_end = pos.saturating_add(s);
-            let mut t = MkvTrack {
-                number: 0,
-                track_type: 0,
-                codec_id: String::new(),
-                codec_private: Vec::new(),
-                default_duration_ns: None,
-                language: None,
-                pixel_width: 0,
-                pixel_height: 0,
-                color: ColorInfo::default(),
-                readable: true,
-                stripped: Vec::new(),
-            };
-            while *pos < sub_end {
-                let Some(ch) = read_element_header(r, pos)? else {
-                    break;
-                };
-                match ch.id {
-                    ID_TRACK_NUMBER => {
-                        if let Some(cs) = ch.size.filter(|&cs| cs <= 8) {
-                            t.number = read_uint(r, pos, cs)?;
-                        } else if let Some(cs) = ch.size {
-                            skip_bytes(r, pos, cs)?;
-                        }
-                    }
-                    ID_TRACK_TYPE => {
-                        if let Some(cs) = ch.size.filter(|&cs| cs <= 8) {
-                            t.track_type = read_uint(r, pos, cs)?;
-                        } else if let Some(cs) = ch.size {
-                            skip_bytes(r, pos, cs)?;
-                        }
-                    }
-                    ID_CODEC_ID => {
-                        if let Some(cs) = ch.size.filter(|&cs| cs <= 1024) {
-                            t.codec_id = read_string(r, pos, cs)?;
-                        } else if let Some(cs) = ch.size {
-                            skip_bytes(r, pos, cs)?;
-                        }
-                    }
-                    ID_CODEC_PRIVATE => {
-                        if let Some(cs) = ch.size.filter(|&cs| cs <= 1024 * 1024) {
-                            t.codec_private = read_exact_vec(r, pos, cs as usize)?;
-                        } else if let Some(cs) = ch.size {
-                            skip_bytes(r, pos, cs)?;
-                        }
-                    }
-                    ID_DEFAULT_DURATION => {
-                        if let Some(cs) = ch.size.filter(|&cs| cs <= 8) {
-                            t.default_duration_ns = Some(read_uint(r, pos, cs)?);
-                        } else if let Some(cs) = ch.size {
-                            skip_bytes(r, pos, cs)?;
-                        }
-                    }
-                    ID_LANGUAGE | ID_LANGUAGE_BCP47 => {
-                        if let Some(cs) = ch.size.filter(|&cs| cs <= 64) {
-                            let lang = read_string(r, pos, cs)?;
-                            if !lang.is_empty() {
-                                t.language = Some(lang);
-                            }
-                        } else if let Some(cs) = ch.size {
-                            skip_bytes(r, pos, cs)?;
-                        }
-                    }
-                    ID_CONTENT_ENCODINGS => {
-                        let Some(cs) = ch.size else { break };
-                        if cs <= MAX_SMALL_ELEMENT_BYTES {
-                            let encodings = read_exact_vec(r, pos, cs as usize)?;
-                            t.stripped = parse_stripped_start(&encodings).unwrap_or_else(|| {
-                                t.readable = false;
-                                Vec::new()
-                            });
-                        } else {
-                            t.readable = false;
-                            skip_bytes(r, pos, cs)?;
-                        }
-                    }
-                    ID_VIDEO => {
-                        if let Some(cs) = ch.size {
-                            let vid_end = pos.saturating_add(cs);
-                            while *pos < vid_end {
-                                let Some(vh) = read_element_header(r, pos)? else {
-                                    break;
-                                };
-                                match vh.id {
-                                    ID_PIXEL_WIDTH => {
-                                        if let Some(vs) = vh.size.filter(|&vs| vs <= 8) {
-                                            t.pixel_width = read_uint(r, pos, vs)? as u32;
-                                        } else if let Some(vs) = vh.size {
-                                            skip_bytes(r, pos, vs)?;
-                                        }
-                                    }
-                                    ID_COLOUR => {
-                                        let small = |vs: &u64| *vs <= MAX_SMALL_ELEMENT_BYTES;
-                                        if let Some(vs) = vh.size.filter(small) {
-                                            let colour = read_exact_vec(r, pos, vs as usize)?;
-                                            t.color = parse_colour(&colour);
-                                        } else if let Some(vs) = vh.size {
-                                            skip_bytes(r, pos, vs)?;
-                                        }
-                                    }
-                                    ID_PIXEL_HEIGHT => {
-                                        if let Some(vs) = vh.size.filter(|&vs| vs <= 8) {
-                                            t.pixel_height = read_uint(r, pos, vs)? as u32;
-                                        } else if let Some(vs) = vh.size {
-                                            skip_bytes(r, pos, vs)?;
-                                        }
-                                    }
-                                    _ => {
-                                        if let Some(vs) = vh.size {
-                                            skip_bytes(r, pos, vs)?;
-                                        } else {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                            if *pos < vid_end {
-                                skip_bytes(r, pos, vid_end - *pos)?;
-                            }
-                        }
-                    }
-                    _ => {
-                        if let Some(cs) = ch.size {
-                            skip_bytes(r, pos, cs)?;
-                        } else {
-                            break;
-                        }
+fn parse_tracks(data: &[u8]) -> Vec<MkvTrack> {
+    let entries = elements(data).filter(|(id, _)| *id == ID_TRACK_ENTRY);
+    entries.map(|(_, entry)| parse_track(entry)).collect()
+}
+
+fn parse_track(entry: &[u8]) -> MkvTrack {
+    let mut track = MkvTrack {
+        is_default: true,
+        sampling_frequency: 8000.0,
+        channels: 1,
+        packing: Some(Packing::None),
+        ..Default::default()
+    };
+    for (id, data) in elements(entry) {
+        match id {
+            ID_TRACK_NUMBER => track.number = uint(data),
+            ID_TRACK_TYPE => track.track_type = uint(data),
+            ID_FLAG_DEFAULT => track.is_default = uint(data) != 0,
+            ID_CODEC_ID => track.codec_id = string(data),
+            ID_CODEC_PRIVATE => track.codec_private = data.to_vec(),
+            ID_CODEC_DELAY => track.codec_delay_ns = uint(data),
+            ID_DEFAULT_DURATION => {
+                track.default_duration_ns = Some(uint(data)).filter(|ns| *ns > 0);
+            }
+            ID_LANGUAGE | ID_LANGUAGE_BCP47 if !data.is_empty() => {
+                track.language = Some(string(data));
+            }
+            ID_CONTENT_ENCODINGS => track.packing = parse_encodings(data),
+            ID_VIDEO => {
+                for (id, data) in elements(data) {
+                    match id {
+                        ID_PIXEL_WIDTH => track.pixel_width = uint(data) as u32,
+                        ID_PIXEL_HEIGHT => track.pixel_height = uint(data) as u32,
+                        ID_COLOUR => track.color = parse_colour(data),
+                        _ => {}
                     }
                 }
             }
-            if *pos < sub_end {
-                skip_bytes(r, pos, sub_end - *pos)?;
+            ID_AUDIO => {
+                for (id, data) in elements(data) {
+                    match id {
+                        ID_SAMPLING_FREQUENCY => track.sampling_frequency = float(data),
+                        ID_CHANNELS => track.channels = uint(data),
+                        ID_BIT_DEPTH => track.bit_depth = uint(data),
+                        _ => {}
+                    }
+                }
             }
-            tracks.push(t);
-        } else if let Some(s) = hdr.size {
-            skip_bytes(r, pos, s)?;
-        } else {
-            break;
+            _ => {}
         }
     }
-    Ok(tracks)
+    track
 }
 
 fn parse_cues<R: Read + Seek>(
@@ -1552,11 +1709,19 @@ pub(crate) mod tests {
             out
         };
         let start = encoding(3, &[1, 2]);
-        assert_eq!(parse_stripped_start(&start), Some(vec![1, 2]));
-        assert_eq!(parse_stripped_start(&encoding(0, &[])), None);
-        // Twice, or a damaged one.
-        assert_eq!(parse_stripped_start(&[&start[..], &start].concat()), None);
-        assert_eq!(parse_stripped_start(&[0x62, 0x40, 0x80]), None);
+        let stripped = parse_encodings(&start).unwrap();
+        assert_eq!(stripped.unpack(vec![3]), Some(vec![1, 2, 3]));
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());
+        io::Write::write_all(&mut zlib, b"text").unwrap();
+        let zipped = parse_encodings(&encoding(0, &[])).unwrap();
+        assert_eq!(
+            zipped.unpack(zlib.finish().unwrap()),
+            Some(b"text".to_vec())
+        );
+        assert_eq!(zipped.unpack(b"text".to_vec()), None);
+        // Another algorithm, or two of them.
+        assert!(parse_encodings(&encoding(1, &[])).is_none());
+        assert!(parse_encodings(&[&start[..], &start].concat()).is_none());
         assert_eq!(
             parse_colour(&[0x55, 0xB1, 0x81, 9, 0x55, 0xB9, 0x81, 2]),
             ColorInfo {
@@ -1573,7 +1738,7 @@ pub(crate) mod tests {
         let path = file.path().to_str().unwrap();
         let (input, _) = MediaInput::open_path(path, never()).unwrap();
         let mut demuxer = MkvDemuxer::probe(input).unwrap().demuxer.unwrap();
-        assert!(demuxer.cues.is_empty());
+        assert!(demuxer.file.cues.is_empty());
         for (target, keyframe) in [(3.5, 2.0), (1.5, 0.0), (6.0, 4.0)] {
             assert!(demuxer.seek_keyframe(target).unwrap());
             let packet = demuxer.next_packet().unwrap().unwrap();

@@ -8,6 +8,7 @@ use crossterm::{
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, SetTitle},
 };
 use std::io::{IsTerminal, Read, stdin, stdout};
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use tplay::{DEFAULT_CHAR_MAP, MyError, Options, Player, Rect, modes};
 
@@ -87,7 +88,17 @@ struct Args {
 
 const DEFAULT_BROWSER: &str = "firefox";
 
-fn main() -> Result<(), MyError> {
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), MyError> {
     let args = Args::parse();
     let input = match args.input.as_deref() {
         Some("-" | "/dev/stdin" | "pipe:" | "pipe:0") | None => None,

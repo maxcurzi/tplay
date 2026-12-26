@@ -1,32 +1,9 @@
-//! Common container demuxer types, container sniffing, and the
+//! Common container demuxer types and the
 //! [`SubtitleSink`] callback trait shared across demuxers and audio-only
 //! subtitle pumping.
 
 use crate::MediaError;
-
-/// Container magic sniff result for pure-Rust video demuxing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ContainerKind {
-    Mkv,
-    Mp4,
-    Unknown,
-}
-
-/// Sniffs MKV/WebM vs MP4/MOV/fMP4 from leading bytes.
-pub fn sniff_container(head: &[u8]) -> ContainerKind {
-    if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
-        return ContainerKind::Mkv;
-    }
-    if head.len() >= 8
-        && matches!(
-            &head[4..8],
-            b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip" | b"styp"
-        )
-    {
-        return ContainerKind::Mp4;
-    }
-    ContainerKind::Unknown
-}
+use symphonia_core::codecs::audio::AudioCodecParameters;
 
 /// Video codecs supported by the pure-Rust backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,12 +18,15 @@ pub enum VideoCodec {
 /// Text subtitle encodings found inside MKV/WebM and MP4 containers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubtitleFormat {
-    /// UTF-8 plain text (SRT / WebVTT / `S_TEXT/UTF8`).
+    /// UTF-8 plain text (SRT / `S_TEXT/UTF8`).
     PlainText,
     /// Matroska `S_TEXT/ASS` / `S_TEXT/SSA` block (`ReadOrder,Layer,...,Text`).
     MkvAss,
     /// Full ASS `Dialogue:` line.
     Ass,
+    /// WebM `D_WEBVTT`: a line with the name of the cue, one with its settings, and the
+    /// text.
+    WebVtt,
     /// MP4 `tx3g` timed text (`u16` BE byte length prefix + UTF-8).
     MovText,
 }
@@ -90,13 +70,14 @@ pub struct SubtitleTrackInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PacketStream {
     Video,
+    Sound,
     Subtitle {
         store_track_idx: usize,
         format: SubtitleFormat,
     },
 }
 
-/// A single compressed video or subtitle packet emitted by a [`VideoDemuxer`].
+/// A single compressed packet of a container.
 #[derive(Debug, Clone)]
 pub struct DemuxPacket {
     pub stream: PacketStream,
@@ -131,4 +112,34 @@ pub trait VideoDemuxer: Send {
     fn seek_keyframe(&mut self, target_abs_secs: f64) -> Result<bool, MediaError>;
     /// Rewinds to the start of the media. After an error it is still where it was.
     fn reset(&mut self) -> Result<(), MediaError>;
+}
+
+/// Metadata for a sound track.
+#[derive(Debug, Clone)]
+pub(crate) struct SoundTrackInfo {
+    pub(crate) track_id: u64,
+    /// Its codec, as the container calls it.
+    pub(crate) codec: String,
+    /// The file wants this one to be played.
+    pub(crate) is_default: bool,
+    /// What a decoder needs to know. `None` if it isn't a codec that there is one for.
+    pub(crate) params: Option<AudioCodecParameters>,
+}
+
+/// What reads the sound of a container that can also have a video: that has the same
+/// times as here.
+pub(crate) trait SoundDemuxer: Send {
+    fn sound_tracks(&self) -> &[SoundTrackInfo];
+    fn subtitle_tracks(&self) -> &[SubtitleTrackInfo];
+    /// Chooses the track to read, before the first packet.
+    fn play(&mut self, track_id: u64, with_subtitles: bool) -> Result<(), MediaError>;
+    /// The time in the file that is 0 seconds for the viewer.
+    fn start_secs(&self) -> f64;
+    fn duration_secs(&self) -> Option<f64>;
+    /// Takes the pictures that belong to the music, such as its cover.
+    fn pictures(&mut self) -> Vec<Vec<u8>>;
+    /// Returns the next sound or subtitle packet, or `Ok(None)` at the end.
+    fn next_packet(&mut self) -> Result<Option<DemuxPacket>, MediaError>;
+    /// Goes to a packet at or before `target_abs_secs`.
+    fn seek(&mut self, target_abs_secs: f64) -> Result<bool, MediaError>;
 }

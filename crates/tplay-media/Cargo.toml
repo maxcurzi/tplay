@@ -15,15 +15,20 @@ categories = ["multimedia", "multimedia::video", "multimedia::audio"]
 cpal = "0.15"
 crossbeam-channel = "0.5"
 fast_image_resize = "5.0.0"
+flate2 = "1.1"
 image = "0.25"
 reqwest = { version = "0.12", features = ["blocking"] }
 rust_h265 = "0.5.0"
+rusty_aac = "2.3.1"
 rusty_av1d = { version = "1.3.0", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
 # (`asm` is SIMD in Rust: it needs no assembler, and decodes 1.6 times as fast.)
 rusty_h264-common = { version = "1.0.0", default-features = false, features = ["std", "asm"] }
 rusty_h264-decoder = { version = "1.0.0", default-features = false, features = ["std", "asm"] }
 rusty_vp9 = "0.4.0"
-symphonia = { version = "0.6.1", default-features = false, features = ["all", "opt-simd"] }
+symphonia = { version = "0.6.1", default-features = false, features = [
+    # (MKV and MP4 files are read by this crate, and AAC is decoded by `rusty_aac`.)
+    "all-codecs", "all-meta", "aiff", "caf", "ogg", "wav", "opt-simd",
+] }
 symphonia-core = "0.6.1"
 symphonia-opus = "0.1.3"
 thiserror = "2.0"
