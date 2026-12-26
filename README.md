@@ -103,7 +103,7 @@ Being a Rust crate, you will need to have Rust 1.88 or later installed on your s
 The default build is **pure Rust** for media decoding (no FFmpeg, `libmpv`, `rodio`, or `clang` required):
 - Containers: MP4/MOV/fMP4 (including chunked YouTube DASH streams), Matroska/WebM, OGG, FLAC, MP3, WAV, AIFF, CAF, ADTS/AAC
 - Video codecs: H.264, H.265/HEVC, VP9, AV1, MJPEG (plus Linux `/dev/video*` V4L2 webcams)
-  - Only with `--features ffmpeg`: 10-bit, 4:2:2, 4:4:4 and lossless H.264, and 4:2:2 H.265
+  - Only with `--features ffmpeg`: 4:2:2, 4:4:4 and lossless H.264, and 4:2:2 H.265
 - Audio codecs: AAC, ALAC, FLAC, MP1/MP2/MP3, Opus, Vorbis, PCM, ADPCM
 - Text subtitles: SRT, WebVTT, ASS/SSA, MP4 `tx3g`
 - Optional dependency for YouTube playback support: [yt-dlp](https://github.com/yt-dlp/yt-dlp/wiki/installation). Keep it up to date: YouTube changes often, and an old version stops working

@@ -2334,6 +2334,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusty_h264-accel"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf34ffd76db7b1e89d1544b5722e9d0bd060efc9aad48e25e3014a7e0b26c23a"
+
+[[package]]
 name = "rusty_h264-common"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2342,6 +2348,7 @@ dependencies = [
  "bytemuck",
  "once_cell",
  "portable-atomic",
+ "rusty_h264-accel",
  "wide",
 ]
 

@@ -646,12 +646,35 @@ pub(crate) mod tests {
         assert!(decoder.next_frame().is_some());
     }
 
+    #[test]
+    fn test_pure_video_decoder_10_bit_h264() {
+        let clip = tempfile::Builder::new().suffix(".mp4").tempfile().unwrap();
+        let status = Command::new("ffmpeg")
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
+            .args(["color=c=red:s=64x64:r=10:d=1", "-c:v", "libx264"])
+            .args(["-pix_fmt", "yuv420p10le", clip.path().to_str().unwrap()])
+            .status()
+            .expect("ffmpeg failed to run");
+        assert!(status.success(), "ffmpeg failed to create a 10-bit clip");
+
+        let mut decoder =
+            VideoDecoder::try_open(clip.path().to_str().unwrap(), &Cancel::default()).unwrap();
+        assert!(matches!(decoder.0, VideoBackend::Pure(..)));
+        let mut count = 0;
+        while let Some(frame) = decoder.next_frame() {
+            let [r, g, b] = frame.to_rgb8().get_pixel(32, 32).0;
+            assert!(r > 230 && g < 30 && b < 30, "not red: {r} {g} {b}");
+            count += 1;
+        }
+        assert_eq!(count, 10);
+    }
+
     /// The pure-Rust H.264 decoder can't do these: they must not open as a video
     /// without a picture.
     #[test]
     fn test_unsupported_video_is_refused_or_left_to_ffmpeg() {
         let dir = tempfile::tempdir().unwrap();
-        for format in ["yuv420p10le", "yuv422p", "yuv444p"] {
+        for format in ["yuv422p", "yuv444p"] {
             for extension in ["mp4", "mkv"] {
                 let clip = dir.path().join(format!("{format}.{extension}"));
                 let status = Command::new("ffmpeg")

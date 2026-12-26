@@ -14,7 +14,9 @@ use rusty_av1d::rust_api::{
     PlanarImageComponent, Settings as Av1Settings, pixel as av1_pixel,
 };
 use rusty_h264_common::YuvFrame;
-use rusty_h264_decoder::{DecodeError as H264Error, Decoder as H264Inner};
+use rusty_h264_decoder::{
+    DecodeError as H264Error, Decoder as H264Inner, Decoder16 as H264Deep, YuvFrame16,
+};
 use rusty_vp9::{DecodedFrame as Vp9Frame, Error as Vp9Error, Vp9Decoder};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -59,14 +61,73 @@ fn decode_error(codec: &str, error: impl std::fmt::Display) -> MediaError {
 
 // --------------------------------------------------------------------------- H.264
 
+enum H264Samples {
+    /// 8 bits per sample: nearly all H.264 video.
+    U8(H264Inner),
+    /// 9 to 14 bits. Slower.
+    U16(H264Deep),
+}
+
+impl H264Samples {
+    /// Picks the decoder for a stream by its parameter sets, which name the bit
+    /// depth and chroma format, among others.
+    fn for_stream(param_sets: &[u8]) -> Result<Self, H264Error> {
+        if !matches!(
+            H264Inner::new().decode(param_sets),
+            Err(H264Error::Unsupported(_))
+        ) {
+            return Ok(Self::U8(H264Inner::new()));
+        }
+        match H264Deep::new().decode(param_sets) {
+            Err(error @ H264Error::Unsupported(_)) => Err(error),
+            _ => Ok(Self::U16(H264Deep::new())),
+        }
+    }
+
+    /// Decodes an access unit. Pictures come in decoding order, with their place in
+    /// the display order.
+    fn decode(
+        &mut self,
+        annex_b: &[u8],
+        pts_secs: Option<f64>,
+    ) -> Result<Option<(i32, DecodedPicture)>, H264Error> {
+        Ok(match self {
+            Self::U8(inner) => inner
+                .decode(annex_b)?
+                .map(|f| (inner.last_poc(), h264_frame_to_pic(f, pts_secs))),
+            Self::U16(inner) => inner
+                .decode(annex_b)?
+                .map(|f| (inner.last_poc(), h264_deep_frame_to_pic(f, pts_secs))),
+        })
+    }
+
+    fn flush(&mut self) -> Option<(i32, DecodedPicture)> {
+        match self {
+            Self::U8(inner) => inner
+                .flush()
+                .map(|f| (inner.last_poc(), h264_frame_to_pic(f, None))),
+            Self::U16(inner) => inner
+                .flush()
+                .map(|f| (inner.last_poc(), h264_deep_frame_to_pic(f, None))),
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Self::U8(inner) => *inner = H264Inner::new(),
+            Self::U16(inner) => *inner = H264Deep::new(),
+        }
+    }
+}
+
 struct H264Decoder {
-    inner: H264Inner,
+    inner: H264Samples,
     nal_length_size: usize,
     is_avcc: bool,
     param_sets_annex_b: Vec<u8>,
     sent_param_sets: bool,
     reorder_depth: usize,
-    reorder_buf: Vec<(i32, Option<f64>, YuvFrame)>,
+    reorder_buf: Vec<(i32, DecodedPicture)>,
     au_buf: Vec<u8>,
 }
 
@@ -76,13 +137,10 @@ impl H264Decoder {
         let (nal_length_size, param_sets_annex_b, profile_idc) = parse_avcc_extra(avcc_extra);
         // Constrained Baseline (66) has no B-frames, so emit immediately.
         let reorder_depth = if profile_idc == Some(66) { 0 } else { 4 };
-        // The parameter sets name the bit depth and chroma format, among others.
-        if let Err(error @ H264Error::Unsupported(_)) = H264Inner::new().decode(&param_sets_annex_b)
-        {
-            return Err(decode_error("H.264", error));
-        }
+        let inner = H264Samples::for_stream(&param_sets_annex_b)
+            .map_err(|error| decode_error("H.264", error))?;
         Ok(Self {
-            inner: H264Inner::new(),
+            inner,
             nal_length_size,
             is_avcc,
             param_sets_annex_b,
@@ -94,28 +152,23 @@ impl H264Decoder {
     }
 
     fn flush_reorder(&mut self, out: &mut Vec<DecodedPicture>) {
-        self.reorder_buf.sort_by_key(|(poc, _, _)| *poc);
-        for (_, pts_secs, frame) in self.reorder_buf.drain(..) {
-            out.push(h264_frame_to_pic(frame, pts_secs));
-        }
+        self.reorder_buf.sort_by_key(|(poc, _)| *poc);
+        out.extend(self.reorder_buf.drain(..).map(|(_, picture)| picture));
     }
 
     fn push_decoded(
         &mut self,
-        poc: i32,
-        pts_secs: Option<f64>,
-        frame: YuvFrame,
+        (poc, picture): (i32, DecodedPicture),
         out: &mut Vec<DecodedPicture>,
     ) {
         if self.reorder_depth == 0 {
-            out.push(h264_frame_to_pic(frame, pts_secs));
+            out.push(picture);
             return;
         }
-        self.reorder_buf.push((poc, pts_secs, frame));
+        self.reorder_buf.push((poc, picture));
         if self.reorder_buf.len() > self.reorder_depth {
-            self.reorder_buf.sort_by_key(|(p, _, _)| *p);
-            let (_, pts, f) = self.reorder_buf.remove(0);
-            out.push(h264_frame_to_pic(f, pts));
+            self.reorder_buf.sort_by_key(|(p, _)| *p);
+            out.push(self.reorder_buf.remove(0).1);
         }
     }
 }
@@ -140,50 +193,67 @@ impl VideoCodecDecoder for H264Decoder {
         if self.au_buf.is_empty() {
             return Ok(());
         }
-        let frame = self
+        let decoded = self
             .inner
-            .decode(&self.au_buf)
+            .decode(&self.au_buf, pts_secs)
             .map_err(|e| decode_error("H.264", e))?;
-        if let Some(frame) = frame {
-            let poc = self.inner.last_poc();
-            self.push_decoded(poc, pts_secs, frame, out);
+        if let Some(decoded) = decoded {
+            self.push_decoded(decoded, out);
         }
         Ok(())
     }
 
     fn flush(&mut self, out: &mut Vec<DecodedPicture>) -> Result<(), MediaError> {
-        while let Some(frame) = self.inner.flush() {
-            let poc = self.inner.last_poc();
-            self.push_decoded(poc, None, frame, out);
+        while let Some(decoded) = self.inner.flush() {
+            self.push_decoded(decoded, out);
         }
         self.flush_reorder(out);
         Ok(())
     }
 
     fn reset(&mut self) {
-        self.inner = H264Inner::new();
+        self.inner.reset();
         self.sent_param_sets = false;
         self.reorder_buf.clear();
     }
 }
 
 fn h264_frame_to_pic(frame: YuvFrame, pts_secs: Option<f64>) -> DecodedPicture {
-    let w = frame.width as u32;
-    let h = frame.height as u32;
-    let cw = (w as usize).div_ceil(2);
+    let samples = PlaneSamples::U8 {
+        y: frame.y,
+        u: frame.u,
+        v: frame.v,
+        y_stride: frame.width,
+        uv_stride: frame.width.div_ceil(2),
+    };
+    h264_picture(frame.width, frame.height, samples, pts_secs)
+}
+
+fn h264_deep_frame_to_pic(frame: YuvFrame16, pts_secs: Option<f64>) -> DecodedPicture {
+    let samples = PlaneSamples::U16 {
+        y: frame.y,
+        u: frame.u,
+        v: frame.v,
+        y_stride: frame.width,
+        uv_stride: frame.width.div_ceil(2),
+        bit_depth: frame.bit_depth,
+    };
+    h264_picture(frame.width, frame.height, samples, pts_secs)
+}
+
+fn h264_picture(
+    width: usize,
+    height: usize,
+    samples: PlaneSamples,
+    pts_secs: Option<f64>,
+) -> DecodedPicture {
     DecodedPicture::Yuv(RawVideoFrame {
-        width: w,
-        height: h,
+        width: width as u32,
+        height: height as u32,
         layout: ChromaLayout::Yuv420,
-        samples: PlaneSamples::U8 {
-            y: frame.y,
-            u: frame.u,
-            v: frame.v,
-            y_stride: frame.width,
-            uv_stride: cw,
-        },
+        samples,
         range: YuvRange::Limited,
-        matrix: if h >= 720 {
+        matrix: if height >= 720 {
             YuvStandardMatrix::Bt709
         } else {
             YuvStandardMatrix::Bt601
