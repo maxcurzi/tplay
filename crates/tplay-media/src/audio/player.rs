@@ -10,10 +10,12 @@ use crate::io::{MediaInput, PipeStream, StopFn};
 use crate::{MediaError, OpenError};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::collections::HashMap;
+use std::f32::consts::FRAC_1_SQRT_2;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use symphonia_core::audio::{Channels, Position};
 use symphonia_core::codecs::CodecParameters;
 use symphonia_core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia_core::codecs::registry::CodecRegistry;
@@ -46,6 +48,8 @@ pub enum PureAudioSource {
         duration_secs: Option<f64>,
         tap: Option<Arc<Mutex<AudioTap>>>,
         subtitles: Option<PureAudioSubtitles>,
+        /// Interrupts the read that `format` may be waiting in.
+        interrupt: Arc<AtomicBool>,
     },
     /// Open a local file or HTTP(S) URL.
     Path(String),
@@ -58,6 +62,7 @@ pub struct OpenedAudio {
     format: Box<dyn FormatReader>,
     track_id: u32,
     duration_secs: Option<f64>,
+    interrupt: Arc<AtomicBool>,
 }
 
 impl OpenedAudio {
@@ -140,6 +145,7 @@ impl OpenedAudio {
             duration_secs: self.duration_secs,
             tap,
             subtitles,
+            interrupt: self.interrupt,
         }
     }
 }
@@ -150,7 +156,8 @@ pub fn probe_audio(
     input: MediaInput,
     hint_ext_or_path: Option<&str>,
 ) -> Result<OpenedAudio, MediaError> {
-    let format = probe_format(input, hint_ext_or_path)?;
+    let interrupt = Arc::new(AtomicBool::new(false));
+    let format = probe_format(input.or_stop_on(&interrupt), hint_ext_or_path)?;
     let track_id = select_audio_track(format.as_ref())?;
     if !supports_audio_track(format.as_ref(), track_id) {
         return Err(MediaError::Audio(
@@ -162,6 +169,7 @@ pub fn probe_audio(
         format,
         track_id,
         duration_secs,
+        interrupt,
     })
 }
 
@@ -351,7 +359,7 @@ impl PureAudioPlayer {
         start_at: Option<f64>,
         stop: StopFn,
     ) -> Result<Self, MediaError> {
-        let stop_flag = Arc::new(AtomicBool::new(false));
+        let mut stop_flag = Arc::new(AtomicBool::new(false));
         let seek_gen = Arc::new(AtomicU64::new(0));
         let fatal_error = Arc::new(Mutex::new(None));
 
@@ -362,53 +370,34 @@ impl PureAudioPlayer {
                 duration_secs,
                 tap,
                 subtitles,
-            } => (format, track_id, duration_secs, tap, subtitles),
+                interrupt,
+            } => {
+                stop_flag = interrupt;
+                (format, track_id, duration_secs, tap, subtitles)
+            }
             PureAudioSource::Path(path) => {
-                let (ext_stop, flag_stop) = (Arc::clone(&stop), Arc::clone(&stop_flag));
-                let combined: StopFn =
-                    Arc::new(move || ext_stop() || flag_stop.load(Ordering::Acquire));
-                let (input, _) = MediaInput::open_path(&path, combined)
+                let (input, _) = MediaInput::open_path(&path, Arc::clone(&stop))
                     .map_err(|e: OpenError| MediaError::Audio(e.into_error(&path).to_string()))?;
-                let format = probe_format(input, Some(&path))?;
+                let format = probe_format(input.or_stop_on(&stop_flag), Some(&path))?;
                 let track_id = select_audio_track(format.as_ref())?;
                 let dur = track_duration_secs(format.as_ref(), track_id);
                 (format, track_id, dur, None, None)
             }
             PureAudioSource::Pipe(reader) => {
-                let (ext_stop, flag_stop) = (Arc::clone(&stop), Arc::clone(&stop_flag));
-                let combined: StopFn =
-                    Arc::new(move || ext_stop() || flag_stop.load(Ordering::Acquire));
-                let input = MediaInput::from_pipe(reader, combined);
-                let format = probe_format(input, None)?;
+                let input = MediaInput::from_pipe(reader, Arc::clone(&stop));
+                let format = probe_format(input.or_stop_on(&stop_flag), None)?;
                 let track_id = select_audio_track(format.as_ref())?;
                 let dur = track_duration_secs(format.as_ref(), track_id);
                 (format, track_id, dur, None, None)
             }
         };
 
-        let track = format
-            .tracks()
-            .iter()
-            .find(|t| t.id == track_id)
-            .ok_or_else(|| MediaError::Audio("no audio track found".to_string()))?;
-        let Some(CodecParameters::Audio(audio_params)) = track.codec_params.clone() else {
-            return Err(MediaError::Audio("selected track is not audio".to_string()));
-        };
-        let time_base = track.time_base;
-        let start_offset =
-            time_base.and_then(|tb| tb.calc_time(track.start_ts).map(|t| t.as_secs_f64()));
-
-        let registry = build_codec_registry();
-        let decoder = registry
-            .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
-            .map_err(|e| MediaError::Audio(format!("failed to open audio decoder: {e}")))?;
-
-        let sub_time_bases: HashMap<u32, Option<TimeBase>> = format
-            .tracks()
-            .iter()
-            .filter(|t| t.track_type() == Some(TrackType::Subtitle))
-            .map(|t| (t.id, t.time_base))
-            .collect();
+        let OpenedTrack {
+            decoder,
+            time_base,
+            start_offset,
+        } = open_track(format.as_ref(), track_id)?;
+        let sub_time_bases = subtitle_time_bases(format.as_ref());
 
         let initial_secs = start_at
             .filter(|s| s.is_finite() && *s > 0.0)
@@ -444,6 +433,7 @@ impl PureAudioPlayer {
             sub_time_bases,
             pts_offset_secs,
             start_offset,
+            stream_start_secs: 0.0,
             state: Arc::clone(&state),
             out_rate,
             out_channels,
@@ -619,6 +609,43 @@ pub(crate) fn select_audio_track(format: &dyn FormatReader) -> Result<u32, Media
         .ok_or_else(|| MediaError::Audio("no audio stream found".to_string()))
 }
 
+/// What decoding a track takes.
+struct OpenedTrack {
+    decoder: Box<dyn AudioDecoder>,
+    time_base: Option<TimeBase>,
+    /// The time of its first packet.
+    start_offset: Option<f64>,
+}
+
+fn open_track(format: &dyn FormatReader, track_id: u32) -> Result<OpenedTrack, MediaError> {
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.id == track_id)
+        .ok_or_else(|| MediaError::Audio("no audio track found".to_string()))?;
+    let Some(CodecParameters::Audio(audio_params)) = &track.codec_params else {
+        return Err(MediaError::Audio("selected track is not audio".to_string()));
+    };
+    let decoder = build_codec_registry()
+        .make_audio_decoder(audio_params, &AudioDecoderOptions::default())
+        .map_err(|e| MediaError::Audio(format!("failed to open audio decoder: {e}")))?;
+    let start = track.time_base.and_then(|tb| tb.calc_time(track.start_ts));
+    Ok(OpenedTrack {
+        decoder,
+        time_base: track.time_base,
+        start_offset: start.map(|t| t.as_secs_f64()),
+    })
+}
+
+fn subtitle_time_bases(format: &dyn FormatReader) -> HashMap<u32, Option<TimeBase>> {
+    format
+        .tracks()
+        .iter()
+        .filter(|t| t.track_type() == Some(TrackType::Subtitle))
+        .map(|t| (t.id, t.time_base))
+        .collect()
+}
+
 struct DecodeWorker {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
@@ -628,6 +655,9 @@ struct DecodeWorker {
     sub_time_bases: HashMap<u32, Option<TimeBase>>,
     pts_offset_secs: Option<f64>,
     start_offset: Option<f64>,
+    /// When the current stream begins: later than 0 in the second and later
+    /// streams of a chained Ogg file. It is as far back as the demuxer can seek.
+    stream_start_secs: f64,
     state: Arc<OutputState>,
     out_rate: u32,
     out_channels: usize,
@@ -716,7 +746,8 @@ impl DecodeWorker {
         if seek_id != self.seek_gen.load(Ordering::Acquire) {
             return;
         }
-        let target = target_secs.max(0.0);
+        let stream_start = self.stream_start_secs;
+        let target = target_secs.max(stream_start);
         self.seen_gen = seek_id;
         self.state.clear_and_seek(target, seek_id);
         if let Some(tap) = &self.tap {
@@ -729,7 +760,7 @@ impl DecodeWorker {
         if target > 0.0 && self.pts_offset_secs.is_none() {
             self.pts_offset_secs = Some(self.start_offset.unwrap_or(0.0));
         }
-        let seek_time = if target <= 0.0 {
+        let seek_time = if target <= stream_start {
             self.start_offset.unwrap_or(0.0).max(0.0)
         } else {
             target + self.pts_offset_secs.or(self.start_offset).unwrap_or(0.0)
@@ -746,13 +777,13 @@ impl DecodeWorker {
             .is_ok();
         if seek_ok {
             self.decoder.reset();
-            if target <= 0.0 {
-                self.pts_offset_secs = self.start_offset;
+            if target <= stream_start {
+                self.pts_offset_secs = self.stream_pts_offset();
                 if let Some(subs) = &self.subtitles {
                     subs.sink.clear();
                 }
             }
-            self.discard_until_secs = (target > 0.0).then_some(target);
+            self.discard_until_secs = (target > stream_start).then_some(target);
             self.resync_on_next_frame = false;
         } else {
             self.discard_until_secs = None;
@@ -763,6 +794,30 @@ impl DecodeWorker {
         self.last_pts_secs = target;
         self.eof = false;
         self.tap_finished = false;
+    }
+
+    /// The time of a packet minus this is its time in the whole file. Unknown only
+    /// before the first packet of a file that doesn't say when it starts.
+    fn stream_pts_offset(&self) -> Option<f64> {
+        if self.stream_start_secs > 0.0 {
+            Some(self.start_offset.unwrap_or(0.0) - self.stream_start_secs)
+        } else {
+            self.start_offset
+        }
+    }
+
+    /// Goes on with the next stream of a chained Ogg file, such as the next song of
+    /// a recorded web radio: it has tracks, a codec and times of its own.
+    fn start_next_stream(&mut self) -> Result<(), MediaError> {
+        self.track_id = select_audio_track(self.format.as_ref())?;
+        let track = open_track(self.format.as_ref(), self.track_id)?;
+        self.decoder = track.decoder;
+        self.time_base = track.time_base;
+        self.start_offset = track.start_offset;
+        self.sub_time_bases = subtitle_time_bases(self.format.as_ref());
+        self.stream_start_secs = self.last_pts_secs;
+        self.pts_offset_secs = self.stream_pts_offset();
+        Ok(())
     }
 
     fn decode_one_packet(&mut self) -> bool {
@@ -776,7 +831,13 @@ impl DecodeWorker {
                 return false;
             }
             Err(SymphoniaError::ResetRequired) => {
-                self.decoder.reset();
+                if let Err(err) = self.start_next_stream() {
+                    if let Ok(mut slot) = self.fatal_error.lock() {
+                        slot.get_or_insert_with(|| err.to_string());
+                    }
+                    self.finish_eof();
+                    return false;
+                }
                 return true;
             }
             Err(SymphoniaError::IoError(ref e))
@@ -807,19 +868,19 @@ impl DecodeWorker {
             .time_base
             .and_then(|tb| tb.calc_time(packet.pts).map(|t| t.as_secs_f64()));
 
-        let (frames, in_rate, in_channels) = match self.decoder.decode(&packet) {
+        let (frames, in_rate, channels) = match self.decoder.decode(&packet) {
             Ok(decoded) => {
                 self.consecutive_errors = 0;
                 let frames = decoded.frames();
                 let in_rate = decoded.spec().rate();
-                let in_channels = decoded.spec().channels().count();
-                if frames == 0 || in_rate == 0 || in_channels == 0 {
+                let channels = decoded.spec().channels().clone();
+                if frames == 0 || in_rate == 0 || channels.count() == 0 {
                     return true;
                 }
-                let total = frames * in_channels;
+                let total = frames * channels.count();
                 self.f32_buf.resize(total, 0.0);
                 decoded.copy_to_slice_interleaved(&mut self.f32_buf[..total]);
-                (frames, in_rate, in_channels)
+                (frames, in_rate, channels)
             }
             Err(SymphoniaError::DecodeError(_)) => {
                 self.consecutive_errors += 1;
@@ -845,7 +906,7 @@ impl DecodeWorker {
             }
         };
 
-        self.handle_decoded_f32(frames, in_rate, in_channels, pkt_pts_secs);
+        self.handle_decoded_f32(frames, in_rate, &channels, pkt_pts_secs);
         true
     }
 
@@ -874,7 +935,7 @@ impl DecodeWorker {
         &mut self,
         frames: usize,
         in_rate: u32,
-        in_channels: usize,
+        channels: &Channels,
         pkt_pts_secs: Option<f64>,
     ) {
         let frame_pts = match pkt_pts_secs {
@@ -893,11 +954,11 @@ impl DecodeWorker {
             }
         }
 
-        let total = frames * in_channels;
+        let total = frames * channels.count();
         let out_channels = self.out_channels.max(1);
         remix_channels(
             &self.f32_buf[..total],
-            in_channels,
+            channels,
             out_channels,
             &mut self.remixed_buf,
         );
@@ -1023,9 +1084,72 @@ impl DecodeWorker {
     }
 }
 
-/// Remixes interleaved audio from `in_ch` to `out_ch`.
-pub(crate) fn remix_channels(src: &[f32], in_ch: usize, out_ch: usize, dst: &mut Vec<f32>) {
+/// How loud each channel is in the left and right one of a stereo downmix.
+fn downmix_gains(channels: &Channels) -> Vec<(f32, f32)> {
+    const LEFT: Position = Position::FRONT_LEFT
+        .union(Position::FRONT_LEFT_CENTER)
+        .union(Position::FRONT_LEFT_WIDE);
+    const RIGHT: Position = Position::FRONT_RIGHT
+        .union(Position::FRONT_RIGHT_CENTER)
+        .union(Position::FRONT_RIGHT_WIDE);
+    const SURROUND_LEFT: Position = Position::REAR_LEFT
+        .union(Position::SIDE_LEFT)
+        .union(Position::TOP_FRONT_LEFT)
+        .union(Position::TOP_REAR_LEFT)
+        .union(Position::TOP_SIDE_LEFT);
+    const SURROUND_RIGHT: Position = Position::REAR_RIGHT
+        .union(Position::SIDE_RIGHT)
+        .union(Position::TOP_FRONT_RIGHT)
+        .union(Position::TOP_REAR_RIGHT)
+        .union(Position::TOP_SIDE_RIGHT);
+    const REAR_CENTER: Position = Position::REAR_CENTER.union(Position::TOP_REAR_CENTER);
+
+    let front = Position::FRONT_LEFT | Position::FRONT_RIGHT;
+    let sides = Position::SIDE_LEFT | Position::SIDE_RIGHT;
+    let rears = Position::REAR_LEFT | Position::REAR_RIGHT;
+    let center = Position::FRONT_CENTER;
+    let layout = match channels {
+        Channels::Positioned(positions) => *positions,
+        // The usual layout of so many channels.
+        other => match other.count() {
+            3 => front | center,
+            4 => front | rears,
+            5 => front | center | rears,
+            6 => front | center | Position::LFE1 | rears,
+            7 => front | center | Position::LFE1 | Position::REAR_CENTER | sides,
+            8 => front | center | Position::LFE1 | rears | sides,
+            _ => front,
+        },
+    };
+    let surround_pairs = (layout & SURROUND_LEFT).iter().count();
+    let surround = if surround_pairs > 1 { 0.35 } else { 0.5 };
+    layout
+        .iter()
+        .map(|position| {
+            if LEFT.contains(position) {
+                (1.0, 0.0)
+            } else if RIGHT.contains(position) {
+                (0.0, 1.0)
+            } else if position == Position::FRONT_CENTER {
+                (FRAC_1_SQRT_2, FRAC_1_SQRT_2)
+            } else if SURROUND_LEFT.contains(position) {
+                (surround, 0.0)
+            } else if SURROUND_RIGHT.contains(position) {
+                (0.0, surround)
+            } else if REAR_CENTER.contains(position) {
+                (0.35, 0.35)
+            } else {
+                // The low-frequency effects, for one.
+                (0.0, 0.0)
+            }
+        })
+        .collect()
+}
+
+/// Remixes interleaved audio of `channels` to `out_ch` channels.
+fn remix_channels(src: &[f32], channels: &Channels, out_ch: usize, dst: &mut Vec<f32>) {
     dst.clear();
+    let in_ch = channels.count();
     if in_ch == 0 || out_ch == 0 {
         return;
     }
@@ -1035,6 +1159,18 @@ pub(crate) fn remix_channels(src: &[f32], in_ch: usize, out_ch: usize, dst: &mut
     }
     let frames = src.len() / in_ch;
     dst.reserve(frames * out_ch);
+    if in_ch > 2 && out_ch == 2 {
+        let gains = downmix_gains(channels);
+        for frame in src.chunks_exact(in_ch) {
+            let (mut left, mut right) = (0.0, 0.0);
+            for (sample, (to_left, to_right)) in frame.iter().zip(&gains) {
+                left += sample * to_left;
+                right += sample * to_right;
+            }
+            dst.extend([left, right]);
+        }
+        return;
+    }
     for frame in src.chunks_exact(in_ch) {
         if in_ch == 1 {
             let s = frame[0];
@@ -1044,25 +1180,6 @@ pub(crate) fn remix_channels(src: &[f32], in_ch: usize, out_ch: usize, dst: &mut
         } else if out_ch == 1 {
             let sum: f32 = frame.iter().copied().sum();
             dst.push(sum / in_ch as f32);
-        } else if out_ch == 2 {
-            let (l, r) = match in_ch {
-                6 => {
-                    // 5.1 (FL, FR, FC, LFE, SL, SR)
-                    let c = frame[2] * 0.707_106_77;
-                    (frame[0] + c + frame[4] * 0.5, frame[1] + c + frame[5] * 0.5)
-                }
-                8 => {
-                    // 7.1
-                    let c = frame[2] * 0.707_106_77;
-                    (
-                        frame[0] + c + (frame[4] + frame[6]) * 0.35,
-                        frame[1] + c + (frame[5] + frame[7]) * 0.35,
-                    )
-                }
-                _ => (frame[0], frame[1]),
-            };
-            dst.push(l);
-            dst.push(r);
         } else {
             for ch in 0..out_ch {
                 dst.push(frame.get(ch).copied().unwrap_or(0.0));
@@ -1156,14 +1273,152 @@ mod tests {
     #[test]
     fn test_remix_channels_mono_stereo_and_51() {
         let mut out = Vec::new();
-        remix_channels(&[0.25, -0.5], 1, 2, &mut out);
+        remix_channels(&[0.25, -0.5], &Channels::Discrete(1), 2, &mut out);
         assert_eq!(out, vec![0.25, 0.25, -0.5, -0.5]);
 
-        remix_channels(&[1.0, 0.0, 0.0, 1.0], 2, 1, &mut out);
+        let stereo = Channels::Discrete(2);
+        remix_channels(&[1.0, 0.0, 0.0, 1.0], &stereo, 1, &mut out);
         assert_eq!(out, vec![0.5, 0.5]);
 
-        remix_channels(&[0.2, 0.4, 0.0, 0.0, 0.0, 0.0], 6, 2, &mut out);
+        let surround = Channels::Discrete(6);
+        remix_channels(&[0.2, 0.4, 0.0, 0.0, 0.0, 0.0], &surround, 2, &mut out);
         assert_eq!(out, vec![0.2, 0.4]);
+    }
+
+    #[test]
+    fn test_stereo_downmix_keeps_center_and_surround() {
+        let center = FRAC_1_SQRT_2;
+        let front = Position::FRONT_LEFT | Position::FRONT_RIGHT;
+        let sides = Position::SIDE_LEFT | Position::SIDE_RIGHT;
+        let rears = Position::REAR_LEFT | Position::REAR_RIGHT;
+        let gains = |layout| downmix_gains(&Channels::Positioned(layout));
+
+        // Speech is in the center.
+        assert_eq!(
+            gains(front | Position::FRONT_CENTER),
+            [(1.0, 0.0), (0.0, 1.0), (center, center)]
+        );
+        assert_eq!(
+            gains(front | rears),
+            [(1.0, 0.0), (0.0, 1.0), (0.5, 0.0), (0.0, 0.5)]
+        );
+        assert_eq!(gains(front | rears), downmix_gains(&Channels::Discrete(4)));
+        let five = front | Position::FRONT_CENTER | sides;
+        assert_eq!(gains(five), downmix_gains(&Channels::Discrete(5)));
+        let all = five | Position::LFE1 | rears;
+        assert_eq!(gains(all), downmix_gains(&Channels::Discrete(8)));
+        assert_eq!(
+            gains(all)[2..5],
+            [(center, center), (0.0, 0.0), (0.35, 0.0)]
+        );
+    }
+
+    /// The start of a WAV file; the rest never comes.
+    struct StalledPipe(std::io::Cursor<Vec<u8>>);
+
+    impl std::io::Read for StalledPipe {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.read(buf)? {
+                0 => {
+                    thread::sleep(Duration::from_millis(1));
+                    Err(std::io::ErrorKind::Interrupted.into())
+                }
+                n => Ok(n),
+            }
+        }
+    }
+
+    impl std::io::Seek for StalledPipe {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+
+    impl PipeStream for StalledPipe {
+        fn is_complete(&self) -> bool {
+            false
+        }
+
+        fn waits_for_the_end(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn test_stop_interrupts_a_read_that_waits_for_more() {
+        const PROMISED: u32 = 1 << 20;
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((PROMISED + 36).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        for word in [1u16, 1, 8000, 0, 16000, 0, 2, 16] {
+            wav.extend(word.to_le_bytes());
+        }
+        wav.extend(b"data");
+        wav.extend(PROMISED.to_le_bytes());
+        wav.resize(100_000, 0);
+
+        let never: StopFn = Arc::new(|| false);
+        let pipe = StalledPipe(std::io::Cursor::new(wav));
+        let input = MediaInput::from_pipe(Box::new(pipe), Arc::clone(&never));
+        let source = probe_audio(input, None).unwrap().into_source(None, None);
+        let (done, stopped) = unbounded();
+        thread::spawn(move || {
+            let mut player = PureAudioPlayer::new(source, Some(6.0), never).unwrap();
+            player.resume().unwrap();
+            // Long enough to get to where the bytes end.
+            thread::sleep(Duration::from_millis(500));
+            player.stop().unwrap();
+            let _ = done.send(());
+        });
+        stopped
+            .recv_timeout(Duration::from_secs(10))
+            .expect("stop() hangs");
+    }
+
+    #[test]
+    fn test_chained_ogg_plays_every_stream() {
+        // A recorded web radio: a new stream, here even another codec, per song.
+        let song = |codec: &str, rate: &str, hz: u32| {
+            let tone = format!("sine=f={hz}:r={rate}:d=0.5");
+            let out = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-f", "lavfi", "-i", &tone, "-c:a", codec])
+                .args(["-f", "ogg", "-"])
+                .output()
+                .expect("failed to run ffmpeg");
+            assert!(out.status.success(), "ffmpeg failed to make a test song");
+            out.stdout
+        };
+        let mut file = tempfile::Builder::new().suffix(".ogg").tempfile().unwrap();
+        for (codec, rate, hz) in [("libvorbis", "44100", 440), ("libopus", "48000", 880)] {
+            std::io::Write::write_all(&mut file, &song(codec, rate, hz)).unwrap();
+        }
+
+        let never: StopFn = Arc::new(|| false);
+        let path = file.path().to_str().unwrap();
+        let (input, _) = MediaInput::open_path(path, Arc::clone(&never)).unwrap();
+        let tap = Arc::new(Mutex::new(AudioTap::default()));
+        let opened = probe_audio(input, Some(path)).unwrap();
+        let source = opened.into_source(Some(Arc::clone(&tap)), None);
+        let mut player = PureAudioPlayer::new(source, None, never).unwrap();
+        player.resume().unwrap();
+        for _ in 0..500 {
+            if tap.lock().unwrap().all {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(player.take_error(), None);
+        let tap = tap.lock().unwrap();
+        let (from, until) = (tap.from, tap.until());
+        assert!(from < 0.1, "from {from} s");
+        assert!((0.9..1.2).contains(&until), "until {until} s");
+        let second = tap.around(0.75, 1000);
+        assert!(
+            second.iter().any(|s| s.abs() > 0.05),
+            "the second is silent"
+        );
     }
 
     #[test]

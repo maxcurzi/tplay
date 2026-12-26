@@ -7,8 +7,9 @@ use reqwest::blocking::{Client, Response};
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use symphonia_core::io::MediaSource;
 
 /// Streaming pipe source backed by caller-managed buffering (e.g., a growing temp file).
@@ -22,16 +23,39 @@ pub trait PipeStream: Read + Seek + Send + Sync {
 /// Callback checked while blocking on pipe or network reads.
 pub type StopFn = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// `stop`, or as soon as `flag` is set.
+pub(crate) fn stop_or_flag(stop: StopFn, flag: &Arc<AtomicBool>) -> StopFn {
+    let flag = Arc::clone(flag);
+    Arc::new(move || flag.load(Ordering::Acquire) || stop())
+}
+
+/// Sleeps for `duration`, but fails as soon as `stop` fires.
+fn sleep_unless_stopped(duration: Duration, stop: &StopFn) -> io::Result<()> {
+    let end = Instant::now() + duration;
+    loop {
+        if stop() {
+            return Err(io::Error::other("stopped"));
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(left.min(Duration::from_millis(50)));
+    }
+}
+
 /// Chunk size for YouTube `googlevideo.com` ranged requests (avoids throttling).
 const GOOGLEVIDEO_CHUNK_BYTES: u64 = 10 * 1024 * 1024;
 /// Chunk size for general seekable HTTP streams.
 const HTTP_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 /// Backoff delays between transient HTTP read reconnect attempts.
 const RECONNECT_DELAYS: [Duration; 3] = [
-    Duration::from_secs(0),
-    Duration::from_secs(1),
-    Duration::from_secs(3),
+    Duration::ZERO,
+    Duration::from_millis(if cfg!(test) { 10 } else { 1000 }),
+    Duration::from_millis(if cfg!(test) { 30 } else { 3000 }),
 ];
+/// How far ahead a seek reads on in the response it has: closer than a new request.
+const MAX_READ_AHEAD: u64 = 64 * 1024;
 /// Timeout per HTTP request.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -131,6 +155,8 @@ pub struct HttpRangeReader {
     /// Remaining end (exclusive) of the current ranged response, if bounded.
     response_end: Option<u64>,
     response: Mutex<Option<Response>>,
+    /// Responses in a row that ended without a single byte.
+    empty_responses: usize,
     stop: StopFn,
 }
 
@@ -201,6 +227,7 @@ impl HttpRangeReader {
                 pos: 0,
                 response_end,
                 response: Mutex::new(Some(resp)),
+                empty_responses: 0,
                 stop,
             },
             is_streaming,
@@ -210,15 +237,7 @@ impl HttpRangeReader {
     fn open_range(&self, start: u64) -> io::Result<(Response, Option<u64>)> {
         let mut last_err = None;
         for delay in RECONNECT_DELAYS {
-            if (self.stop)() {
-                return Err(io::Error::other("stopped"));
-            }
-            if !delay.is_zero() {
-                std::thread::sleep(delay);
-                if (self.stop)() {
-                    return Err(io::Error::other("stopped"));
-                }
-            }
+            sleep_unless_stopped(delay, &self.stop)?;
             let end = match self.total_len {
                 Some(total) if start >= total => {
                     return Err(io::Error::new(
@@ -330,42 +349,27 @@ impl Read for HttpRangeReader {
                 }
             };
             match read_result {
-                Ok(0) => {
-                    // End of this ranged chunk (or EOF of the whole resource).
-                    *self.response.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    if !self.seekable {
-                        return Ok(0);
-                    }
-                    if let Some(total) = self.total_len {
-                        if self.pos >= total {
-                            return Ok(0);
-                        }
-                    } else if self.response_end.is_some_and(|end| self.pos < end) {
-                        return Ok(0);
-                    }
-                    continue;
-                }
-                Ok(n) => {
+                Ok(n) if n > 0 => {
                     self.pos += n as u64;
+                    self.empty_responses = 0;
                     return Ok(n);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if self.seekable => {
-                    // Drop the broken connection and reopen at `self.pos`.
+                // The end of this ranged chunk, or a broken connection: the next
+                // request goes on from `self.pos`. The end of the whole resource
+                // is `total_len`, or a server that has no more to send.
+                ended if self.seekable => {
                     *self.response.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    if (self.stop)() {
-                        return Err(io::Error::other("stopped"));
-                    }
-                    match self.open_range(self.pos) {
-                        Ok((resp, resp_end)) => {
-                            *self.response.lock().unwrap_or_else(|e| e.into_inner()) = Some(resp);
-                            self.response_end = resp_end;
-                            continue;
-                        }
-                        Err(_) => return Err(e),
-                    }
+                    let Some(&delay) = RECONNECT_DELAYS.get(self.empty_responses) else {
+                        return ended.and(Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "the server keeps closing the connection",
+                        )));
+                    };
+                    self.empty_responses += 1;
+                    sleep_unless_stopped(delay, &self.stop)?;
                 }
-                Err(e) => return Err(e),
+                ended => return ended,
             }
         }
     }
@@ -385,6 +389,18 @@ impl Seek for HttpRangeReader {
 
         if target == self.pos {
             return Ok(self.pos);
+        }
+        if let Some(ahead) = target.checked_sub(self.pos) {
+            if ahead <= MAX_READ_AHEAD && self.response_end.is_some_and(|end| target < end) {
+                let mut guard = self.response.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(resp) = guard.as_mut() {
+                    let skipped = io::copy(&mut resp.by_ref().take(ahead), &mut io::sink());
+                    if skipped.is_ok_and(|n| n == ahead) {
+                        self.pos = target;
+                        return Ok(self.pos);
+                    }
+                }
+            }
         }
         self.pos = target;
         // Reopen lazily on the next read so consecutive seeks do not send wasted requests.
@@ -441,6 +457,22 @@ impl MediaInput {
             prefix,
             pos: 0,
             rest: Box::new(self),
+        }
+    }
+
+    /// Also stops reading as soon as `flag` is set.
+    #[must_use]
+    pub fn or_stop_on(mut self, flag: &Arc<AtomicBool>) -> Self {
+        self.add_stop_flag(flag);
+        self
+    }
+
+    fn add_stop_flag(&mut self, flag: &Arc<AtomicBool>) {
+        match self {
+            MediaInput::File { .. } => {}
+            MediaInput::Piped(piped) => piped.stop = stop_or_flag(Arc::clone(&piped.stop), flag),
+            MediaInput::Http(http) => http.stop = stop_or_flag(Arc::clone(&http.stop), flag),
+            MediaInput::Prefixed { rest, .. } => rest.add_stop_flag(flag),
         }
     }
 
@@ -538,6 +570,74 @@ mod tests {
         );
         assert_eq!(parse_content_range("bytes 50-99/*"), (Some(99), None));
         assert_eq!(parse_content_range("invalid"), (None, None));
+    }
+
+    /// Serves `0123456789` on localhost, and in one response at most `per_response`
+    /// bytes of what it promised. Counts the requests.
+    fn serve_digits(per_response: usize) -> (String, Arc<Mutex<usize>>) {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/digits", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(0));
+        let counter = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                *counter.lock().unwrap() += 1;
+                let lines = BufReader::new(&stream).lines().map_while(Result::ok);
+                let range = lines
+                    .take_while(|line| !line.is_empty())
+                    .find_map(|line| {
+                        Some(
+                            line.to_lowercase()
+                                .strip_prefix("range: bytes=")?
+                                .to_string(),
+                        )
+                    })
+                    .unwrap();
+                let from: usize = range.split('-').next().unwrap().parse().unwrap();
+                let body = &b"0123456789"[from..];
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-9/10\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body[..body.len().min(per_response)]);
+            }
+        });
+        (url, requests)
+    }
+
+    #[test]
+    fn test_http_goes_on_where_the_connection_broke() {
+        let (url, _) = serve_digits(4);
+        let (mut input, _) = MediaInput::open_path(&url, Arc::new(|| false)).unwrap();
+        let mut all = Vec::new();
+        input.read_to_end(&mut all).unwrap();
+        assert_eq!(&all, b"0123456789");
+    }
+
+    #[test]
+    fn test_http_gives_up_on_a_server_that_sends_nothing() {
+        let (url, requests) = serve_digits(0);
+        let (mut input, _) = MediaInput::open_path(&url, Arc::new(|| false)).unwrap();
+        assert!(input.read(&mut [0; 4]).is_err());
+        assert_eq!(*requests.lock().unwrap(), 1 + RECONNECT_DELAYS.len());
+    }
+
+    #[test]
+    fn test_http_short_skip_keeps_the_connection() {
+        let (url, requests) = serve_digits(10);
+        let (mut input, _) = MediaInput::open_path(&url, Arc::new(|| false)).unwrap();
+        let mut two = [0; 2];
+        input.read_exact(&mut two).unwrap();
+        input.seek(SeekFrom::Current(3)).unwrap();
+        input.read_exact(&mut two).unwrap();
+        assert_eq!((&two, *requests.lock().unwrap()), (b"56", 1));
+        input.seek(SeekFrom::Start(1)).unwrap();
+        input.read_exact(&mut two).unwrap();
+        assert_eq!((&two, *requests.lock().unwrap()), (b"12", 2));
     }
 
     #[test]

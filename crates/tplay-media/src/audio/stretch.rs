@@ -217,6 +217,11 @@ impl Wsola {
             self.exact_pos += self.hop_len as f64 * self.speed;
         }
 
+        // What is left lasts this long at the active speed. The overlap may reach
+        // past it, as it does when a hop has just used up the input.
+        let left = (self.mono_buf.len() as f64 - self.exact_pos).max(0.0) / self.speed;
+        let end = out.len() + left.round() as usize * chs;
+
         // Blend the final overlap with remaining input frames if available so
         // the clip finishes smoothly instead of dropping the tail.
         let center = self.exact_pos.round().max(0.0) as usize;
@@ -245,6 +250,7 @@ impl Wsola {
         } else if !self.overlap.is_empty() {
             out.extend_from_slice(&self.overlap);
         }
+        out.truncate(end);
         self.reset();
     }
 
@@ -484,6 +490,17 @@ mod tests {
         assert!(!wsola.primed);
         assert!(wsola.in_buf.is_empty());
         assert_eq!(wsola.buffered_input_secs(), 0.0);
+    }
+
+    #[test]
+    fn test_flush_ends_where_the_input_does() {
+        // One window: at 2x its first half is all there is to play.
+        let mut wsola = Wsola::new(48_000, 2);
+        wsola.set_speed(2.0);
+        let mut out = Vec::new();
+        wsola.push(&stereo_sine(48_000, 440.0, 0.04), &mut out);
+        wsola.flush(&mut out);
+        assert_eq!(out.len(), 960 * 2);
     }
 
     #[test]
