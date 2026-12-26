@@ -1,0 +1,47 @@
+# Plays about 380 media files in 570 ways, and compares what is seen and heard with
+# tplay 0.14 (tests/regression/README.md).
+name: Regression
+
+on:
+  pull_request:
+    paths: ["src/**", "crates/**", "Cargo.*", "build.rs", "tests/regression/**", ".github/workflows/regression.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: regression-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  TPLAY_CORPUS: ${{ github.workspace }}/../clips
+
+jobs:
+  play:
+    name: Compare with 0.14
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install what tplay needs, and what makes the clips
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev libavfilter-dev libavdevice-dev libavformat-dev libavcodec-dev libswscale-dev libasound2-dev libmpv-dev clang \
+            ffmpeg pulseaudio pulseaudio-utils libasound2-plugins python3-numpy mkvtoolnix gpac mencoder mjpegtools \
+            fdkaac webp libavif-bin libjxl-tools imagemagick lame vorbis-tools opus-tools flac
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          echo "FFMPEG=$(pkg-config --modversion libavcodec libavutil | tr '\n' '-')" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # The FFmpeg bindings only fit the version they were built for.
+          key: ${{ env.FFMPEG }}
+      - run: cargo build --locked --release
+      - name: Play everything
+        # (The system's Python: it has numpy.)
+        run: /usr/bin/python3 tests/regression/run.py check target/release/tplay report.md > log.txt || { tail -5 log.txt; exit 1; }
+      - name: Report
+        if: ${{ !cancelled() }}
+        run: test ! -f report.md || head -c 900000 report.md >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Plays hundreds of files with tplay, and compares what is seen and heard with an older version.
+
+    python3 tests/regression/run.py check TPLAY [REPORT.md] [--ffmpeg]
+    python3 tests/regression/run.py play TPLAY RESULTS.json [case ...]
+    python3 tests/regression/run.py compare OLD.json NEW.json [REPORT.md] [--ffmpeg]
+    python3 tests/regression/run.py baseline RESULTS.json
+    python3 tests/regression/run.py list [case ...]
+
+`check` plays everything, plays what differs from baseline.json.xz again, and fails if
+it is still worse in a way that accepted.json doesn't name. `--ffmpeg` is for a tplay
+that has FFmpeg built in. `case` is a part of a name, or a pattern with `*`.
+See README.md in this folder.
+"""
+
+import concurrent.futures
+import fnmatch
+import json
+import lzma
+import os
+import pathlib
+import sys
+import time
+
+import cases
+import corpus
+
+HERE = pathlib.Path(__file__).parent
+BASELINE = HERE / "baseline.json.xz"
+FOLDER = pathlib.Path(os.environ.get("TPLAY_CORPUS", HERE.parent.parent / "target" / "corpus"))
+
+
+def selected(parts):
+    def fits(name, part):
+        return fnmatch.fnmatchcase(name, part) if "*" in part else part in name
+
+    return [case for case in cases.all_cases() if not parts or any(fits(case.name, part) for part in parts)]
+
+
+def play(tplay, results_file, parts=(), names=None, workers=None):
+    """Plays the cases that `parts` or `names` choose. Returns the results: those in the
+    file, and the new ones."""
+    import sources
+    import watch
+
+    chosen = selected(parts) if names is None else [case for case in cases.all_cases() if case.name in names]
+    paths, problems = corpus.make(FOLDER.absolute(), sorted({case.clip.name for case in chosen}))
+    for name, why in problems.items():
+        print(f"not made: {name}: {why}")
+    chosen = [case for case in chosen if case.clip.name in paths]
+    results_file = pathlib.Path(results_file)
+    results = json.loads(results_file.read_text()) if results_file.exists() else {}
+    server = watch.SoundServer()
+    tplay = pathlib.Path(tplay).resolve()
+    started = time.monotonic()
+
+    def one(case):
+        clip = case.clip
+        image = clip.kind == "image"
+        shown = clip.kind != "music" or clip.about.get("cover", False)
+        try:
+            with sources.offer(case.source, paths[clip.name]) as (what, piped, env):
+                return watch.watch(tplay, [*case.arguments, *what], server, keys=case.keys,
+                                   seconds=case.seconds, length=clip.length, piped=piped, env=env,
+                                   pattern_shown=shown and not (image and clip.about.get("look")),
+                                   **case.watching)  # fmt: skip
+        except Exception as error:  # noqa: BLE001  (goes into the report)
+            return {"harness": repr(error)}
+
+    def note(case, result):
+        results[case.name] = result
+        done = len(noted) + 1
+        noted.append(case.name)
+        if done % 25 == 0 or done == len(chosen):
+            results_file.write_text(json.dumps(results, default=float))
+            print(f"{done} of {len(chosen)} ({time.monotonic() - started:.0f} s)", flush=True)
+
+    noted = []
+    try:
+        workers = workers or int(os.environ.get("TPLAY_WORKERS", 2 * (os.cpu_count() or 2)))
+        with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+            together = [case for case in chosen if not case.alone]
+            for case, result in zip(together, pool.map(one, together)):
+                note(case, result)
+        for case in chosen:
+            if case.alone:  # heavy: what counts is whether it keeps up
+                note(case, one(case))
+    finally:
+        server.close()
+    broken = [name for name in noted if "harness" in results[name]]
+    for name in broken:
+        print(f"could not be played here: {name}: {results[name]['harness']}")
+    return results
+
+
+def check(tplay, report=None, ffmpeg=False):
+    import compare
+
+    old, results_file = compare.load(BASELINE), FOLDER.parent / "regression.json"
+    results_file.unlink(missing_ok=True)
+    new = play(tplay, results_file)
+    # What differs only once was the computer being busy.
+    for _ in range(2):
+        suspects = compare.unexpected(old, new, ffmpeg)
+        if not suspects:
+            break
+        print(f"again, on their own: {len(suspects)} cases")
+        first = {name: new[name] for name in suspects}
+        again = play(tplay, results_file, names=suspects, workers=2)
+        still = set(compare.unexpected(old, again, ffmpeg))
+        new = again | {name: first[name] for name in still & set(first)}
+    results_file.write_text(json.dumps(new, default=float))
+    return compare.main(old, new, report, ffmpeg)
+
+
+if __name__ == "__main__":
+    with_ffmpeg = "--ffmpeg" in sys.argv
+    match [argument for argument in sys.argv[1:] if argument != "--ffmpeg"]:
+        case ["check", tplay, *report]:
+            sys.exit(check(tplay, *report, ffmpeg=with_ffmpeg))
+        case ["play", tplay, results, *parts]:
+            play(tplay, results, parts)
+        case ["compare", old, new, *report]:
+            import compare
+
+            sys.exit(compare.main(compare.load(old), compare.load(new), *report, ffmpeg=with_ffmpeg))
+        case ["baseline", results]:
+            names = {case.name for case in cases.all_cases()}
+            kept = {name: seen for name, seen in json.loads(pathlib.Path(results).read_text()).items() if name in names}
+            data = json.dumps(kept, separators=(",", ":")).encode()
+            BASELINE.write_bytes(lzma.compress(data, preset=9 | lzma.PRESET_EXTREME))
+        case ["list", *parts]:
+            for case_ in selected(parts):
+                print(case_.name)
+        case _:
+            sys.exit(__doc__)

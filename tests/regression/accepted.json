@@ -1,0 +1,105 @@
+[
+  {
+    "why": "a better start: sound and picture keep the times that the file gives them",
+    "what": ["is silent", "ends differently"],
+    "cases": ["time/sound-ends-early.*", "time/sound-starts-late.*"]
+  },
+  {
+    "why": "subtitles that were missing or came at the wrong time before",
+    "what": ["subtitles are different"],
+    "cases": [
+      "subtitles/tx3g-fragmented.mp4", "subtitles/special-text.mkv", "subtitles/no-sound.mkv",
+      "http/subtitles/srt.mkv", "http-no-ranges/subtitles/srt.mkv", "pipe/subtitles/srt.mkv"
+    ]
+  },
+  {
+    "why": "another subtitle track shows at once while paused, not only when it plays on",
+    "what": ["subtitles come at other times"],
+    "cases": ["subtitles-and-jumps/long.mp4"]
+  },
+  {
+    "why": "plays on after a jump back from the end; it stood still before",
+    "what": ["picture is elsewhere", "isn't silent", "sound is elsewhere"],
+    "cases": ["pauses-and-end/*", "stays-at-the-end/*"]
+  },
+  {
+    "why": "goes on with the loop; it stood still before",
+    "what": ["picture is elsewhere", "isn't silent"],
+    "cases": ["loop-after-a-jump/*", "loop/container/matroska.mkv"]
+  },
+  {
+    "why": "no decoder for this video without FFmpeg",
+    "without ffmpeg": true,
+    "waiting": true,
+    "what": ["doesn't play"],
+    "cases": [
+      "h264/lossless.mp4", "h264/high422.mkv", "h264/high422-10bit.mkv", "h264/high444.mkv", "h264/rgb.mkv",
+      "h264/gray.mkv", "h265/422.mkv", "vp8/*", "mpeg1/*", "mpeg2/*", "mpeg4/*", "msmpeg4/*", "wmv/*", "h263/*",
+      "prores/*", "dnxhd/*", "lossless/*", "old/*", "other/jpeg2000.mkv", "other/dirac.mkv", "other/cineform.mov",
+      "other/hap.mov", "other/snow.mkv", "size/odd.mkv", "*/mpeg4/xvid.avi", "*/mpeg4.avi"
+    ]
+  },
+  {
+    "why": "can't read this kind of file without FFmpeg",
+    "without ffmpeg": true,
+    "waiting": true,
+    "what": ["doesn't play"],
+    "cases": [
+      "h264/annexb.ts", "h264/raw.h264", "h265/raw.h265", "mjpeg/camera.avi", "container/transport.ts",
+      "*/container/transport.ts", "container/bluray.m2ts", "container/h265.ts", "container/program.vob",
+      "container/flash-h264.flv", "container/h264.avi", "container/openDML.avi", "container/by-mencoder.avi",
+      "container/h264.asf", "container/broadcast.mxf", "container/edit.nut", "container/tivo.wtv", "container/*.ivf",
+      "container/real.rm", "size/changes-midway.ts", "time/starts-late.ts", "*/h264.ts"
+    ]
+  },
+  {
+    "why": "no decoder for this sound without FFmpeg",
+    "without ffmpeg": true,
+    "waiting": true,
+    "what": ["says", "is silent", "ends differently"],
+    "cases": [
+      "sound/ac3.mkv", "sound/ac3-5.1.mp4", "sound/eac3.*", "sound/dts.mkv", "sound/truehd.mkv", "sound/wavpack.mkv",
+      "sound/tta.mkv", "container/by-mkvmerge-header-stripping.mkv"
+    ]
+  },
+  {
+    "why": "plays the next track, as there is no AC-3 decoder without FFmpeg",
+    "without ffmpeg": true,
+    "waiting": true,
+    "what": ["sound has another pitch"],
+    "cases": ["sound-tracks/ac3-then-aac.mkv"]
+  },
+  {
+    "why": "can't read this kind of music without FFmpeg",
+    "without ffmpeg": true,
+    "waiting": true,
+    "what": ["doesn't play"],
+    "cases": [
+      "music/speex.spx", "music/wave64.w64", "music/sun.au", "music/wma-*", "music/wavpack.wv", "music/true-audio.tta",
+      "music/ac3.ac3", "music/eac3.eac3", "music/dts.dts", "music/truehd.thd", "music/gsm.gsm", "music/g722.g722",
+      "music/real.ra"
+    ]
+  },
+  {
+    "why": "can't read this kind of image without FFmpeg",
+    "without ffmpeg": true,
+    "waiting": true,
+    "what": ["doesn't play"],
+    "cases": [
+      "image/tga.tga", "image/jpeg2000.jp2", "image/jpeg-xl.jxl", "image/dpx.dpx", "image/pcx.pcx", "image/sun.ras",
+      "image/svg.svg"
+    ]
+  },
+  {
+    "why": "live streams need FFmpeg",
+    "without ffmpeg": true,
+    "waiting": true,
+    "what": ["doesn't play"],
+    "cases": ["live/*", "youtube/live"]
+  },
+  {
+    "why": "jumps past the end in both; which picture was the last one before it is chance",
+    "what": ["picture is elsewhere"],
+    "cases": ["held-key/14-times/*"]
+  }
+]
