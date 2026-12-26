@@ -68,6 +68,7 @@ This crate is still in early development, but it already has a lot of features. 
 - [x] Any resolution, aspect ratio, and framerate
 - [x] Use any character set as supported by your terminal
 - [x] Color blocks with up to six pixels per character ([picture modes](#picture-modes))
+- [x] Real pixels, in terminals that can show pictures (experimental)
 - [x] Handy pause/unpause and char map selection [controls](#playback-commands)
 - [x] RGB Colors (on terminals that support RGB colors)
 - [x] Play sounds
@@ -289,7 +290,7 @@ it out (see [Use as a library](#use-as-a-library)).
 | `media` | The file, link or stream to play: a video, music or an image. `-` or nothing plays what is [piped in](#pipes). |
 | `-f`, `--fps` | Forces a specific frame rate (`--fps 23.976`). |
 | `-c`, `--char-map` | Custom characters to draw with, from darkest to brightest. |
-| `-m`, `--mode` | [Picture mode](#picture-modes) to start in, `0` to `9` (default: `0`, ASCII). `--mode 5` is the sharpest. |
+| `-m`, `--mode` | [Picture mode](#picture-modes) to start in, `0` to `9` (default: `0`, ASCII), or `10` for real pixels. `--mode 5` is the sharpest that works in most terminals. |
 | `-g`, `--gray` | Start in grayscale mode |
 | `-w`, `--w-mod` | Columns per character of `--char-map` (default: 1). Use a value of 2 if it is composed of emojis. |
 | `-a`, `--allow-frame-skip` | Experimental frame skip flag. Try to use it if the playback is too slow. |
@@ -374,6 +375,7 @@ What arrives is kept in a temporary file until tplay quits, so that you can skip
 
 # Playback commands
 - `0-9` - change the [picture mode](#picture-modes)
+- `v` - real pixels on/off, in terminals that can show them
 - `space` - toggle pause/unpause
 - `g` - toggle grayscale/color
 - `m` - toggle mute/unmute
@@ -401,8 +403,11 @@ Press a key to switch, or start in one with `--mode`.
 | `6` | Shaded blocks (`░▒▓█`) |
 | `7`, `8` | Black and white, in blocks or in dots |
 | `9` | Braille patterns |
+| `v` | Real pixels, whatever the size of the font (experimental; `--mode 10`). Needs a terminal with the kitty graphics protocol: kitty, Ghostty or WezTerm |
 
 The smaller the font, the finer the picture. In mode `5` and with small characters it comes close to real video.
+
+Real pixels reach the terminal through shared memory, or over ssh through the connection, which is slower. To choose yourself, set `TPLAY_PIXELS_VIA` to `shm`, `file` (a temporary file) or `direct` (through the connection).
 
 # Playback Speed Control
 Speed range: 0.5x to 2.0x with pitch-preserving audio.
@@ -437,6 +442,8 @@ player.toggle_pause();
 player.seek_by(10.0);
 let status = player.status(); // state, position and duration, for a scrub bar
 ```
+
+Before switching to `modes::PIXELS`, ask `pixels_supported()`: other terminals show nothing in that mode.
 
 `Player::start_reader` plays what any `Read` supplies instead of a file or a link.
 

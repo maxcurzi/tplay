@@ -108,6 +108,8 @@ pub struct Terminal {
     /// Pixel mode: encodes pictures; whether one is on screen.
     pixel_encoder: pixels::Encoder,
     pixels_shown: bool,
+    /// Text may cover the picture (a closed popup's): blank its cells.
+    uncover_picture: bool,
     /// Host rectangles on top of the video, and which positions of the
     /// rectangle (row by row) they cover.
     overlays: Vec<Viewport>,
@@ -177,6 +179,7 @@ impl Terminal {
             mask: Vec::new(),
             pixel_encoder: pixels::Encoder::new(),
             pixels_shown: false,
+            uncover_picture: false,
             w_mod: w_mod.max(1) as usize,
             frame_cols: 0,
             char_width: 1,
@@ -239,6 +242,7 @@ impl Terminal {
     fn redraw_all(&mut self) {
         self.prev_rgb.clear();
         self.prev_chars.clear();
+        self.uncover_picture = true;
         self.redraw_pending = true;
     }
 
@@ -504,17 +508,14 @@ impl Terminal {
         }
     }
 
-    /// Fills a rectangle with spaces (pixel mode: clears the cells the text
-    /// modes drew, whose backgrounds would cover the picture).
-    fn blank(&self, (x, y): (u16, u16), width: u16, height: u16) -> IOResult<()> {
-        let mut buf = Vec::new();
+    /// Appends spaces for the video's cells, except where overlays are. (Text is
+    /// shown on top of the picture, so what is left of it has to go.)
+    fn blank_video(&self, buf: &mut Vec<u8>) {
         buf.extend_from_slice(b"\x1b[0m");
-        let spaces = " ".repeat(width as usize);
-        for row in 0..height {
-            push_cursor_to(&mut buf, (y + row) as usize + 1, x as usize + 1);
-            buf.extend_from_slice(spaces.as_bytes());
+        let spaces = " ".repeat(self.terminal_width as usize);
+        for row in 0..self.video_height() {
+            self.push_text(buf, row as usize, 0, &spaces);
         }
-        self.write_out(&buf)
     }
 
     /// Writes `buf` under the host's output lock (unless the layout changed).
@@ -537,22 +538,25 @@ impl Terminal {
             // Made for a bigger rectangle (a resize is in flight): skip it.
             return Ok(false);
         }
-        if !self.pixels_shown {
-            // Entering pixel mode: clear the cells the text modes drew (their
-            // backgrounds would cover the picture), once.
-            self.blank(self.origin, self.terminal_width, rows_for_video)?;
-            self.pixels_shown = true;
-            self.prev_rgb.clear();
-            self.prev_chars.clear();
-        }
         self.wait_until_due();
         let started = std::time::Instant::now();
         let x = self.origin.0 + (self.terminal_width - picture.cols) / 2;
         let y = self.origin.1 + (rows_for_video - picture.rows) / 2;
         let mut buf = std::mem::take(&mut self.out_buf);
         buf.clear();
+        if !self.pixels_shown || self.uncover_picture {
+            // Entering pixel mode, or drawing everything again.
+            self.blank_video(&mut buf);
+            self.pixels_shown = true;
+            self.uncover_picture = false;
+            self.prev_rgb.clear();
+            self.prev_chars.clear();
+            self.pixel_encoder.choose_medium();
+        }
         push_cursor_to(&mut buf, y as usize + 1, x as usize + 1);
-        self.pixel_encoder.encode(picture, &mut buf)?;
+        let gray = self.use_grayscale.then(|| to_gray(&picture.rgb));
+        let rgb = gray.as_deref().unwrap_or(&picture.rgb);
+        self.pixel_encoder.encode(picture, rgb, &mut buf)?;
         self.write_out(&buf)?;
         pixels::record(
             self.pixel_encoder.medium,
@@ -1023,6 +1027,22 @@ mod tests {
         terminal.subtitle_box_covers(1);
         assert!(terminal.prev_rgb.is_empty());
         assert!(terminal.redraw_pending);
+    }
+
+    #[test]
+    fn test_blanks_the_picture_around_popups() {
+        let mut terminal = test_terminal(1);
+        (terminal.terminal_width, terminal.terminal_height) = (4, 2);
+        terminal.overlays = vec![Viewport {
+            x: 1,
+            y: 1,
+            width: 2,
+            height: 1,
+        }];
+        terminal.rebuild_mask();
+        let mut buf = Vec::new();
+        terminal.blank_video(&mut buf);
+        assert_eq!(buf, b"\x1b[0m\x1b[1;1H    \x1b[2;1H \x1b[2;4H ");
     }
 
     #[test]
