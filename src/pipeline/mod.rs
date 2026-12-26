@@ -7,7 +7,10 @@
 //! - `music`: Draws something for media that is only sound: its cover, or bars that follow it.
 //! - `piped`: Keeps what comes through a pipe, so that it can be played while it arrives.
 //! - `runner`: Implements the main functionality for running the ASCII animation, including frame rate control and output.
+//! - `video_decoder`: Facade over the pure-Rust `tplay-media` backend and optional FFmpeg backend.
 pub mod char_maps;
+#[cfg(feature = "ffmpeg")]
+pub mod ffmpeg_video;
 pub mod frames;
 pub mod image_pipeline;
 pub mod music;

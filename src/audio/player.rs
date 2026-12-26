@@ -1,32 +1,176 @@
-//! This is the high level module for the audio player, it simply provides a
-//! basic structure that contains the audio player instance (depending on which
-//! audio backend is used). It also defines a trait AudioPlayerControls, which
-//! serves as the interface that audio backends are expected to implement.
-use crate::{MyError, common::sync::Cancel, pipeline::piped::PipedReader};
+//! High-level audio player wrapper, [`AudioSource`], and the
+//! [`AudioPlayerControls`] trait.
+#[cfg(feature = "ffmpeg")]
+use crate::audio::ffmpeg_player::FfmpegAudioPlayer;
+#[cfg(feature = "ffmpeg")]
+use crate::pipeline::piped::PipedReader;
+#[cfg(feature = "ffmpeg")]
+use crate::subtitle::SubtitleStore;
+use crate::{MyError, common::sync::Cancel};
+use std::sync::Arc;
+#[cfg(feature = "ffmpeg")]
+use std::sync::Mutex;
 use std::time::Duration;
+#[cfg(feature = "ffmpeg")]
+use tplay_media::audio::AudioTap;
+use tplay_media::audio::{OpenedAudio, PureAudioPlayer};
+use tplay_media::io::StopFn;
 
-#[cfg(not(feature = "rodio_audio"))]
-use super::mpv_player::MpvAudioPlayer as BackendAudioPlayer;
+/// Where [`AudioPlayer`] reads audio from.
+pub(crate) enum AudioSource {
+    /// Sound that `tplay-media` can play.
+    Pure(Box<OpenedAudio>),
+    /// A local file or URL, for FFmpeg.
+    #[cfg(feature = "ffmpeg")]
+    Path(String),
+    /// What comes through a pipe, for FFmpeg.
+    #[cfg(feature = "ffmpeg")]
+    Piped(PipedReader),
+    /// Reuse an already-opened FFmpeg demuxer.
+    #[cfg(feature = "ffmpeg")]
+    FfmpegOpened {
+        input: ffmpeg_next::format::context::Input,
+        tap: Option<Arc<Mutex<AudioTap>>>,
+        subtitles: Option<(
+            Arc<SubtitleStore>,
+            Vec<crate::pipeline::ffmpeg_video::SubtitleDecoderTrack>,
+        )>,
+    },
+}
 
-#[cfg(feature = "rodio_audio")]
-use super::rodio_player::RodioAudioPlayer as BackendAudioPlayer;
+enum AudioBackend {
+    Pure(PureAudioPlayer),
+    #[cfg(feature = "ffmpeg")]
+    Ffmpeg(FfmpegAudioPlayer),
+}
 
 pub struct AudioPlayer {
-    pub player: BackendAudioPlayer,
+    pub player: AudioPlayerInner,
+}
+
+struct EndOnDrop(Cancel);
+
+impl Drop for EndOnDrop {
+    fn drop(&mut self) {
+        self.0.playback_ended();
+    }
+}
+
+pub struct AudioPlayerInner {
+    // Dropped before `backend` so blocked `Opened` streaming readers wake before worker join.
+    _end: EndOnDrop,
+    backend: AudioBackend,
+}
+
+fn cancel_to_stop(cancel: &Cancel) -> StopFn {
+    let cancel = cancel.clone();
+    Arc::new(move || cancel.is_cancelled())
 }
 
 impl AudioPlayer {
-    /// Opens `input_file`, to play from `start_at` seconds (or the top). If it
-    /// comes through a pipe, `piped` supplies the same. Gives up when `cancel` is set.
-    pub fn new(
-        input_file: &str,
-        piped: Option<PipedReader>,
+    /// Opens `source` to play from `start_at` seconds (or the top). Gives up
+    /// when `cancel` is set.
+    pub(crate) fn new(
+        source: AudioSource,
         start_at: Option<f64>,
         cancel: &Cancel,
     ) -> Result<Self, MyError> {
-        let player = BackendAudioPlayer::new(input_file, piped, start_at, cancel)?;
+        let stop = cancel_to_stop(cancel);
+        let backend = match source {
+            AudioSource::Pure(sound) => {
+                AudioBackend::Pure(PureAudioPlayer::new(*sound, start_at, stop)?)
+            }
+            #[cfg(feature = "ffmpeg")]
+            source => AudioBackend::Ffmpeg(FfmpegAudioPlayer::new(source, start_at, cancel)?),
+        };
+        Ok(Self {
+            player: AudioPlayerInner {
+                _end: EndOnDrop(cancel.clone()),
+                backend,
+            },
+        })
+    }
+}
 
-        Ok(Self { player })
+macro_rules! delegate_audio {
+    ($self:expr, $method:ident $(, $arg:expr)*) => {
+        match &mut $self.backend {
+            AudioBackend::Pure(p) => p.$method($($arg),*).map_err(MyError::from),
+            #[cfg(feature = "ffmpeg")]
+            AudioBackend::Ffmpeg(p) => p.$method($($arg),*),
+        }
+    };
+}
+
+macro_rules! delegate_audio_raw {
+    ($self:expr, $method:ident $(, $arg:expr)*) => {
+        match &mut $self.backend {
+            AudioBackend::Pure(p) => p.$method($($arg),*),
+            #[cfg(feature = "ffmpeg")]
+            AudioBackend::Ffmpeg(p) => p.$method($($arg),*),
+        }
+    };
+}
+
+macro_rules! delegate_audio_ref {
+    ($self:expr, $method:ident $(, $arg:expr)*) => {
+        match &$self.backend {
+            AudioBackend::Pure(p) => p.$method($($arg),*),
+            #[cfg(feature = "ffmpeg")]
+            AudioBackend::Ffmpeg(p) => p.$method($($arg),*),
+        }
+    };
+}
+
+impl AudioPlayerControls for AudioPlayerInner {
+    fn pause(&mut self) -> Result<(), MyError> {
+        delegate_audio!(self, pause)
+    }
+    fn resume(&mut self) -> Result<(), MyError> {
+        delegate_audio!(self, resume)
+    }
+    fn stop(&mut self) -> Result<(), MyError> {
+        self._end.0.playback_ended();
+        delegate_audio!(self, stop)
+    }
+    fn volume_up(&mut self) -> Result<(), MyError> {
+        delegate_audio!(self, volume_up)
+    }
+    fn volume_down(&mut self) -> Result<(), MyError> {
+        delegate_audio!(self, volume_down)
+    }
+    fn set_volume(&mut self, percent: f64) -> Result<(), MyError> {
+        delegate_audio!(self, set_volume, percent)
+    }
+    fn rewind(&mut self) -> Result<(), MyError> {
+        delegate_audio!(self, rewind)
+    }
+    fn toggle_mute(&mut self) -> Result<(), MyError> {
+        delegate_audio!(self, toggle_mute)
+    }
+    fn seek(&mut self, seconds: f64) -> Result<(), MyError> {
+        delegate_audio!(self, seek, seconds)
+    }
+    fn seek_absolute(&mut self, seconds: f64) -> Result<(), MyError> {
+        delegate_audio!(self, seek_absolute, seconds)
+    }
+    fn seek_percent(&mut self, pct: f64) -> Result<(), MyError> {
+        delegate_audio!(self, seek_percent, pct)
+    }
+    fn get_position(&self) -> Duration {
+        delegate_audio_ref!(self, get_position)
+    }
+    fn get_active_speed(&self) -> f64 {
+        delegate_audio_ref!(self, get_active_speed)
+    }
+    fn take_error(&mut self) -> Option<String> {
+        delegate_audio_raw!(self, take_error)
+    }
+    fn set_speed(&mut self, speed: f64) -> Result<(), MyError> {
+        delegate_audio!(self, set_speed, speed)
+    }
+    fn get_speed(&self) -> f64 {
+        delegate_audio_ref!(self, get_speed)
     }
 }
 
@@ -34,25 +178,20 @@ pub trait AudioPlayerControls {
     fn pause(&mut self) -> Result<(), MyError>;
     fn resume(&mut self) -> Result<(), MyError>;
     fn stop(&mut self) -> Result<(), MyError>;
-    fn mute(&mut self) -> Result<(), MyError>;
     fn volume_up(&mut self) -> Result<(), MyError>;
     fn volume_down(&mut self) -> Result<(), MyError>;
     /// Sets the volume, in percent (100: unchanged level).
     fn set_volume(&mut self, percent: f64) -> Result<(), MyError>;
-    fn unmute(&mut self) -> Result<(), MyError>;
     fn rewind(&mut self) -> Result<(), MyError>;
     fn toggle_mute(&mut self) -> Result<(), MyError>;
     fn seek(&mut self, seconds: f64) -> Result<(), MyError>;
     fn seek_absolute(&mut self, seconds: f64) -> Result<(), MyError>;
     fn seek_percent(&mut self, pct: f64) -> Result<(), MyError>;
-    fn cycle_subtitle(&mut self) -> Result<(), MyError>;
-    fn toggle_subtitle(&mut self) -> Result<(), MyError>;
-    fn get_subtitle_text(&self) -> Option<String>;
     fn get_position(&self) -> Duration;
-    /// Whether there is nothing to play (any more): the sound couldn't be opened.
-    fn has_nothing_to_play(&self) -> bool {
-        false
-    }
+    /// Active playback speed currently coming out of the audio queue.
+    fn get_active_speed(&self) -> f64;
+    /// Fatal audio decode/resampling error, if one occurred.
+    fn take_error(&mut self) -> Option<String>;
     /// Sets the playback speed multiplier (pitch-preserving).
     /// Speed is clamped to range 0.5 to 2.0.
     fn set_speed(&mut self, speed: f64) -> Result<(), MyError>;

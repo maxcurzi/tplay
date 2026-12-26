@@ -9,7 +9,7 @@
 //! clock therefore runs on its own between samples and is steered gently
 //! toward each new sample; only a large difference (a seek) jumps it.
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Tells work that can block for long (yt-dlp, opening a network stream) that
 /// playback was stopped or has ended, so it gives up instead of finishing first.
@@ -53,6 +53,8 @@ pub struct PlaybackStatus {
     started: AtomicBool,
     /// The media has played to its end.
     ended: AtomicBool,
+    /// Something that the viewer should know.
+    notice: OnceLock<String>,
 }
 
 impl PlaybackStatus {
@@ -88,11 +90,18 @@ impl PlaybackStatus {
     pub fn has_ended(&self) -> bool {
         self.ended.load(Ordering::Relaxed)
     }
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.get().map(String::as_str)
+    }
+    pub fn set_notice(&self, notice: String) {
+        let _ = self.notice.set(notice);
+    }
     pub fn set_ended(&self, ended: bool) {
         self.ended.store(ended, Ordering::Relaxed);
     }
 }
 use std::time::{Duration, Instant};
+use tplay_media::duration_from_secs;
 
 /// A sample further than this from the running clock is a jump (seek,
 /// replay): take it as is instead of steering toward it.
@@ -144,7 +153,7 @@ impl PlaybackClock {
             .lock()
             .map(|a| *a)
             .unwrap_or((0.0, Instant::now()));
-        Duration::from_secs_f64(Self::position_at(anchor, Instant::now(), paused, speed).max(0.0))
+        duration_from_secs(Self::position_at(anchor, Instant::now(), paused, speed))
     }
 
     pub fn set_paused(&self, paused: bool) {

@@ -8,7 +8,7 @@ on:
   pull_request:
   workflow_dispatch:
   schedule:
-    # Weekly, as new versions of FFmpeg, mpv or Rust can break the build too.
+    # Weekly, as new versions of FFmpeg or Rust can break the build too.
     - cron: "17 5 * * 1"
 
 permissions:
@@ -23,7 +23,7 @@ env:
 
 jobs:
   linux:
-    name: Linux (${{ matrix.os }})
+    name: Linux (${{ matrix.os }}, pure-Rust)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     strategy:
@@ -32,36 +32,61 @@ jobs:
         os: [ubuntu-24.04, ubuntu-26.04]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install what the README lists
+      - name: Install pure-Rust prerequisites (ffmpeg CLI only generates test clips)
         run: |
           sudo apt-get update
-          sudo apt-get install -y libssl-dev ffmpeg libavfilter-dev libavdevice-dev libavformat-dev libavcodec-dev libswscale-dev libasound2-dev libmpv-dev clang
+          sudo apt-get install -y libssl-dev libasound2-dev pkg-config ffmpeg
           rustup toolchain install stable --profile minimal --component rustfmt
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Formatting
+        run: cargo fmt --check
+      - name: Tests
+        run: cargo test --workspace --locked
+      - name: The library on its own
+        run: cargo check --workspace --locked --lib --no-default-features
+      - name: Examples
+        run: cargo check --locked --examples
+      - name: Documentation
+        run: cargo doc --workspace --locked --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: The package as crates.io gets it
+        run: cargo package --workspace --locked
+      - name: Playback
+        run: |
+          cargo build --locked --release
+          python3 tests/playback.py target/release/tplay
+
+  linux-ffmpeg:
+    name: Linux (optional --features ffmpeg)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install optional FFmpeg development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev ffmpeg libavfilter-dev libavdevice-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev libasound2-dev clang
+          rustup toolchain install stable --profile minimal
           rustup default stable
           ffmpeg -version | head -1
           echo "FFMPEG=$(pkg-config --modversion libavcodec libavutil | tr '\n' '-')" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # The FFmpeg bindings only fit the version they were built for.
-          key: ${{ env.FFMPEG }}
-      - name: Formatting
-        run: cargo fmt --check
+          key: ffmpeg-${{ env.FFMPEG }}
       - name: Tests
-        run: cargo test --locked
-      - name: Tests with the rodio backend
-        run: cargo test --locked --no-default-features --features cli,rodio_audio
-      - name: The library on its own
-        run: cargo check --locked --lib --no-default-features --features mpv
+        run: cargo test --workspace --locked --features ffmpeg
+      - name: Library without CLI
+        run: cargo check --locked --lib --no-default-features --features ffmpeg
       - name: Documentation
-        run: cargo doc --locked --no-deps
+        run: cargo doc --locked --no-deps --features ffmpeg
         env:
           RUSTDOCFLAGS: -D warnings
-      - name: The package as crates.io gets it
-        run: cargo package --locked
       - name: Playback
         run: |
-          cargo build --locked --release
-          python3 tests/playback.py target/release/tplay
+          cargo build --locked --release --features ffmpeg
+          python3 tests/playback.py --with-ffmpeg target/release/tplay
 
   oldest-rust:
     name: Oldest supported Rust
@@ -72,54 +97,44 @@ jobs:
       - name: Install the version that Cargo.toml names
         run: |
           sudo apt-get update
-          sudo apt-get install -y libssl-dev libavfilter-dev libavdevice-dev libavformat-dev libavcodec-dev libswscale-dev libmpv-dev clang
+          sudo apt-get install -y libssl-dev libasound2-dev pkg-config libavfilter-dev libavdevice-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev clang
           version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
           rustup toolchain install "$version" --profile minimal
           rustup default "$version"
           echo "FFMPEG=$(pkg-config --modversion libavcodec libavutil | tr '\n' '-')" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # The FFmpeg bindings only fit the version they were built for.
-          key: ${{ env.FFMPEG }}
-      - run: cargo check --locked
+          key: msrv-${{ env.FFMPEG }}
+      - run: cargo check --workspace --locked && cargo check --locked --features ffmpeg
 
   macos:
-    name: macOS
+    name: macOS (pure-Rust)
     runs-on: macos-latest
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install what the README lists
+      - name: Install ffmpeg CLI only for generating playback test clips
         run: |
           brew update
-          brew install pkgconf cmake ffmpeg mpv
+          brew install ffmpeg
           rustup toolchain install stable --profile minimal
           rustup default stable
-          echo "PKG_CONFIG_PATH=$(brew --prefix)/lib/pkgconfig:$(brew --prefix)/share/pkgconfig:$(brew --prefix ffmpeg)/lib/pkgconfig" >> "$GITHUB_ENV"
-          ffmpeg -version | head -1
-          echo "FFMPEG=$(PKG_CONFIG_PATH="$(brew --prefix ffmpeg)/lib/pkgconfig" pkg-config --modversion libavcodec libavutil | tr '\n' '-')" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          # The FFmpeg bindings only fit the version they were built for.
-          key: ${{ env.FFMPEG }}
       - name: Tests
-        run: cargo test --locked
+        run: cargo test --workspace --locked
       - name: Playback
         run: |
           cargo build --locked --release
           python3 tests/playback.py target/release/tplay
 
   windows:
-    name: Windows
+    name: Windows (pure-Rust)
     runs-on: windows-latest
     timeout-minutes: 60
-    env:
-      # As in the README.
-      BINDGEN_EXTRA_CLANG_ARGS: -D__IMMINTRIN_H -D__X86INTRIN_H
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install what the README lists
+      - name: Install MSYS2 Rust (ffmpeg CLI only generates test clips)
         id: msys2
         uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
         with:
@@ -128,16 +143,11 @@ jobs:
           install: >-
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-rust
-            mingw-w64-ucrt-x86_64-clang
-            mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-ffmpeg
-            mingw-w64-ucrt-x86_64-mpv
       - name: Tests
         shell: msys2 {0}
         run: |
-          ffmpeg -version | head -1
-          export LIBCLANG_PATH="$(cygpath -m /ucrt64/bin)"
-          cargo test --locked
+          cargo test --workspace --locked
           cargo build --locked --release
       - name: Playback
         shell: pwsh

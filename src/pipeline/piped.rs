@@ -14,6 +14,16 @@ use std::{
 };
 use tempfile::{NamedTempFile, TempPath};
 
+impl tplay_media::PipeStream for PipedReader {
+    fn is_complete(&self) -> bool {
+        PipedReader::is_complete(self)
+    }
+
+    fn waits_for_the_end(&self) -> bool {
+        PipedReader::waits_for_the_end(self)
+    }
+}
+
 /// How often waiting for more looks whether playback was stopped.
 const LOOK_UP_EVERY: Duration = Duration::from_millis(50);
 
@@ -147,22 +157,15 @@ pub struct PipedReader {
 }
 
 impl PipedReader {
-    /// Like `read`, but waits until there is something, or playback is stopped.
-    #[cfg(not(feature = "rodio_audio"))]
-    pub fn read_waiting(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            match self.read(buf) {
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                read => return read,
-            }
-        }
+    /// Whether the underlying pipe has finished sending all bytes.
+    pub(crate) fn is_complete(&self) -> bool {
+        self.progress.arrived().all
     }
 
-    /// How much there is in all, once that is known.
-    #[cfg(not(feature = "rodio_audio"))]
-    pub fn size(&self) -> Option<u64> {
-        let arrived = self.progress.arrived();
-        arrived.all.then_some(arrived.bytes)
+    /// Whether forward seeks past currently arrived bytes wait for the pipe
+    /// (true for MP4/MOV, whose `moov` table can sit at the end).
+    pub(crate) fn waits_for_the_end(&self) -> bool {
+        self.waits_for_the_end
     }
 }
 

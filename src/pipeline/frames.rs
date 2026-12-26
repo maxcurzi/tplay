@@ -3,27 +3,39 @@
 //! This module contains the `FrameIterator` enum and its associated functions for handling
 //! different media types such as images, videos, and animated GIFs. It also includes helper
 //! functions to open and process media files, as well as downloading and opening YouTube videos.
+#[cfg(feature = "ffmpeg")]
+use crate::pipeline::ffmpeg_video;
 use crate::{
+    audio::player::AudioSource,
     common::{errors::*, sync::Cancel},
     downloader::youtube,
     pipeline::{
-        music::Music,
+        music::{self, Music},
         piped::Piped,
-        video_decoder::{self, OpenError, VideoDecoder},
+        video_decoder::{
+            self, OpenError, VideoDecoder, make_subtitle_store_and_sink, open_pure_decoder,
+        },
     },
+    subtitle::SubtitleStore,
 };
-use either::Either;
+#[cfg(feature = "ffmpeg")]
 use ffmpeg_next::{format::context::Input, format::stream::Disposition, media::Type};
 use gif;
-use image::{DynamicImage, ImageReader};
-use libwebp_sys as webp;
+use image::{AnimationDecoder, DynamicImage, ImageReader, codecs::webp::WebPDecoder};
 use std::{
     fs::File,
-    io::{Read, Write},
+    io::{BufReader, Read, Write},
     path::Path,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tempfile::{TempDir, TempPath, tempdir};
+#[cfg(not(feature = "ffmpeg"))]
+use tplay_media::Unsupported;
+use tplay_media::{
+    AudioTap, MediaError, MediaInput, OpenedAudio, ProbedMedia, StopFn, is_http_url, probe_audio,
+    probe_video,
+};
 use url::Url;
 
 /// An iterator over the frames of a media file.
@@ -50,23 +62,17 @@ pub enum FrameIterator {
 }
 
 /// A named struct for storing the data returned by `open_media`.
-///
-/// # Fields
-///
-/// * `frame_iter` - A `FrameIterator` for iterating over the frames of the media file.
-/// * `fps` - The frame rate of the media file, if available.
-/// * `audio_path` - The path to the audio track of the media file, if available.
-/// * `has_subtitles` - Whether the media file has subtitle tracks.
-/// * `piped` - What comes through a pipe, if that is what is played.
-/// * `downloaded` - Where the media file is, if it had to be downloaded.
 #[derive(Default)]
 pub struct MediaData {
     pub frame_iter: FrameIterator,
     pub fps: Option<f64>,
-    pub audio_path: Option<Either<TempPath, String>>,
-    pub has_subtitles: bool,
+    pub audio: Option<AudioSource>,
+    pub subtitles: Option<Arc<SubtitleStore>>,
     pub piped: Option<Piped>,
     pub downloaded: Option<TempDir>,
+    pub downloaded_file: Option<TempPath>,
+    /// Something that the viewer should know.
+    pub notice: Option<String>,
 }
 
 impl Default for FrameIterator {
@@ -136,21 +142,33 @@ impl FrameIterator {
         }
     }
 
-    pub fn reset(&mut self) {
+    /// Starts over. Returns false if it can't, as with a stream that can't be
+    /// rewound.
+    pub fn reset(&mut self) -> bool {
         match self {
-            FrameIterator::Image(_) => {
-                // For a single image, reset is a no-op, since there's only one frame
-            }
-            FrameIterator::Video(video) => {
-                video.reset();
-            }
-            FrameIterator::Music(music) => {
-                music.seek_to(0.0);
-            }
+            // For a single image, reset is a no-op, since there's only one frame
+            FrameIterator::Image(_) => true,
+            FrameIterator::Video(video) => video.reset(),
+            FrameIterator::Music(music) => music.seek_to(0.0),
             FrameIterator::AnimatedImage { current_frame, .. } => {
                 *current_frame = 0;
+                true
             }
         }
+    }
+
+    /// Why there are no more pictures, if it isn't the end.
+    pub fn take_error(&mut self) -> Option<MyError> {
+        match self {
+            FrameIterator::Video(video) => video.take_error(),
+            _ => None,
+        }
+    }
+
+    /// Whether the sound is over before the next picture is due: a clock that
+    /// follows the sound never gets there.
+    pub fn ends_before_next(&self) -> bool {
+        matches!(self, FrameIterator::Music(music) if music.ends_before_next())
     }
 
     /// Checks if the media has reached the end (no more frames available).
@@ -329,9 +347,9 @@ pub fn open_media(
     cancel: &Cancel,
 ) -> Result<MediaData, MyError> {
     // Check for streaming protocol URLs (RTSP, RTMP, SRT, UDP, etc.)
-    // These go directly to FFmpeg without downloading or domain checks.
-    if video_decoder::is_stream_url(&path) && !path.starts_with("http") {
-        return open_playable(&path, cancel);
+    // These require FFmpeg (`--features ffmpeg`).
+    if video_decoder::is_stream_url(&path) && !is_http_url(&path) {
+        return open_ffmpeg_only(&path, cancel);
     }
 
     // Check if the path is a URL
@@ -346,19 +364,21 @@ pub fn open_media(
                 if let Some((decoder, audio)) =
                     open_youtube_stream(get_urls, YOUTUBE_GIVE_UP_AFTER, cancel)
                 {
+                    let subtitles = decoder.subtitles();
                     let frame_iter = FrameIterator::Video(decoder);
                     let fps = frame_iter.source_fps();
                     return Ok(MediaData {
                         frame_iter,
                         fps,
-                        audio_path: Some(Either::Right(audio)),
+                        audio: Some(audio),
+                        subtitles,
                         ..Default::default()
                     });
                 }
                 // Fall back to full download
                 let video = youtube::download_video(path.as_str(), browser.as_deref(), cancel)?;
                 let mut media = open_playable(path_str(&video)?, cancel)?;
-                media.audio_path = Some(Either::Left(video));
+                media.downloaded_file = Some(video);
                 return Ok(media);
             } else {
                 let url_str = url.as_str().to_string();
@@ -383,15 +403,18 @@ pub fn open_media(
                         | Some("tiff")
                         | Some("ico")
                 );
-                // Streaming manifests (m3u8, mpd) must be opened directly by FFmpeg;
-                // downloading them locally will fail because they contain relative URLs.
+                // Streaming manifests (m3u8, mpd) require FFmpeg (`--features ffmpeg`).
                 let is_streaming_manifest = matches!(ext, Some("m3u8") | Some("mpd"));
+
+                if is_streaming_manifest {
+                    return open_ffmpeg_only(&url_str, cancel);
+                }
 
                 if !is_image {
                     match open_playable(&url_str, cancel) {
                         Ok(media) => return Ok(media),
                         // (Nor after a stop: that interrupts it, and nobody wants it.)
-                        Err(e) if is_streaming_manifest || cancel.is_cancelled() => return Err(e),
+                        Err(e) if cancel.is_cancelled() => return Err(e),
                         Err(_) => {} // fall through to download for regular files
                     }
                 }
@@ -428,17 +451,28 @@ pub fn open_piped(
         piped.wait_until_complete(cancel);
         return kind.open(piped.path(), cancel);
     }
-    let mut media = playable(video_decoder::open_piped_input(&piped, cancel)?, false)?;
-    if media.has_sound {
-        if cfg!(feature = "rodio_audio") {
-            // The rodio backend reads the whole file first.
-            piped.wait_until_complete(cancel);
+    let opened = open_pure(&Origin::Piped(&piped), cancel).map_err(|e| e.into_error("the pipe"));
+    let mut media = match opened {
+        Ok(data) => data,
+        Err(err) => {
+            #[cfg(feature = "ffmpeg")]
+            {
+                let _ = err;
+                let mut ff =
+                    ffmpeg_playable(ffmpeg_video::open_piped_input(&piped, cancel)?, false)?;
+                if ff.has_sound && ff.data.audio.is_none() {
+                    ff.data.audio = Some(AudioSource::Piped(piped.reader(cancel)?));
+                }
+                ff.data
+            }
+            #[cfg(not(feature = "ffmpeg"))]
+            {
+                return Err(err);
+            }
         }
-        let path = path_str(piped.path())?;
-        media.data.audio_path = Some(Either::Right(path.to_string()));
-    }
-    media.data.piped = Some(piped);
-    Ok(media.data)
+    };
+    media.piped = Some(piped);
+    Ok(media)
 }
 
 /// How a file has to be opened.
@@ -485,7 +519,7 @@ impl Kind {
         let (frame_iter, fps) = match self {
             Kind::Image => (open_image(path)?, None),
             Kind::Gif => open_gif(path).map(|(frames, fps)| (frames, Some(fps)))?,
-            Kind::Webp => open_webp(path).map(|(frames, fps)| (frames, Some(fps)))?,
+            Kind::Webp => open_webp(path)?,
             Kind::Other => return open_playable(path_str(path)?, cancel),
         };
         Ok(MediaData {
@@ -513,45 +547,270 @@ fn path_str(path: &Path) -> Result<&str, MyError> {
         .ok_or_else(|| MyError::Application(ERROR_OPENING_VIDEO.to_string()))
 }
 
-/// Opens a video or music, from a path or a URL that FFmpeg can read by itself.
+/// What kind of stream it is, by its address.
+#[cfg(not(feature = "ffmpeg"))]
+fn stream_name(url: &str) -> String {
+    match url.split_once("://") {
+        Some(("http" | "https", rest)) if rest.contains(".mpd") => "A DASH stream".to_string(),
+        Some(("http" | "https", _)) | None => "An HLS stream".to_string(),
+        Some((protocol, _)) => format!("A stream by {}", protocol.to_uppercase()),
+    }
+}
+
+/// Opens a stream protocol or manifest that requires FFmpeg.
+fn open_ffmpeg_only(path: &str, cancel: &Cancel) -> Result<MediaData, MyError> {
+    #[cfg(feature = "ffmpeg")]
+    {
+        open_ffmpeg_playable(path, cancel)
+    }
+    #[cfg(not(feature = "ffmpeg"))]
+    {
+        let _ = cancel;
+        Err(MyError::NeedsFfmpeg(format!(
+            "{} needs tplay with",
+            stream_name(path)
+        )))
+    }
+}
+
+/// Opens a video or music file/URL using pure-Rust first, falling back to
+/// FFmpeg when compiled with `--features ffmpeg`.
 fn open_playable(path: &str, cancel: &Cancel) -> Result<MediaData, MyError> {
+    match open_pure_playable(path, cancel) {
+        Ok(data) => Ok(data),
+        Err(OpenError::Forbidden) => Err(OpenError::Forbidden.into_error(path)),
+        Err(err) if cancel.is_cancelled() => Err(err.into_error(path)),
+        Err(err) => {
+            #[cfg(feature = "ffmpeg")]
+            {
+                let _ = err;
+                open_ffmpeg_playable(path, cancel)
+            }
+            #[cfg(not(feature = "ffmpeg"))]
+            {
+                Err(err.into_error(path))
+            }
+        }
+    }
+}
+
+fn cancel_stop(cancel: &Cancel) -> StopFn {
+    let cancel = cancel.clone();
+    Arc::new(move || cancel.is_cancelled())
+}
+
+fn open_pure_playable(path: &str, cancel: &Cancel) -> Result<MediaData, OpenError> {
+    #[cfg(target_os = "linux")]
+    if tplay_media::V4l2Capture::is_device_path(path) {
+        let capture = tplay_media::V4l2Capture::open(path, &cancel_stop(cancel))
+            .map_err(|e| OpenError::Other(MyError::from(e)))?;
+        let frame_iter = FrameIterator::Video(VideoDecoder::from_v4l2(capture));
+        let fps = frame_iter.source_fps();
+        return Ok(MediaData {
+            frame_iter,
+            fps,
+            ..Default::default()
+        });
+    }
+
+    open_pure(&Origin::Path(path), cancel)
+}
+
+/// Where media come from.
+enum Origin<'a> {
+    /// A file path or a URL.
+    Path(&'a str),
+    Piped(&'a Piped),
+}
+
+impl Origin<'_> {
+    /// Also returns whether it is a network stream.
+    fn open(&self, cancel: &Cancel) -> Result<(MediaInput, bool), OpenError> {
+        match self {
+            Origin::Path(path) => Ok(MediaInput::open_path(path, cancel_stop(cancel))?),
+            Origin::Piped(piped) => {
+                let reader = piped.reader(cancel);
+                let reader = reader.map_err(|e| OpenError::Other(MyError::from(e)))?;
+                let input = MediaInput::from_pipe(Box::new(reader), cancel_stop(cancel));
+                Ok((input, false))
+            }
+        }
+    }
+
+    fn name(&self) -> Option<&str> {
+        match self {
+            Origin::Path(path) => Some(path),
+            Origin::Piped(_) => None,
+        }
+    }
+
+    /// Its sound, for FFmpeg to play.
+    #[cfg(feature = "ffmpeg")]
+    fn sound_for_ffmpeg(&self, cancel: &Cancel) -> Result<AudioSource, MyError> {
+        Ok(match self {
+            Origin::Path(path) => AudioSource::Path((*path).to_string()),
+            Origin::Piped(piped) => AudioSource::Piped(piped.reader(cancel)?),
+        })
+    }
+}
+
+/// Opens a video or music without FFmpeg.
+fn open_pure(origin: &Origin, cancel: &Cancel) -> Result<MediaData, OpenError> {
+    let other = |error| OpenError::Other(MyError::from(error));
+    let (input, is_streaming) = origin.open(cancel)?;
+    let (demuxer, has_audio) = match probe_video(input).map_err(other)? {
+        ProbedMedia::Video { demuxer, has_audio } => (demuxer, has_audio),
+        ProbedMedia::NoVideo(input) => {
+            let input = match input {
+                Some(input) => input,
+                None => origin.open(cancel)?.0,
+            };
+            let sound = probe_audio(input, origin.name()).map_err(other)?;
+            return open_music(sound, is_streaming).map_err(OpenError::Other);
+        }
+    };
+    let decoder = open_pure_decoder(demuxer, is_streaming).map_err(OpenError::Other)?;
+    let subtitles = decoder.subtitles();
+    let frame_iter = FrameIterator::Video(decoder);
+    let mut media = MediaData {
+        fps: frame_iter.source_fps(),
+        frame_iter,
+        subtitles,
+        ..Default::default()
+    };
+    if has_audio {
+        let sound = (origin.open(cancel))
+            .map_err(|e| MediaError::Open(e.into_error("the sound").to_string()))
+            .and_then(|(input, _)| probe_audio(input, None));
+        match sound {
+            #[cfg(feature = "ffmpeg")]
+            Ok(sound) if sound.passed_over().is_some() => {
+                media.audio = Some(origin.sound_for_ffmpeg(cancel).map_err(OpenError::Other)?);
+            }
+            Ok(sound) => {
+                media.notice = (sound.passed_over()).map(|codec| {
+                    format!("{codec} needs FFmpeg: playing another track. {SEE_HELP}")
+                });
+                media.audio = Some(AudioSource::Pure(Box::new(sound)));
+            }
+            #[cfg(feature = "ffmpeg")]
+            Err(_) => {
+                media.audio = Some(origin.sound_for_ffmpeg(cancel).map_err(OpenError::Other)?);
+            }
+            // Better to see it without the sound than not at all.
+            #[cfg(not(feature = "ffmpeg"))]
+            Err(error) => {
+                let why = match error {
+                    MediaError::Unsupported(Unsupported::AudioCodec(codec)) => {
+                        format!("{codec} needs FFmpeg. {SEE_HELP}")
+                    }
+                    error => error.to_string(),
+                };
+                media.notice = Some(format!("No sound: {why}"));
+            }
+        }
+    }
+    Ok(media)
+}
+
+/// Where to read more, short enough for a notice.
+const SEE_HELP: &str = "See github.com/maxcurzi/tplay#ffmpeg";
+
+fn open_music(mut sound: OpenedAudio, is_streaming: bool) -> Result<MediaData, MyError> {
+    let passed_over = sound.passed_over().map(str::to_string);
+    if cfg!(feature = "ffmpeg")
+        && let Some(codec) = passed_over
+    {
+        // FFmpeg plays the right one.
+        return Err(MyError::Audio(format!("{codec} can't be decoded")));
+    }
+    let cover_image = sound.extract_cover_art(music::normalize_cover);
+    let tap = Arc::new(Mutex::new(AudioTap::default()));
+    let frame_iter = FrameIterator::Music(Box::new(Music::new(
+        cover_image,
+        sound.duration_secs(),
+        is_streaming,
+        Arc::clone(&tap),
+    )));
+    let (subtitles, sink) = make_subtitle_store_and_sink(sound.subtitle_tracks());
+    sound = sound.with_tap(tap);
+    if let Some(sink) = sink {
+        sound = sound.with_subtitles(sink);
+    }
+    Ok(MediaData {
+        fps: frame_iter.source_fps(),
+        frame_iter,
+        audio: Some(AudioSource::Pure(Box::new(sound))),
+        subtitles,
+        ..Default::default()
+    })
+}
+
+#[cfg(feature = "ffmpeg")]
+fn open_ffmpeg_playable(path: &str, cancel: &Cancel) -> Result<MediaData, MyError> {
     let (input, is_streaming) =
-        video_decoder::open_input(path, cancel).map_err(|e| e.into_error(path))?;
-    let mut media = playable(input, is_streaming)?;
-    if media.has_sound {
-        media.data.audio_path = Some(Either::Right(path.to_string()));
+        ffmpeg_video::open_input(path, cancel).map_err(|e| e.into_error(path))?;
+    let mut media = ffmpeg_playable(input, is_streaming)?;
+    if media.has_sound && media.data.audio.is_none() {
+        media.data.audio = Some(AudioSource::Path(path.to_string()));
     }
     Ok(media.data)
 }
 
+#[cfg(feature = "ffmpeg")]
 struct Playable {
     data: MediaData,
     has_sound: bool,
 }
 
-/// What to show for something FFmpeg has opened.
-fn playable(input: Input, is_streaming: bool) -> Result<Playable, MyError> {
+#[cfg(feature = "ffmpeg")]
+fn ffmpeg_playable(input: Input, is_streaming: bool) -> Result<Playable, MyError> {
     let has = |kind| input.streams().any(|s| s.parameters().medium() == kind);
-    let (has_sound, has_subtitles) = (has(Type::Audio), has(Type::Subtitle));
-    // The cover of a song counts as a video stream too.
+    let has_sound = has(Type::Audio);
     let has_video = input.streams().any(|s| {
         s.parameters().medium() == Type::Video
             && !s.disposition().contains(Disposition::ATTACHED_PIC)
     });
-    let frame_iter = if has_video || !has_sound {
-        FrameIterator::Video(VideoDecoder::with_input(input, is_streaming)?)
+    if has_video || !has_sound {
+        let decoder = ffmpeg_video::FfmpegVideoDecoder::with_input(input, is_streaming)?;
+        let subtitles = decoder.subtitles();
+        let frame_iter = FrameIterator::Video(VideoDecoder::from_ffmpeg(decoder));
+        Ok(Playable {
+            data: MediaData {
+                fps: frame_iter.source_fps(),
+                frame_iter,
+                subtitles,
+                ..Default::default()
+            },
+            has_sound,
+        })
     } else {
-        FrameIterator::Music(Box::new(Music::new(input, is_streaming)?))
-    };
-    Ok(Playable {
-        data: MediaData {
-            fps: frame_iter.source_fps(),
-            frame_iter,
-            has_subtitles,
-            ..Default::default()
-        },
-        has_sound,
-    })
+        let cover_image = music::cover(&input);
+        let duration = (input.duration() > 0).then(|| input.duration() as f64 / 1_000_000.0);
+        let (subtitles, subtitle_decoders) = ffmpeg_video::open_subtitle_tracks(&input);
+        let opened_subs = subtitles.clone().map(|store| (store, subtitle_decoders));
+        let tap = Arc::new(Mutex::new(AudioTap::default()));
+        let frame_iter = FrameIterator::Music(Box::new(Music::new(
+            cover_image,
+            duration,
+            is_streaming,
+            Arc::clone(&tap),
+        )));
+        Ok(Playable {
+            data: MediaData {
+                fps: frame_iter.source_fps(),
+                frame_iter,
+                audio: Some(AudioSource::FfmpegOpened {
+                    input,
+                    tap: Some(tap),
+                    subtitles: opened_subs,
+                }),
+                subtitles,
+                ..Default::default()
+            },
+            has_sound: true,
+        })
+    }
 }
 
 /// Writes the content downloaded from a url to a file.
@@ -616,7 +875,7 @@ fn open_image(path: &Path) -> Result<FrameIterator, MyError> {
 /// How long to keep trying for YouTube URLs that work before downloading.
 const YOUTUBE_GIVE_UP_AFTER: Duration = Duration::from_secs(15);
 
-/// Opens a YouTube video for streaming. Returns its decoder and the URL of its
+/// Opens a YouTube video for streaming. Returns its decoder and its
 /// audio, or `None` if it can't be streamed and has to be downloaded.
 ///
 /// YouTube answers some of the URLs it hands out with 403 Forbidden: some only
@@ -630,7 +889,7 @@ fn open_youtube_stream(
     mut get_urls: impl FnMut() -> Option<youtube::StreamUrls>,
     give_up_after: Duration,
     cancel: &Cancel,
-) -> Option<(VideoDecoder, String)> {
+) -> Option<(VideoDecoder, AudioSource)> {
     const MAX_PAIRS: usize = 5;
     const RETRY_EVERY: Duration = Duration::from_millis(500);
     // Newest first.
@@ -663,33 +922,21 @@ fn open_youtube_stream(
     }
 }
 
-/// Opens the video of a pair of URLs, if its audio can be played as well: MPV
-/// stays silent on a URL it can't open, and without audio the playback clock
-/// never moves, so the picture would freeze.
+/// Opens the video of a pair of URLs, if its audio can be opened as well:
+/// without audio the playback clock never moves, so the picture would freeze.
 fn open_pair(
     urls: &youtube::StreamUrls,
     cancel: &Cancel,
-) -> Result<(VideoDecoder, String), OpenError> {
-    // Separate audio track when the format isn't muxed; otherwise MPV plays the
-    // audio of the same stream.
+) -> Result<(VideoDecoder, AudioSource), OpenError> {
+    // Separate audio track when the format isn't muxed; otherwise the audio
+    // player opens the same stream.
     let audio = urls.audio.as_ref().unwrap_or(&urls.video);
-    check_served(audio)?;
-    Ok((VideoDecoder::try_open(&urls.video, cancel)?, audio.clone()))
-}
-
-/// Checks that the server answers a normal (open-ended) request for this URL,
-/// as MPV will make. Only the headers are read.
-fn check_served(url: &str) -> Result<(), OpenError> {
-    let other = |e: reqwest::Error| OpenError::Other(MyError::Application(e.to_string()));
-    let response = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .and_then(|client| client.get(url).header("Range", "bytes=0-").send())
-        .map_err(other)?;
-    if response.status() == reqwest::StatusCode::FORBIDDEN {
-        return Err(OpenError::Forbidden);
-    }
-    response.error_for_status().map(|_| ()).map_err(other)
+    let (input, _) = MediaInput::open_path(audio, cancel_stop(cancel))?;
+    let sound = probe_audio(input, None).map(|sound| AudioSource::Pure(Box::new(sound)));
+    #[cfg(feature = "ffmpeg")]
+    let sound = sound.or_else(|_| Ok(AudioSource::Path(audio.clone())));
+    let sound = sound.map_err(|e: MediaError| OpenError::Other(MyError::from(e)))?;
+    Ok((VideoDecoder::try_open(&urls.video, cancel)?, sound))
 }
 
 /// Opens the specified animated GIF file and returns a `FrameIterator`.
@@ -750,78 +997,59 @@ fn open_gif(path: &Path) -> Result<(FrameIterator, f64), MyError> {
     ))
 }
 
-/// Opens the specified animated WEBP file and returns a `FrameIterator`.
-///
-/// This helper function opens an animated WEBP file and creates a `FrameIterator::AnimatedWebp`
-/// variant containing all the frames of the animation.
-///
-/// # Arguments
-///
-/// * `path` - A reference to the path of the animated WEBP file.
-///
-/// # Returns
-///
-/// A `Result` containing a `FrameIterator` and fps if the animated WEBP file is successfully opened, or a
-/// `MyError` if an error occurs.
-fn open_webp(path: &Path) -> Result<(FrameIterator, f64), MyError> {
-    let mut file = File::open(path).map_err(|e| {
+/// Opens a static or animated WebP file using pure-Rust `image-webp`.
+fn open_webp(path: &Path) -> Result<(FrameIterator, Option<f64>), MyError> {
+    let file = File::open(path).map_err(|e| {
         MyError::Application(format!("{error}: {e:?}", error = ERROR_OPENING_RESOURCE))
     })?;
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf)?;
-    let mut frames = Vec::new();
-    let mut first_timestamp: i32 = i32::MAX;
-    let mut last_timestamp: i32 = i32::MIN;
-    // this code is based on the code example here:
-    // https://developers.google.com/speed/webp/docs/container-api#webpanimdecoder_api
-    unsafe {
-        let mut options = webp::WebPAnimDecoderOptions {
-            color_mode: webp::WEBP_CSP_MODE::MODE_RGBA,
-            use_threads: 0,
-            padding: [0, 0, 0, 0, 0, 0, 0],
-        };
-        webp::WebPAnimDecoderOptionsInit(&mut options);
-        let dec = webp::WebPAnimDecoderNew(
-            &webp::WebPData {
-                bytes: buf.as_ptr(),
-                size: buf.len(),
-            },
-            &options,
-        );
-        let mut info = webp::WebPAnimInfo::default();
-        webp::WebPAnimDecoderGetInfo(dec, &mut info);
-        let frame_sz = (info.canvas_width * info.canvas_height * 4) as usize;
-        for _ in 0..info.loop_count {
-            while webp::WebPAnimDecoderHasMoreFrames(dec) != 0 {
-                let mut buf: *mut u8 = std::ptr::null_mut();
-                let mut timestamp: i32 = 0;
-                webp::WebPAnimDecoderGetNext(dec, &mut buf, &mut timestamp);
-                first_timestamp = first_timestamp.min(timestamp);
-                last_timestamp = last_timestamp.max(timestamp);
-                if let Some(image) = image::RgbaImage::from_raw(
-                    info.canvas_width,
-                    info.canvas_height,
-                    std::slice::from_raw_parts(buf, frame_sz).to_vec(),
-                ) {
-                    frames.push(DynamicImage::ImageRgba8(image));
-                } else {
-                    // eprintln!("Failed to decode frame");
-                }
-            }
-            webp::WebPAnimDecoderReset(dec);
-        }
-        webp::WebPAnimDecoderDelete(dec);
+    let decoder = WebPDecoder::new(BufReader::new(file)).map_err(|e| {
+        MyError::Application(format!("{error}: {e:?}", error = ERROR_DECODING_IMAGE))
+    })?;
+    if !decoder.has_animation() {
+        let img = DynamicImage::from_decoder(decoder).map_err(|e| {
+            MyError::Application(format!("{error}: {e:?}", error = ERROR_DECODING_IMAGE))
+        })?;
+        return Ok((FrameIterator::Image(Some(img)), None));
     }
 
-    // fps is only an average across all frames, there is no per frame delay modelling
-    let fps = frames.len() as f64
-        / ((last_timestamp.saturating_sub(first_timestamp).max(1)) as f64 / 1000.0);
+    let loop_count = decoder.loop_count();
+    let mut frames = Vec::new();
+    let mut total_ms = 0.0_f64;
+    for frame in decoder.into_frames() {
+        let frame = frame.map_err(|e| {
+            MyError::Application(format!("{error}: {e:?}", error = ERROR_DECODING_IMAGE))
+        })?;
+        let (num, den) = frame.delay().numer_denom_ms();
+        // Clamp zero/tiny delays to 10 ms (matching browser defaults) to avoid spinning.
+        total_ms += (f64::from(num) / f64::from(den.max(1))).max(10.0);
+        frames.push(DynamicImage::ImageRgba8(frame.into_buffer()));
+    }
+    if frames.is_empty() {
+        return Err(MyError::Application(format!(
+            "{ERROR_DECODING_IMAGE}: WebP contains no frames"
+        )));
+    }
+    // fps is an average across all frames, matching open_gif.
+    let fps = frames.len() as f64 / (total_ms / 1000.0).max(0.01);
+    // Repeat finite loops (>1), capped to prevent runaway memory usage; infinite
+    // animations play one pass (matching GIF and `-l` / `--loop-playback`).
+    const MAX_EXPANDED_FRAMES: usize = 10_000;
+    if let image::metadata::LoopCount::Finite(n) = loop_count {
+        let base_len = frames.len();
+        let copies = (n.get() as usize).min(MAX_EXPANDED_FRAMES / base_len.max(1));
+        if copies > 1 {
+            let base = frames.clone();
+            for _ in 1..copies {
+                frames.extend(base.iter().cloned());
+            }
+        }
+    }
     Ok((
         FrameIterator::AnimatedImage {
             frames,
             current_frame: 0,
         },
-        fps,
+        Some(fps),
     ))
 }
 
@@ -952,7 +1180,7 @@ mod tests {
         use std::io::{BufRead, BufReader};
         use std::sync::{Arc, Mutex};
 
-        let file = video_decoder::tests::create_test_video();
+        let file = video_decoder::tests::create_test_video_with_sound();
         let video = Arc::new(std::fs::read(file.path()).unwrap());
         let later = Arc::new(Mutex::new(0));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1008,9 +1236,9 @@ mod tests {
     }
 
     /// Runs `open_youtube_stream` on (video, audio) paths handed out in turn, and
-    /// nothing after that. Returns the audio path it chose and how many times it
-    /// asked for URLs.
-    fn open_from(pairs: &[(&str, &str)], give_up_after: Duration) -> (Option<String>, usize) {
+    /// nothing after that. Returns whether it opened one, and how many times it asked
+    /// for URLs.
+    fn open_from(pairs: &[(&str, &str)], give_up_after: Duration) -> (bool, usize) {
         let base = serve_test_video();
         let mut asked = 0;
         let get_urls = || {
@@ -1022,10 +1250,7 @@ mod tests {
             })
         };
         let opened = open_youtube_stream(get_urls, give_up_after, &Cancel::default());
-        (
-            opened.map(|(_, audio)| audio.replace(&format!("{base}/"), "")),
-            asked,
-        )
+        (opened.is_some(), asked)
     }
 
     const PLENTY: Duration = Duration::from_secs(30);
@@ -1050,10 +1275,7 @@ mod tests {
 
     #[test]
     fn test_youtube_stream_opens_the_first_good_pair() {
-        assert_eq!(
-            open_from(&[("ok/v", "ok/a")], PLENTY),
-            (Some("ok/a".into()), 1)
-        );
+        assert_eq!(open_from(&[("ok/v", "ok/a")], PLENTY), (true, 1));
     }
 
     #[test]
@@ -1064,7 +1286,7 @@ mod tests {
             ("refused/v2", "ok/a2"),
             ("ok/v3", "ok/a3"),
         ];
-        assert_eq!(open_from(&pairs, PLENTY), (Some("ok/a3".into()), 3));
+        assert_eq!(open_from(&pairs, PLENTY), (true, 3));
     }
 
     #[test]
@@ -1076,8 +1298,8 @@ mod tests {
             ("ok/v2", "refused/a2"),
             ("missing/v3", "ok/a3"),
         ];
-        assert_eq!(open_from(&pairs, PLENTY).0, Some("later/a1".into()));
-        assert_eq!(open_from(&pairs[..1], PLENTY).0, Some("later/a1".into()));
+        assert!(open_from(&pairs, PLENTY).0);
+        assert!(open_from(&pairs[..1], PLENTY).0);
     }
 
     #[test]
@@ -1085,13 +1307,13 @@ mod tests {
         // Refused for good: when the time is up.
         let refused = [("refused/v", "ok/a"); 20];
         let (opened, asked) = open_from(&refused, Duration::from_millis(700));
-        assert_eq!(opened, None);
+        assert!(!opened);
         assert!(asked <= 5, "{asked}");
         // Any other error, in the video or in the audio: at once.
-        assert_eq!(open_from(&[("missing/v", "ok/a")], PLENTY), (None, 1));
-        assert_eq!(open_from(&[("ok/v", "missing/a")], PLENTY), (None, 1));
+        assert_eq!(open_from(&[("missing/v", "ok/a")], PLENTY), (false, 1));
+        assert_eq!(open_from(&[("ok/v", "missing/a")], PLENTY), (false, 1));
         // No URLs at all: at once.
-        assert_eq!(open_from(&[], PLENTY), (None, 1));
+        assert_eq!(open_from(&[], PLENTY), (false, 1));
     }
 
     #[test]
@@ -1102,7 +1324,7 @@ mod tests {
         let get_urls = || {
             asked += 1;
             if asked == 2 {
-                std::thread::sleep(Duration::from_millis(400)); // a slow yt-dlp
+                std::thread::sleep(Duration::from_millis(1600)); // a slow yt-dlp
             }
             let (video, audio) = pairs[asked - 1];
             Some(youtube::StreamUrls {
@@ -1111,7 +1333,135 @@ mod tests {
             })
         };
         assert!(
-            open_youtube_stream(get_urls, Duration::from_millis(300), &Cancel::default()).is_some()
+            open_youtube_stream(get_urls, Duration::from_millis(1500), &Cancel::default())
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn test_video_with_sound_that_cannot_be_decoded() {
+        let dir = tempdir().unwrap();
+        let open = |name: &str, options: &[&str]| {
+            let path = dir.path().join(name);
+            let status = std::process::Command::new("ffmpeg")
+                .args(["-y", "-v", "error"])
+                .args(["-f", "lavfi", "-i", "testsrc2=s=64x64:r=10:d=1"])
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anullsrc=cl=5.1:d=1",
+                    "-c:v",
+                    "libx264",
+                ])
+                .args(options)
+                .arg(&path)
+                .status()
+                .expect("failed to run ffmpeg");
+            assert!(status.success());
+            let path = path.to_str().unwrap().to_string();
+            open_media(path, None, &Cancel::default()).unwrap()
+        };
+        // AC-3 first, which is the default track, and then AAC.
+        let maps = ["-map", "0", "-map", "1", "-map", "1"];
+        let codecs = ["-c:a:0", "ac3", "-c:a:1", "aac", "-ac:a:1", "2"];
+        for (name, options, sound) in [
+            ("two.mkv", &[maps, codecs].concat()[..], true),
+            ("surround.mp4", &["-c:a", "aac"], true),
+            ("one.mkv", &["-c:a", "ac3"], false),
+        ] {
+            let mut media = open(name, options);
+            assert!(media.frame_iter.next().is_some());
+            let without_ffmpeg = matches!(media.audio, Some(AudioSource::Pure(_)));
+            if cfg!(feature = "ffmpeg") {
+                // FFmpeg plays the first track.
+                assert!(media.audio.is_some() && media.notice.is_none());
+                assert_eq!(without_ffmpeg, name == "surround.mp4");
+            } else {
+                assert_eq!(without_ffmpeg, sound, "{name}");
+                let notice = media.notice.unwrap_or_default();
+                assert_eq!(notice.contains("AC-3 needs FFmpeg"), name != "surround.mp4");
+                assert!(notice.len() < 80, "{notice}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(not(feature = "ffmpeg"))]
+    fn test_what_needs_ffmpeg() {
+        let dir = tempdir().unwrap();
+        for (name, codec, expected) in [
+            ("a.avi", "mpeg4", "AVI files need"),
+            ("a.ts", "libx264", "MPEG-TS files need"),
+            ("a.mkv", "mpeg4", "MPEG-4 video needs"),
+            ("a.mp4", "mpeg4", "MPEG-4 video needs"),
+        ] {
+            let path = dir.path().join(name);
+            let made = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=64x64:d=1"])
+                .args(["-pix_fmt", "yuv420p", "-c:v", codec])
+                .arg(&path)
+                .status();
+            assert!(made.expect("failed to run ffmpeg").success());
+            let path = path.to_str().unwrap().to_string();
+            let Err(error) = open_media(path, None, &Cancel::default()) else {
+                panic!("{name} opens");
+            };
+            assert!(matches!(error, MyError::NeedsFfmpeg(_)), "{error}");
+            assert!(error.to_string().starts_with(expected), "{error}");
+        }
+        let Err(error) = open_media("rtsp://localhost/a".into(), None, &Cancel::default()) else {
+            panic!("RTSP opens");
+        };
+        assert!(error.to_string().starts_with("A stream by RTSP needs"));
+        assert!(error.to_string().ends_with(FFMPEG_HELP));
+    }
+
+    #[test]
+    fn test_open_static_webp_pure_rust() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("static.webp");
+        let img = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            8,
+            6,
+            image::Rgb([10, 120, 240]),
+        ));
+        img.save_with_format(&path, image::ImageFormat::WebP)
+            .unwrap();
+        let (mut iter, fps) = open_webp(&path).unwrap();
+        assert!(fps.is_none());
+        let decoded = iter.next().unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (8, 6));
+        assert!(iter.next().is_none());
+    }
+
+    #[test]
+    fn test_open_animated_webp_pure_rust() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("anim.webp");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=16x16:r=5:d=1",
+                "-c:v",
+                "libwebp",
+                "-loop",
+                "0",
+                path.to_str().unwrap(),
+            ])
+            .status();
+        if !status.is_ok_and(|s| s.success()) {
+            return; // skip if this FFmpeg lacks libwebp encoder
+        }
+        let (iter, fps) = open_webp(&path).unwrap();
+        assert!(fps.is_some_and(|f| f > 0.0));
+        assert!(
+            matches!(iter, FrameIterator::AnimatedImage { ref frames, .. } if frames.len() >= 2)
         );
     }
 }

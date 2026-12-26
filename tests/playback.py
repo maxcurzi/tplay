@@ -2,7 +2,9 @@
 """Plays short clips with tplay in a real (pseudo) terminal, presses keys, and
 checks what ends up on the screen.
 
-    python3 tests/playback.py target/release/tplay [check ...]
+    python3 tests/playback.py [--with-ffmpeg] target/release/tplay [check ...]
+
+--with-ffmpeg: tplay was built with `--features ffmpeg`.
 
 Needs ffmpeg with libx264 (the one on the PATH, or the one that the environment
 variable TPLAY_TEST_FFMPEG names); on Windows also `pip install pywinpty`. Works
@@ -27,7 +29,7 @@ import unicodedata
 
 WINDOWS = os.name == "nt"
 WIDTH, HEIGHT = 80, 24
-RIGHT = b"\x1b[C"
+RIGHT, LEFT = b"\x1b[C", b"\x1b[D"
 EMOJI = "\U0001f311\U0001f312\U0001f313\U0001f314\U0001f315"
 
 
@@ -450,6 +452,18 @@ def ends_by_itself():
 
 
 @check
+def goes_on_when_the_sound_ends():
+    run = Run(["-x", SOUND_ENDS], seconds=15)
+    moving(run, 3, 5, "after the sound")
+    assert run.exit == 0 and 5 < run.ended < 9, f"6 s of video ended after {run.ended} s with {run.exit}"
+    # Past the end of the sound, and back from the end of the video.
+    for media in (SOUND_ENDS, SOUND_ENDS.with_suffix(".mkv")):
+        run = Run([media], [(0.5, RIGHT), (4, LEFT)], seconds=8)
+        assert run.updates(2, 4) == 0, f"{media.name}: the end of the video isn't reached"
+        moving(run, 4.5, 6, f"{media.name}: back from the end")
+
+
+@check
 def loops():
     run = Run(["-s", "-l", SHORT], seconds=7)
     moving(run, 5, 7, "after the end of the clip")
@@ -539,6 +553,17 @@ def errors():
 
 
 @check
+def video_that_only_ffmpeg_decodes():
+    run = Run(["-x", "-m", "3", FULL_CHROMA], seconds=12, from_start=True)
+    if WITH_FFMPEG:
+        assert run.exit == 0, f"exit code {run.exit}: {run.text()[-200:]!r}"
+        full(run.screen(2.5), "4:4:4 video")
+    else:
+        assert run.exit == 1, f"exit code {run.exit}"
+        assert "can't decode this H.264 video" in re.sub(r"\s+", " ", run.text()), f"said {run.text()[-200:]!r}"
+
+
+@check
 def quits_while_opening_youtube():
     if WINDOWS:
         raise Skipped("needs a program to stand in for yt-dlp")
@@ -580,6 +605,9 @@ def make_clips():
     maps = ["-map", "0", "-map", "1", "-map", "2", "-map", "3"]
     ffmpeg(*picture, *sound, *tracks, *maps, "-t", 30, *h264, "-c:a", "aac", "-c:s", "srt", CLIP)
     ffmpeg(*picture, "-t", 3, *h264, SHORT)
+    ffmpeg(*picture, *sound, "-t", 6, "-af", "atrim=end=2", *h264, "-c:a", "aac", SOUND_ENDS)
+    ffmpeg("-i", SOUND_ENDS, "-c", "copy", SOUND_ENDS.with_suffix(".mkv"))
+    ffmpeg(*picture, "-t", 3, *h264[:-1], "yuv444p", FULL_CHROMA)
     ffmpeg(*picture, "-frames:v", 1, PICTURE)
     ffmpeg(*picture, "-t", 1, "-vf", "fps=10,scale=160:-1", GIF)
     ffmpeg("-f", "lavfi", "-i", "aevalsrc=0.5*sin(2*PI*t*(200+300*t)):s=44100:d=6", "-c:a", "flac", MUSIC)
@@ -587,7 +615,7 @@ def make_clips():
     ffmpeg("-i", MUSIC, "-i", PICTURE, *cover, COVER)
     # Every pixel changes a little all the time, and stops changing before the end.
     fade = "nullsrc=s=320x180:r=30,format=rgb24,geq=r='X/2+20*sin(min(T,4)*2)':g='Y+10':b='90+10*sin(min(T,4)*3)'"
-    ffmpeg("-f", "lavfi", "-i", fade, "-t", 8, "-c:v", "libx264rgb", "-qp", 0, "-preset", "ultrafast", FADE)
+    ffmpeg("-f", "lavfi", "-i", fade, "-t", 8, *h264, "-crf", "10", FADE)
 
 
 def attempt(name):
@@ -622,6 +650,9 @@ def feed(file, command):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--feed"]:
         sys.exit(feed(sys.argv[2], sys.argv[3:]))
+    WITH_FFMPEG = "--with-ffmpeg" in sys.argv
+    if WITH_FFMPEG:
+        sys.argv.remove("--with-ffmpeg")
     if len(sys.argv) < 2:
         sys.exit(__doc__)
     TPLAY = pathlib.Path(sys.argv[1]).resolve()
@@ -629,6 +660,8 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         FOLDER = pathlib.Path(folder)
         CLIP, SHORT = FOLDER / "clip.mkv", FOLDER / "short.mp4"
+        SOUND_ENDS = FOLDER / "sound-ends.mp4"
+        FULL_CHROMA = FOLDER / "full-chroma.mp4"
         PICTURE, GIF, NOT_A_VIDEO = FOLDER / "picture.png", FOLDER / "moving.gif", FOLDER / "text.mp4"
         MUSIC, COVER, FADE = FOLDER / "music.flac", FOLDER / "cover.flac", FOLDER / "fade.mkv"
         make_clips()

@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/tplay-media"]
+resolver = "3"
+
 [package]
 name = "tplay"
 version = "0.14.0"
@@ -17,6 +21,7 @@ categories = [
 ]
 exclude = [
     ".github/",
+    "crates/",
     "packaging/",
     "tests/",
     ".vscode/",
@@ -41,20 +46,15 @@ clap = { version = "4.2", features = ["derive"], optional = true }
 crossterm = "0.28"
 gif = "0.13.1"
 gif-dispose = "5.0.0-beta.2"
-libwebp-sys = "0.11"
 image = "0.25"
 thiserror = "2.0"
 fast_image_resize = "5.0.0"
 tempfile = "3.5"
 url = "2.3"
 unicode-width = "0.2"
-serde_json = "1.0"
-ffmpeg-next = "9.0.0"
+ffmpeg-next = { version = "9.0.0", optional = true }
+tplay-media = { version = "0.1.0", path = "crates/tplay-media" }
 crossbeam-channel = "0.5"
-either = "1.8"
-serde = { version = "1.0", features = ["derive"] }
-libmpv = { version = "5.0.3", package = "libmpv2", optional = true } # MPV 0.35+
-rodio = { version = "0.20.1", optional = true } # Audio playback alternative to mpv
 reqwest = { version = "0.12", features = ["blocking"] }
 # Pixel mode (kitty graphics protocol): encoding and handing frames over
 # (both already built for reqwest and image; on unix, libc below too).
@@ -75,16 +75,13 @@ required-features = ["cli"]
 
 [package.metadata.deb]
 maintainer = "Max Curzi <massimiliano.curzi@gmail.com>"
-depends = "ffmpeg libavfilter-dev libavdevice-dev libasound2-dev"
-
-[package.metadata.features]
-mpv = []
-rodio_audio = []
+# The C library, OpenSSL and ALSA, by the names they have where it is built.
+depends = "$auto"
 
 [features]
 # `cli` builds the `tplay` command; a program using the library can leave
-# it out with `default-features = false` (keeping `mpv` for sound).
-default = ["mpv", "cli"]
+# it out with `default-features = false`. `ffmpeg` adds the optional FFmpeg
+# backend for RTSP/RTMP/HLS/AC-3/legacy formats.
+default = ["cli"]
 cli = ["dep:clap"]
-mpv = ["libmpv"]
-rodio_audio = ["rodio"]
+ffmpeg = ["dep:ffmpeg-next"]
