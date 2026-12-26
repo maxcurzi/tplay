@@ -1,8 +1,8 @@
 # Parity of the pure-Rust player with tplay 0.14
 
-**Decision (26 December 2026):** the pure-Rust player (PR 87) isn't merged before it is on par with
-tplay 0.14, the version with mpv and FFmpeg. What is missing gets written in Rust. A build with FFmpeg
-doesn't count: parity is measured with the standard build.
+PR 87 replaces mpv and FFmpeg with a player written in Rust. It is paused (26 December 2026), and it
+isn't merged unless it is on par with tplay 0.14, the version with mpv and FFmpeg. A build with FFmpeg
+doesn't count for that: parity is measured with the standard build. This is what it would take.
 
 On par means that this passes, without new entries in `accepted.json` that hide a loss:
 

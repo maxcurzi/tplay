@@ -81,9 +81,9 @@ python3 tests/regression/run.py play path/to/old/tplay /tmp/old.json 'new-case*'
 python3 tests/regression/run.py baseline /tmp/old.json
 ```
 
-Played against its own baseline, 0.14 gives 575 of 577 the same, on a busy computer. The two
-others, jumps in a .ts and with subtitles, don't always go the same way, so the baseline
-has both ways. `check` plays what differs up to three times before it reports it.
+0.14 played against its own baseline comes out the same, here and on GitHub's computers. A
+case that doesn't always go the same way (jumps in a .ts) has both ways in the baseline.
+`check` plays what differs up to three times before it reports it.
 
 ## What it can't tell
 

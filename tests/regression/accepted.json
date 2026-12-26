@@ -15,7 +15,7 @@
   {
     "why": "another subtitle track shows at once while paused, not only when it plays on",
     "what": ["subtitles come at other times"],
-    "cases": ["subtitles-and-jumps/long.mp4"]
+    "cases": ["subtitles-and-jumps/*"]
   },
   {
     "why": "plays on after a jump back from the end; it stood still before",

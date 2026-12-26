@@ -172,9 +172,11 @@ def differences(case, old, new):
         add("characters are different", f"{statistics.median(characters):.0%} of them")
     if len(sizes) > len(new["looks"]) / 2:
         add("picture has another size", sizes[0])
-    if colors:
+    # (One alone can be the first picture after a jump.)
+    some = min(2, len(new["looks"]))
+    if len(colors) >= some > 0:
         add("colors are different", colors[len(colors) // 2])
-    elif worse:
+    elif len(worse) >= some > 0:
         add("picture is less exact", worse[len(worse) // 2])
 
     # The subtitles.

@@ -70,8 +70,8 @@ def controls():
     yield Case("volume/muted-and-jump", "long/h264.mp4", keys=[(1, b"m"), (2, b"l"), (4, b"m")], seconds=6)
     for name in ("subtitles/long.mkv", "subtitles/long.mp4"):
         yield Case(f"subtitles-and-jumps/{name[10:]}", name, seconds=18, keys=[
-            (1, b"C"), (4.6, b"c"), (6.2, RIGHT), (8.2, LEFT), (10.4, b"l"), (13, b" "), (13.5, b"c"), (14.5, b" "),
-            (16, b"C")])  # fmt: skip
+            (1, b"C"), (4.6, b"c"), (6.2, RIGHT), (8.2, LEFT), (10.4, b"l"), (13.4, b" "), (13.8, b"c"), (14.8, b" "),
+            (16.2, b"C")])  # fmt: skip
         # In the middle of a line that is shown.
         yield Case(f"subtitles-jump-into-a-line/{name[10:]}", name, keys=[(0.5, b"C"), (3.4, b"l")], seconds=4.7)
 
