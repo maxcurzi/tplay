@@ -28,7 +28,6 @@ If applicable, add screenshots to help explain your problem.
 - `yt-dlp --version`: <paste output here>
 - `mpv --version`: <paste output here>
 - `rustc --version`: <paste output here>
-- `pkg-config --modversion opencv4`: <paste output here>
 - `ffmpeg -version`: <paste output here>
 
 **Additional context**
