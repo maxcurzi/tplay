@@ -4,7 +4,7 @@
 //! `cargo run --release --example play -- <file or URL>`
 //!
 //! Keys: space pause, ←/→ seek 5 s, n/v volume up/down, 3/4/5 display
-//! mode, f fullscreen on/off, h help popup (drawn over the video), q quit.
+//! mode, p real pixels (if the terminal can show them), f fullscreen on/off, h help popup (drawn over the video), q quit.
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{self, Event, KeyCode, KeyEventKind},
@@ -70,6 +70,9 @@ fn run(input: &str) -> Result<(), MyError> {
                         player.set_volume(volume);
                     }
                     KeyCode::Char(c @ ('3' | '4' | '5')) => player.set_mode(c as u32 - '0' as u32),
+                    KeyCode::Char('p') if tplay::pixels_supported() => {
+                        player.set_mode(modes::PIXELS);
+                    }
                     KeyCode::Char('h') => {
                         help = !help;
                         // Tell the player which cells the popup covers, so the
@@ -100,7 +103,7 @@ fn run(input: &str) -> Result<(), MyError> {
 
 const HELP: [&str; 5] = [
     "  space  pause      ←/→  seek 5 s  ",
-    "  n/v    volume     3/4/5  mode    ",
+    "  n/v    volume     3/4/5/p mode   ",
     "  f      fullscreen h      help    ",
     "  q      quit                      ",
     "",

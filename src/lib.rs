@@ -110,6 +110,17 @@ pub mod modes {
     pub const PIXELS: u32 = 10;
 }
 
+/// Whether the terminal can show [`modes::PIXELS`]. Ask before switching to it: a
+/// terminal that can't shows nothing. This also finds out how pictures reach the
+/// terminal, which depends on whether it runs on this computer.
+///
+/// The first call asks the terminal and waits for its answer, up to a second; later
+/// calls return the same. The answer comes as input, so call this in raw mode and
+/// from the thread that reads the keys. Keys pressed while it waits are lost.
+pub fn pixels_supported() -> bool {
+    terminal::pixels::supported()
+}
+
 /// Experimental: how pixel frames went this session ("123 frames, 1.2 MB
 /// each, 4.1 ms to send"), for measuring; `None` if none were sent.
 pub fn pixel_stats() -> Option<String> {

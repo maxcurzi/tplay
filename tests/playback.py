@@ -95,8 +95,8 @@ class WindowsTerminal:
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(self.process.pid)], capture_output=True)
 
 
-SEQUENCE = re.compile(r"\x1b\[([?0-9;]*)([A-Za-z])|\x1b\][^\x07]*\x07|([^\x1b])", re.S)
-COMPLETE = re.compile(r"\x1b(\[[?0-9;]*[A-Za-z]|\][^\x07]*\x07)")
+SEQUENCE = re.compile(r"\x1b\[([?0-9;]*)([A-Za-z])|\x1b\][^\x07]*\x07|\x1b_[^\x1b]*\x1b\\|([^\x1b])", re.S)
+COMPLETE = re.compile(r"\x1b(\[[?0-9;]*[A-Za-z]|\][^\x07]*\x07|\\)")
 
 
 class Screen:
@@ -116,6 +116,8 @@ class Screen:
     def feed(self, data):
         text, self.rest = self.rest + self.decoder.decode(data), ""
         last = text.rfind("\x1b")
+        if text.rfind("\x1b_") > text.rfind("\x1b\\"):
+            last = text.rfind("\x1b_")  # a picture that isn't complete yet
         if last >= 0 and not COMPLETE.match(text[last:]):
             text, self.rest = text[:last], text[last:]
         for match in SEQUENCE.finditer(text):
@@ -196,9 +198,10 @@ class Screen:
 class Run:
     """tplay, run to its end or for `seconds`. `keys` are (time, bytes to type or
     (width, height) to resize to); times count from the first picture, or from the
-    start with `from_start`. `piped` is a file to pipe into it."""
+    start with `from_start`. `piped` is a file to pipe into it. `answer` is what the
+    terminal says when it is asked what it can show."""
 
-    def __init__(self, arguments, keys=(), seconds=8, from_start=False, env=None, piped=None):
+    def __init__(self, arguments, keys=(), seconds=8, from_start=False, env=None, piped=None, answer=None):
         command = [str(TPLAY), *(str(a) for a in arguments)]
         if piped:
             command = [sys.executable, __file__, "--feed", str(piped), *command]
@@ -233,6 +236,8 @@ class Run:
                 at, data = output.get(timeout=0.01)
                 self.chunks.append([at, data])
                 received += len(data)
+                if answer and b"\x1b[c" in data:
+                    terminal.write(answer)
                 if zero is None and received > 1500:  # more than preparing the screen takes
                     zero = at
             except queue.Empty:
@@ -330,8 +335,8 @@ def starts_in_a_mode():
     shown = Run(["-s", CLIP], seconds=2).screen()
     letters = sum(1 for row in shown.cells for cell in row if cell[0].isascii() and cell[0].strip())
     assert letters > 1000, f"by default: {letters} ASCII characters on the screen"
-    run = Run(["--mode", "10", CLIP], seconds=5, from_start=True)
-    assert run.exit == 2, f"--mode 10: exit code {run.exit}"
+    run = Run(["--mode", "11", CLIP], seconds=5, from_start=True)
+    assert run.exit == 2, f"--mode 11: exit code {run.exit}"
 
 
 @check
@@ -395,6 +400,38 @@ def grayscale():
         colored = sum(1 for color in colors if max(color) - min(color) > 8)
         assert not colored, f"mode {mode}: {colored} of {len(colors)} cells are still in color"
         assert len(set(colors)) >= 5, f"mode {mode}: only {len(set(colors))} shades"
+
+
+def pictures_sent(run, start, end=1e9):
+    return sum(data.count(b"\x1b_Ga=T") for at, data in run.chunks if start <= at < end)
+
+
+@check
+def real_pixels():
+    if WINDOWS:
+        raise Skipped("the terminal can't be asked there")
+    # As over ssh: it can't open what is on this computer, but shows pictures.
+    remote = b"\x1b_Gi=1;EBADF:no\x1b\\\x1b_Gi=2;OK\x1b\\\x1b[?62;c"
+    run = Run([CLIP], [(1, b"v"), (3, b"5")], 5, answer=remote)
+    assert pictures_sent(run, 1.5, 3) > 10, "v: no pictures"
+    assert run.screen(2.8).filled() < 0.1, "v: characters cover the picture"
+    assert pictures_sent(run, 4) == 0, "5: still sends pictures"
+    full(run.screen(), "5, after v")
+    run = Run(["--mode", "10", CLIP], seconds=3, answer=remote)
+    assert pictures_sent(run, 0) > 10, "--mode 10: no pictures"
+
+
+@check
+def no_real_pixels():
+    if WINDOWS:
+        raise Skipped("the terminal can't be asked there")
+    run = Run([CLIP], [(1, b"v")], 7, answer=b"\x1b[?62;c")
+    assert pictures_sent(run, 0) == 0, "sent pictures to a terminal that can't show them"
+    assert "No real pixels" in run.screen(3).row(0), "doesn't say why there are no pictures"
+    assert "No real pixels" not in run.screen().row(0), "the notice stays"
+    moving(run, 2, 6, "after v")
+    run = Run(["--mode", "10", CLIP], seconds=3)  # doesn't answer at all
+    full(run.screen(), "--mode 10")
 
 
 @check
@@ -485,6 +522,8 @@ def pictures():
         run = Run(["-s", file], [(2, b"q")], 6, from_start=False)
         full(run.screen(1.9), file.name)
         assert run.exit == 0, f"{file.name}: exit code {run.exit}"
+    run = Run(["-s", PICTURE], [(1, b"5")], 2)
+    assert run.drawn(1) > 500, "a picture stays as it is in another mode"
 
 
 @check
