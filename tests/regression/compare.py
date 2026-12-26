@@ -168,7 +168,8 @@ def differences(case, old, new):
         settled = not any(0 <= at - key <= SETTLES for key in keys)
         if same[2:4] != rest[2:4]:
             sizes.append(f"{rest[2]}x{rest[3]}, before {same[2]}x{same[3]}")
-        if same[0] is not None and rest[0] is not None and rest[0] < same[0] - (1.5 if same[0] > 28 else 3 if same[0] > 22 else 5):
+        coarse = 5 if same[4:] else 1.5 if (same[0] or 0) > 28 else 3  # (Characters are.)
+        if same[0] is not None and rest[0] is not None and rest[0] < same[0] - coarse:
             worse.append((settled, f"{rest[0]:.0f} dB, before {same[0]:.0f} dB"))
         closer = None not in (same[0], rest[0]) and rest[0] >= same[0]  # to the original
         if len(same[1]) == len(rest[1]) and same[1] and not closer:
@@ -277,10 +278,10 @@ def gains(case, old, new, problems):
 
 
 def unexpected(old, new, ffmpeg=False):
-    """The names of the cases with differences that accepted.json doesn't name."""
+    """The names of the cases that make `main` fail."""
     entries = accepted(ffmpeg)
     return [case.name for case in cases.all_cases() if unplayed(new, case) or usable(old, new, case) and any(
-        section == "new" for _, _, section, _ in
+        section in ("new", "ffmpeg") for _, _, section, _ in
         judged(entries, case.name, closest(case, old, new, entries)[1], new[case.name]))]  # fmt: skip
 
 
@@ -304,12 +305,13 @@ SECTIONS = {"new": "Worse or different", "ffmpeg": "Missing: plays only with FFm
 
 def main(old, new, report_file=None, ffmpeg=False):
     entries = accepted(ffmpeg)
-    out, same, compared = {key: [] for key in SECTIONS}, 0, 0
+    out, same, compared, left = {key: [] for key in SECTIONS}, 0, 0, []
     late, cpu = [], []
     for case in cases.all_cases():
         if unplayed(new, case):
             out["new"].append((case.name, "could not be checked", unplayed(new, case), None))
         if not usable(old, new, case):
+            left.append(case.name)
             continue
         (x, problems), y = closest(case, old, new, entries), new[case.name]
         compared += 1
@@ -333,6 +335,8 @@ def main(old, new, report_file=None, ffmpeg=False):
     named = {key: {entry[0] for entry in entries} for key, entries in out.items()}
     named["new"] -= named["ffmpeg"]  # (These have a section of their own.)
     text += [f"- {title}: {len(named[key])}" for key, title in SECTIONS.items()]
+    if left:
+        text.append(f"- Not compared, as they weren't played in both: {len(left)}{' (' + ', '.join(left) + ')' if len(left) <= 20 else ''}")
     if late:
         x, y = (statistics.median(pair[i] for pair in late) * 1000 for i in (0, 1))
         text.append(f"- The sound comes {y:.0f} ms after the picture, before {x:.0f} ms (median)")

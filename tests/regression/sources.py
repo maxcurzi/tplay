@@ -37,12 +37,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.answer(body=True)
 
+    def offered(self, file):
+        """Whether it is one of the clips: this isn't there to read other files."""
+        return file.is_file() and any(file.resolve().is_relative_to(folder) for folder in self.server.folders)
+
     def answer(self, body):
         _, how, path = urllib.parse.unquote(self.path.split("?")[0]).split("/", 2)
         self.server.started = self.server.started or time.monotonic()
         file = pathlib.Path("/" + path)
         off = how == "breaks-off" and 4 < time.monotonic() - self.server.started < 9
-        if how == "404" or off or not file.is_file():
+        if how == "404" or off or not self.offered(file):
             self.send_response(503 if off else 404)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -123,6 +127,7 @@ def offer(source, file):
             yield from stream(source, file)
             return
         server = Server(("127.0.0.1", 0), Handler)
+        server.folders = [file.resolve().parent, folder.resolve()]
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
         def link(path, how="ranges"):

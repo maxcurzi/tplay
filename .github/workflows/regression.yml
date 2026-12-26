@@ -4,7 +4,7 @@ name: Regression
 
 on:
   pull_request:
-    paths: ["src/**", "crates/**", "Cargo.*", "build.rs", "tests/regression/**", ".github/workflows/regression.yml"]
+    paths: ["src/**", "crates/**", "Cargo.*", "build.rs", "tests/playback.py", "tests/regression/**", ".github/workflows/regression.yml"]
   workflow_dispatch:
 
 permissions:
