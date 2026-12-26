@@ -263,19 +263,28 @@ impl OutputState {
 
     /// The same as [`fill_output`](Self::fill_output), for a device that plays it only
     /// after `delay`.
+    ///
+    /// A device that throws away what is [outdated](Self::outdated) says up to which change
+    /// it has done so. If there was another since, it gets nothing, and this returns
+    /// `false`: the sound after a jump would be thrown away with the rest.
     pub(crate) fn fill_delayed(
         &self,
         out: &mut [f32],
         channels: usize,
         sample_rate: u32,
         delay: Duration,
-    ) {
+        emptied_at: Option<u64>,
+    ) -> bool {
         let now = self.opened.elapsed().as_secs_f64();
         let secs_per_frame = 1.0 / f64::from(sample_rate.max(1));
         let secs = (out.len() / channels.max(1)) as f64 * secs_per_frame;
         // Locked until it is noted when this will be heard: until then, it would look as
         // if it had been.
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        // (It changes only while the queue is locked.)
+        if emptied_at.is_some_and(|at| at != self.outdated.load(Ordering::Acquire)) {
+            return false;
+        }
         while queue.given_out.get(1).is_some_and(|p| p.heard_at <= now) {
             queue.given_out.pop_front();
         }
@@ -304,6 +313,7 @@ impl OutputState {
                 until,
             });
         }
+        true
     }
 
     /// Fills `out` with interleaved `f32` audio and advances the media clock
@@ -556,12 +566,34 @@ mod tests {
         assert!(!state.heard_all(0.1));
         // The device takes all of it, and some of the silence after it.
         for _ in 0..2 {
-            state.fill_delayed(&mut [0.0; 100], 1, 1000, Duration::from_millis(150));
+            state.fill_delayed(&mut [0.0; 100], 1, 1000, Duration::from_millis(150), None);
         }
         assert!(state.has_sound(), "the clock has to go on, watched over");
         assert!(!state.heard_all(0.1));
         thread::sleep(Duration::from_millis(400));
         assert!(state.heard_all(0.1));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_sound_after_a_jump_waits_for_the_device_to_be_emptied() {
+        let state = OutputState::new(0.0);
+        state.set_paused(false);
+        state.push_segment(vec![0.5; 100], 0.0, 0.001, 1.0, 1, 0);
+        let emptied_at = state.outdated();
+        let mut out = [0.0; 50];
+        let mut fill =
+            |emptied_at| state.fill_delayed(&mut out, 1, 1000, Duration::ZERO, Some(emptied_at));
+        assert!(fill(emptied_at));
+
+        // A jump, while the device waits for room.
+        state.clear_and_seek(10.0, 1);
+        state.push_segment(vec![0.5; 100], 10.0, 0.001, 1.0, 1, 1);
+        assert!(!fill(emptied_at));
+        assert_eq!(state.buffered_frames(), 100);
+
+        assert!(fill(state.outdated()));
+        assert_eq!(state.buffered_frames(), 50);
     }
 
     #[test]
@@ -648,8 +680,8 @@ mod tests {
         state.push_segment(vec![0.5; 100], 5.0, 0.001, 1.0, 1, 0);
         let mut buf = [0.0; 50];
         let delay = Duration::from_millis(60);
-        state.fill_delayed(&mut buf, 1, RATE, delay);
-        state.fill_delayed(&mut buf, 1, RATE, delay + Duration::from_millis(50));
+        state.fill_delayed(&mut buf, 1, RATE, delay, None);
+        state.fill_delayed(&mut buf, 1, RATE, delay + Duration::from_millis(50), None);
         // Nothing is heard yet, then it all is.
         assert_eq!(state.media_pos_secs(), 5.0);
         thread::sleep(Duration::from_millis(110));

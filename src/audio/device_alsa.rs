@@ -163,7 +163,10 @@ impl Output {
             }
             let delay = self.pcm.delay().unwrap_or(0).max(0) as f64 / f64::from(self.rate);
             let delay = Duration::from_secs_f64(delay).min(MAX_DELAY);
-            state.fill_delayed(&mut samples, self.channels, self.rate, delay);
+            let emptied_at = Some(outdated);
+            if !state.fill_delayed(&mut samples, self.channels, self.rate, delay, emptied_at) {
+                continue;
+            }
             let mut rest = &samples[..];
             while !rest.is_empty() && !state.is_stopped() {
                 match writer.write(rest) {

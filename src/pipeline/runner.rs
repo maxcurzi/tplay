@@ -707,7 +707,12 @@ impl Runner {
 
         // The sound can go on. There is nothing to look for further on.
         if self.ended && self.media.is_at_end() {
-            self.sound_at = Some(clock.get_position());
+            let sound_at = clock.get_position();
+            // A jump that waits here may have moved the sound already: it counts from
+            // where the sound was before. (This hears of it first.)
+            if self.rx_controls.is_empty() {
+                self.sound_at = Some(sound_at);
+            }
             thread::sleep(Duration::from_millis(5));
             return (true, 0);
         }
@@ -1287,6 +1292,46 @@ mod tests {
         assert!(rx_frames.recv_timeout(Duration::from_millis(200)).is_err());
         tx_controls.send(PipelineControl::Exit).unwrap();
         thread.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn test_a_jump_after_the_picture_counts_from_where_the_sound_was() {
+        let (tx_frames, _rx_frames) = bounded::<Option<TimedFrame>>(1);
+        let (tx_controls, rx_controls) = unbounded::<PipelineControl>();
+        let (tx_media, _rx_media) = unbounded::<MediaControl>();
+        let clock = Arc::new(PlaybackClock::new());
+        let mut runner = Runner::new(
+            ImagePipeline::new((23, 80), CHARS1.chars().collect(), false),
+            // (At its end.)
+            FrameIterator::AnimatedImage {
+                frames: Vec::new(),
+                current_frame: 0,
+            },
+            tx_frames,
+            rx_controls,
+            tx_media,
+            RunnerOptions {
+                fps: 30.0,
+                w_mod: 1,
+                loop_playback: false,
+                auto_exit: false,
+                preserve_aspect_ratio: true,
+            },
+            Some(Arc::clone(&clock)),
+        );
+        runner.ended = true;
+        runner.state = State::Paused;
+        clock.set_position(Duration::from_secs(50));
+        runner.should_process_frame_synced();
+        assert_eq!(runner.sound_at, Some(Duration::from_secs(50)));
+
+        // A jump that the sound has made already, and the picture is still to make.
+        tx_controls.send(PipelineControl::Seek(-5.0)).unwrap();
+        clock.set_position(Duration::from_secs(45));
+        runner.should_process_frame_synced();
+        assert_eq!(runner.sound_at, Some(Duration::from_secs(50)));
+        runner.process_control_commands();
+        assert_eq!(runner.sound_at, Some(Duration::from_secs(45)));
     }
 
     #[test]

@@ -95,7 +95,8 @@ where
                     .playback
                     .duration_since(&time.callback)
                     .unwrap_or_default();
-                state.fill_delayed(&mut scratch, channels, sample_rate, delay.min(MAX_DELAY));
+                let delay = delay.min(MAX_DELAY);
+                state.fill_delayed(&mut scratch, channels, sample_rate, delay, None);
                 for (dst, &src) in data.iter_mut().zip(&scratch) {
                     *dst = T::from_sample(src);
                 }
