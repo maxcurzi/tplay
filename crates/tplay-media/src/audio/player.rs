@@ -452,6 +452,7 @@ impl PureAudioPlayer {
             resync_on_next_frame: false,
             emitted_media_secs: initial_secs,
             have_timeline_anchor: false,
+            after_silence: None,
             last_pts_secs: initial_secs,
             eof: false,
             tap_finished: false,
@@ -693,6 +694,8 @@ struct DecodeWorker {
     resync_on_next_frame: bool,
     emitted_media_secs: f64,
     have_timeline_anchor: bool,
+    /// Sound that is to come later, and when. Until then, there is silence.
+    after_silence: Option<(Vec<f32>, f64)>,
     last_pts_secs: f64,
     eof: bool,
     tap_finished: bool,
@@ -739,6 +742,11 @@ impl DecodeWorker {
                 thread::sleep(IDLE_SLEEP);
                 continue;
             }
+            if let Some((samples, at)) = self.after_silence.take() {
+                self.add_silence_until(at);
+                self.push_resampled(&samples, at);
+                continue;
+            }
             if !self.decode_one_packet() {
                 thread::sleep(IDLE_SLEEP);
             }
@@ -781,6 +789,9 @@ impl DecodeWorker {
         }
         self.stretcher.reset();
         self.resampler.reset();
+        self.after_silence = None;
+        // The next packet doesn't tell when the sound starts.
+        self.start_may_be_later &= target <= stream_start;
         if target > 0.0 && self.pts_offset_secs.is_none() {
             self.pts_offset_secs = Some(self.start_offset.unwrap_or(0.0));
         }
@@ -1042,6 +1053,15 @@ impl DecodeWorker {
             self.state.clear_and_seek(seg_pts, self.seen_gen);
             self.emitted_media_secs = seg_pts;
         }
+        if !self.have_timeline_anchor {
+            let silence = seg_pts - self.emitted_media_secs;
+            if (TIMELINE_DRIFT_TOLERANCE..=MAX_SILENCE).contains(&silence) {
+                self.after_silence = Some((samples.to_vec(), seg_pts));
+                return;
+            }
+            self.emitted_media_secs = seg_pts;
+            self.have_timeline_anchor = true;
+        }
         let out_rate = self.out_rate as f64;
         let chs = self.out_channels.max(1);
         let in_frames = samples.len() / chs;
@@ -1059,11 +1079,6 @@ impl DecodeWorker {
         }
 
         let speed = self.stretcher.speed();
-        if !self.have_timeline_anchor {
-            self.wait_in_silence(seg_pts - self.emitted_media_secs);
-            self.emitted_media_secs = seg_pts;
-            self.have_timeline_anchor = true;
-        }
         let was_passthrough =
             (speed - 1.0).abs() < 1e-4 && self.stretcher.buffered_input_secs() == 0.0;
         self.stretched_buf.clear();
@@ -1101,12 +1116,11 @@ impl DecodeWorker {
         );
     }
 
-    /// Plays nothing until the sound starts, if that is later than the video.
-    fn wait_in_silence(&mut self, secs: f64) {
-        if !(TIMELINE_DRIFT_TOLERANCE..=MAX_SILENCE).contains(&secs) {
-            return;
-        }
+    /// Queues silence until the sound starts, but not more than usual at a time, so
+    /// that a change of speed doesn't have to wait for its end.
+    fn add_silence_until(&mut self, at: f64) {
         let (speed, chs) = (self.stretcher.speed(), self.out_channels.max(1));
+        let secs = (at - self.emitted_media_secs).min(BUFFER_TARGET_SECS * speed);
         let frames = (secs / speed * self.out_rate as f64).round() as usize;
         self.state.push_segment(
             vec![0.0; frames * chs],
@@ -1116,6 +1130,7 @@ impl DecodeWorker {
             chs,
             self.seen_gen,
         );
+        self.emitted_media_secs += secs;
     }
 
     fn finish_eof(&mut self) {
@@ -1448,7 +1463,7 @@ mod tests {
             .expect("failed to run ffmpeg");
         std::io::Write::write_all(&mut file, &wav.stdout).unwrap();
         let never: StopFn = Arc::new(|| false);
-        let position_after = |start: f64| {
+        let position_after = |start: f64, speed: f64| {
             let path = file.path().to_str().unwrap();
             let (input, _) = MediaInput::open_path(path, Arc::clone(&never)).unwrap();
             let opened = probe_audio(input, None).unwrap();
@@ -1457,15 +1472,21 @@ mod tests {
             let source = opened.in_time_with(&starts).into_source(None, None);
             let mut player = PureAudioPlayer::new(source, None, Arc::clone(&never)).unwrap();
             player.resume().unwrap();
-            thread::sleep(Duration::from_millis(400));
-            player.get_position().as_secs_f64()
+            thread::sleep(Duration::from_millis(200));
+            let before = player.get_position().as_secs_f64();
+            player.set_speed(speed).unwrap();
+            thread::sleep(Duration::from_millis(1000));
+            (before, player.get_position().as_secs_f64() - before)
         };
         // A second of silence first, or without the first second: the time runs on
         // from 0 in either case.
-        for start in [-1.0, 0.0, 1.0] {
-            let at = position_after(start);
-            assert!((0.05..0.9).contains(&at), "start {start}: at {at} s");
+        for start in [-0.5, 0.0, 0.5] {
+            let (at, _) = position_after(start, 1.0);
+            assert!((0.02..0.6).contains(&at), "start {start}: at {at} s");
         }
+        // The speed can also be changed before the sound starts.
+        let (_, passed) = position_after(-10.0, 2.0);
+        assert!(passed > 1.3, "{passed} s in a second at double speed");
     }
 
     #[test]

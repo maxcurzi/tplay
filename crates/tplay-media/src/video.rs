@@ -256,6 +256,10 @@ impl PureVideoDecoder {
         // be in its way.
         let _ = self.codec.flush(out);
         self.codec.reset();
+        // Or the error was about an earlier picture, and this one is there already.
+        if packet.pts_secs.is_some() {
+            out.retain(|picture| picture.pts_secs() != packet.pts_secs);
+        }
         (self.codec).decode_packet(&packet.data, packet.pts_secs, out)
     }
 
@@ -565,11 +569,12 @@ mod tests {
             "{first} {sound_start}"
         );
         let later = ["-vf", "setpts=PTS+1/TB"];
-        let (first, sound_start, _) = open(".mp4", "0", &later);
+        let (first, sound_start, duration) = open(".mp4", "0", &later);
         assert!(
             close(first, 1.0) && close(sound_start, 0.0),
             "{first} {sound_start}"
         );
+        assert!(close(duration.unwrap(), 3.0), "{duration:?}");
         // An edit list can also leave out the first second of the sound.
         let (first, sound_start, _) = open(".mp4", "-1", &[]);
         assert!(
@@ -589,6 +594,14 @@ mod tests {
         assert!(
             close(first, 0.0) && (duration - 2.0).abs() < 0.2,
             "{first} {duration}"
+        );
+        // Each track has fragments of its own.
+        let flags = "delay_moov+frag_keyframe+separate_moof";
+        let separate = ["-movflags", flags, "-bf", "0"];
+        let (first, sound_start, _) = open(".mp4", "0", &[&later[..], &separate].concat());
+        assert!(
+            close(first, 1.0) && close(sound_start, 0.0),
+            "{first} {sound_start}"
         );
     }
 

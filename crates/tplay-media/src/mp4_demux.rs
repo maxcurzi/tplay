@@ -21,6 +21,8 @@ const MAX_MP4_TABLE_ENTRIES: usize = 1_000_000;
 /// one size, so a small file could otherwise take all the memory.
 const MAX_MOOV_SAMPLES: usize = 4 * MAX_MP4_TABLE_ENTRIES;
 
+/// Fragments to look for the first samples in: each track can have its own.
+const FIRST_FRAGMENTS: usize = 8;
 /// Samples to look at for the first time of a track: they are out of order.
 const FIRST_SAMPLES: usize = 32;
 
@@ -402,7 +404,7 @@ impl Mp4Demuxer {
         // The movie starts with whichever track does.
         let sound = || tracks.iter().filter(|t| &t.handler == b"soun");
         let first_pts = if fragmented {
-            demuxer.first_fragment_times()
+            demuxer.first_fragment_times(sound().chain([&vt]).map(|t| t.id).collect())
         } else {
             let first = |t: &TrackMeta| t.samples.iter().take(FIRST_SAMPLES).map(|s| s.pts).min();
             // The samples of sound tracks aren't listed: they start at 0.
@@ -411,24 +413,32 @@ impl Mp4Demuxer {
             sound.chain(video).collect()
         };
         let edit_offset = |t: &TrackMeta| t.edit_offset_secs(movie_timescale);
+        let begin = |t: &TrackMeta| {
+            let pts = *first_pts.get(&t.id)? as f64 / t.timescale.max(1) as f64;
+            // An edit list can leave out the beginning.
+            let begin = pts.max(t.edit.media_time_ticks as f64 / t.timescale.max(1) as f64);
+            Some(begin - edit_offset(t))
+        };
         let start_secs = (sound().chain([&vt]))
-            .filter_map(|t| {
-                let pts = *first_pts.get(&t.id)? as f64 / t.timescale.max(1) as f64;
-                // An edit list can leave out the beginning.
-                let begin = pts.max(t.edit.media_time_ticks as f64 / t.timescale.max(1) as f64);
-                Some(begin - edit_offset(t))
-            })
+            .filter_map(begin)
             .min_by(f64::total_cmp)
             .unwrap_or(0.0);
         demuxer.video_info.start_secs = start_secs;
         let sound_start_secs = sound()
             .map(|t| (t.id, start_secs + edit_offset(t)))
             .collect();
-        if demuxer.video_info.duration_secs.is_none() && fragmented {
-            demuxer.video_info.duration_secs = demuxer
-                .end_of_last_fragment()
-                .map(|end| end - start_secs)
-                .filter(|secs| *secs > 0.0);
+        // Until the last picture ends, for the viewer.
+        let end_secs = if fragmented {
+            match demuxer.video_info.duration_secs {
+                Some(secs) => Some(begin(&vt).unwrap_or(start_secs) + secs),
+                None => demuxer.end_of_last_fragment(),
+            }
+        } else {
+            let end = vt.samples.iter().map(SampleEntry::end_pts).max();
+            end.map(|end| end as f64 / vt.timescale.max(1) as f64 - edit_offset(&vt))
+        };
+        if let Some(secs) = end_secs.map(|end| end - start_secs).filter(|s| *s > 0.0) {
+            demuxer.video_info.duration_secs = Some(secs);
         }
 
         Ok(Mp4Probe {
@@ -495,25 +505,34 @@ impl Mp4Demuxer {
         Ok(parse_moof(&moof, moof_pos, &self.trex))
     }
 
-    /// When the tracks in the first fragment start, in their own ticks.
-    fn first_fragment_times(&mut self) -> HashMap<u32, i64> {
-        let pos = self.first_moof_pos;
-        let Ok(Some((kind, header_len, Some(size)))) =
-            read_box_header(&mut self.reader, pos, self.total_len)
-        else {
-            return HashMap::new();
-        };
-        let body_len = size.saturating_sub(header_len);
-        if &kind != b"moof" || body_len > MAX_BOX_READ {
-            return HashMap::new();
+    /// When these tracks start in the first fragments, in their own ticks.
+    fn first_fragment_times(&mut self, mut missing: Vec<u32>) -> HashMap<u32, i64> {
+        let mut times = HashMap::new();
+        let mut pos = self.first_moof_pos;
+        let mut fragments = 0;
+        while !missing.is_empty() && fragments < FIRST_FRAGMENTS {
+            let Ok(Some((kind, header_len, Some(size)))) =
+                read_box_header(&mut self.reader, pos, self.total_len)
+            else {
+                break;
+            };
+            let Some(body_len) = size.checked_sub(header_len) else {
+                break;
+            };
+            if &kind == b"moof" && body_len <= MAX_BOX_READ {
+                fragments += 1;
+                let trafs = self.read_moof(pos, header_len, body_len);
+                for (id, samples) in trafs.unwrap_or_default() {
+                    let first = samples.iter().take(FIRST_SAMPLES).map(|s| s.pts).min();
+                    if let (true, Some(first)) = (missing.contains(&id), first) {
+                        times.insert(id, first);
+                        missing.retain(|other| *other != id);
+                    }
+                }
+            }
+            pos = pos.saturating_add(size);
         }
-        let trafs = self.read_moof(pos, header_len, body_len);
-        (trafs.unwrap_or_default().iter())
-            .filter_map(|(id, samples)| {
-                let first = samples.iter().take(FIRST_SAMPLES).map(|s| s.pts).min()?;
-                Some((*id, first))
-            })
-            .collect()
+        times
     }
 
     /// When the video in the last fragment ends, for a file that doesn't say how long

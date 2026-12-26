@@ -689,17 +689,20 @@ fn open_pure_container(
         ..Default::default()
     };
     if has_audio {
-        let (input, for_ffmpeg) = sound()?;
-        match probe_audio(input, None) {
-            Ok(opened) => {
+        let opened = sound().map(|(input, source)| (probe_audio(input, None), source));
+        // Better to see it without the sound than not at all.
+        let no_sound = |error: &dyn std::fmt::Display| Some(format!("No sound: {error}"));
+        match opened {
+            Ok((Ok(opened), _)) => {
                 let source = opened
                     .in_time_with(&sound_start_secs)
                     .into_source(None, None);
                 media.audio = Some(AudioSource::PureOpened(source));
             }
-            Err(_) if cfg!(feature = "ffmpeg") => media.audio = Some(for_ffmpeg),
-            // Better to see it without the sound than not at all.
-            Err(error) => media.notice = Some(format!("No sound: {error}")),
+            Ok((Err(_), for_ffmpeg)) if cfg!(feature = "ffmpeg") => media.audio = Some(for_ffmpeg),
+            Err(error) if cfg!(feature = "ffmpeg") => return Err(error),
+            Ok((Err(error), _)) => media.notice = no_sound(&error),
+            Err(error) => media.notice = no_sound(&error),
         }
     }
     Ok(Some(media))

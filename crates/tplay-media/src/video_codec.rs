@@ -646,6 +646,8 @@ fn hevc_to_u16(data: HevcPixelData, target_bit_depth: u8) -> Vec<u16> {
 
 struct Vp9CodecDecoder {
     inner: Vp9Decoder,
+    /// What the container says, and what goes for the current pictures.
+    container_color: ColorInfo,
     color: ColorInfo,
 }
 
@@ -653,6 +655,7 @@ impl Vp9CodecDecoder {
     fn new(color: ColorInfo) -> Self {
         Self {
             inner: Vp9Decoder::new(),
+            container_color: color,
             color,
         }
     }
@@ -680,7 +683,7 @@ impl VideoCodecDecoder for Vp9CodecDecoder {
         out: &mut Vec<DecodedPicture>,
     ) -> Result<(), MediaError> {
         if let Some(color) = vp9_color(data) {
-            self.color = color.or(self.color);
+            self.color = color.or(self.container_color);
         }
         let pts_us = pts_secs.map(|s| (s * 1_000_000.0).round() as i64);
         self.inner
@@ -696,6 +699,7 @@ impl VideoCodecDecoder for Vp9CodecDecoder {
 
     fn reset(&mut self) {
         self.inner = Vp9Decoder::new();
+        self.color = self.container_color;
     }
 }
 
