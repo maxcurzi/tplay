@@ -4,12 +4,12 @@
 //! fragmented MP4 (`mvex`/`trex`/`sidx`/`moof`/`traf`/`tfhd`/`tfdt`/`trun`),
 //! including YouTube DASH streams and `moov`-at-end files.
 
-use crate::common::errors::{ERROR_OPENING_VIDEO, MyError};
-use crate::pipeline::pure::container::{
+use crate::container::{
     DemuxPacket, PacketStream, SubtitleFormat, SubtitleTrackInfo, VideoCodec, VideoDemuxer,
     VideoTrackInfo,
 };
-use crate::pipeline::pure::io::MediaInput;
+use crate::io::MediaInput;
+use crate::{ERROR_OPENING_VIDEO, MediaError};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -91,10 +91,11 @@ impl Ord for QueuedPacket {
 }
 
 /// Container probe summary for MP4/MOV/fMP4 files.
-pub(crate) struct Mp4Probe {
-    pub(crate) has_video: bool,
-    pub(crate) has_audio: bool,
-    pub(crate) demuxer: Option<Mp4Demuxer>,
+pub struct Mp4Probe {
+    pub has_video: bool,
+    pub has_audio: bool,
+    pub has_supported_audio: bool,
+    pub demuxer: Option<Mp4Demuxer>,
 }
 
 struct TrackCursor {
@@ -106,7 +107,7 @@ struct TrackCursor {
 }
 
 /// Pure-Rust MP4 / MOV / fragmented MP4 demuxer.
-pub(crate) struct Mp4Demuxer {
+pub struct Mp4Demuxer {
     reader: MediaInput,
     video_info: VideoTrackInfo,
     subtitle_tracks: Vec<SubtitleTrackInfo>,
@@ -127,7 +128,7 @@ pub(crate) struct Mp4Demuxer {
 
 impl Mp4Demuxer {
     /// Opens an MP4/MOV/fMP4 container and classifies its tracks.
-    pub(crate) fn probe(mut reader: MediaInput) -> Result<Mp4Probe, MyError> {
+    pub fn probe(mut reader: MediaInput) -> Result<Mp4Probe, MediaError> {
         let total_len = reader.byte_len();
         let mut pos = 0u64;
         let mut moov_bytes: Option<Vec<u8>> = None;
@@ -159,7 +160,7 @@ impl Mp4Demuxer {
             match &kind {
                 b"moov" => {
                     let Some(len) = body_len.filter(|&l| l <= MAX_BOX_READ) else {
-                        return Err(MyError::Application(format!(
+                        return Err(MediaError::Open(format!(
                             "{ERROR_OPENING_VIDEO}: oversized moov atom"
                         )));
                     };
@@ -232,13 +233,11 @@ impl Mp4Demuxer {
         }
 
         let moov = moov_bytes.ok_or_else(|| {
-            MyError::Application(format!("{ERROR_OPENING_VIDEO}: MP4 missing moov atom"))
+            MediaError::Open(format!("{ERROR_OPENING_VIDEO}: MP4 missing moov atom"))
         })?;
         let (movie_timescale, movie_duration, trex, tracks) = parse_moov(&moov);
-        #[cfg(feature = "ffmpeg")]
         let has_audio = tracks.iter().any(|t| &t.handler == b"soun");
-        #[cfg(not(feature = "ffmpeg"))]
-        let has_audio = tracks
+        let has_supported_audio = tracks
             .iter()
             .any(|t| &t.handler == b"soun" && is_supported_mp4_audio(&t.codec_fourcc));
         let has_video = tracks.iter().any(|t| &t.handler == b"vide");
@@ -250,6 +249,7 @@ impl Mp4Demuxer {
             return Ok(Mp4Probe {
                 has_video,
                 has_audio,
+                has_supported_audio,
                 demuxer: None,
             });
         };
@@ -362,11 +362,12 @@ impl Mp4Demuxer {
         Ok(Mp4Probe {
             has_video: true,
             has_audio,
+            has_supported_audio,
             demuxer: Some(demuxer),
         })
     }
 
-    fn next_non_fragmented_packet(&mut self) -> Result<Option<DemuxPacket>, MyError> {
+    fn next_non_fragmented_packet(&mut self) -> Result<Option<DemuxPacket>, MediaError> {
         let mut best: Option<(usize, f64)> = None;
         for (i, c) in self.cursors.iter().enumerate() {
             if let Some(s) = c.samples.get(c.index) {
@@ -384,7 +385,7 @@ impl Mp4Demuxer {
         let sample = cursor.samples[cursor.index].clone();
         cursor.index += 1;
         if sample.size as u64 > MAX_SAMPLE_BYTES {
-            return Err(MyError::Application("MP4 sample too large".to_string()));
+            return Err(MediaError::Open("MP4 sample too large".to_string()));
         }
         let mut data = vec![0u8; sample.size as usize];
         self.reader.seek(SeekFrom::Start(sample.offset))?;
@@ -401,7 +402,7 @@ impl Mp4Demuxer {
         }))
     }
 
-    fn load_next_fragment(&mut self) -> Result<bool, MyError> {
+    fn load_next_fragment(&mut self) -> Result<bool, MediaError> {
         while self.total_len.is_none_or(|len| self.next_box_pos < len) {
             let box_start = self.next_box_pos;
             let Some((kind, header_len, total_size)) =
@@ -445,8 +446,10 @@ impl Mp4Demuxer {
                     let mut data = vec![0u8; s.size as usize];
                     self.reader
                         .seek(SeekFrom::Start(s.offset))
-                        .map_err(MyError::from)?;
-                    self.reader.read_exact(&mut data).map_err(MyError::from)?;
+                        .map_err(MediaError::from)?;
+                    self.reader
+                        .read_exact(&mut data)
+                        .map_err(MediaError::from)?;
                     let dts_secs = s.dts as f64 / timescale - edit;
                     let pts_secs = s.pts as f64 / timescale - edit;
                     let duration_secs = (s.duration > 0).then(|| s.duration as f64 / timescale);
@@ -482,7 +485,7 @@ impl VideoDemuxer for Mp4Demuxer {
         &self.subtitle_tracks
     }
 
-    fn next_packet(&mut self) -> Result<Option<DemuxPacket>, MyError> {
+    fn next_packet(&mut self) -> Result<Option<DemuxPacket>, MediaError> {
         if self.eof {
             return Ok(None);
         }
@@ -500,7 +503,7 @@ impl VideoDemuxer for Mp4Demuxer {
         }
     }
 
-    fn seek_keyframe(&mut self, target_abs_secs: f64) -> Result<bool, MyError> {
+    fn seek_keyframe(&mut self, target_abs_secs: f64) -> Result<bool, MediaError> {
         let target = target_abs_secs.max(0.0);
         if self.fragmented {
             let video_id = self.video_info.track_id as u32;
@@ -596,7 +599,7 @@ impl VideoDemuxer for Mp4Demuxer {
         Ok(true)
     }
 
-    fn reset(&mut self) -> Result<(), MyError> {
+    fn reset(&mut self) -> Result<(), MediaError> {
         if self.fragmented {
             self.next_box_pos = self.first_moof_pos;
             self.frag_pending.clear();
@@ -638,7 +641,7 @@ fn read_box_header(
     r: &mut MediaInput,
     pos: u64,
     total_len: Option<u64>,
-) -> Result<Option<([u8; 4], u64, Option<u64>)>, MyError> {
+) -> Result<Option<([u8; 4], u64, Option<u64>)>, MediaError> {
     if r.seek(SeekFrom::Start(pos)).is_err() {
         return Ok(None);
     }
@@ -662,26 +665,28 @@ fn read_box_header(
             }
             let size64 = u64::from_be_bytes(ext);
             if size64 < 16 {
-                return Err(MyError::Application(
-                    "invalid 64-bit MP4 box size".to_string(),
-                ));
+                return Err(MediaError::Open("invalid 64-bit MP4 box size".to_string()));
             }
             Ok(Some((kind, 16, Some(size64))))
         }
-        2..=7 => Err(MyError::Application("invalid MP4 box size".to_string())),
+        2..=7 => Err(MediaError::Open("invalid MP4 box size".to_string())),
         s => Ok(Some((kind, 8, Some(s)))),
     }
 }
 
-fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<bool, MyError> {
+fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<bool, MediaError> {
     let mut done = 0;
     while done < buf.len() {
         match r.read(&mut buf[done..]) {
             Ok(0) if done == 0 => return Ok(false),
-            Ok(0) => return Err(MyError::from(io::Error::from(io::ErrorKind::UnexpectedEof))),
+            Ok(0) => {
+                return Err(MediaError::from(io::Error::from(
+                    io::ErrorKind::UnexpectedEof,
+                )));
+            }
             Ok(n) => done += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(MyError::from(e)),
+            Err(e) => return Err(MediaError::from(e)),
         }
     }
     Ok(true)
@@ -742,7 +747,7 @@ impl<'a> Iterator for BoxOffsetIter<'a> {
 /// inside video tracks whose payload exceeds Symphonia's 1 KiB limit.
 ///
 /// Always rewinds `r` back to offset `0` before returning.
-pub(crate) fn find_oversized_video_config_boxes(r: &mut MediaInput) -> Vec<u64> {
+pub fn find_oversized_video_config_boxes(r: &mut MediaInput) -> Vec<u64> {
     const SYMPHONIA_VIDEO_CONFIG_LIMIT: usize = 1024;
     if !r.is_seekable() || r.seek(SeekFrom::Start(0)).is_err() {
         return Vec::new();
@@ -1621,11 +1626,9 @@ mod tests {
         mov_bytes.extend_from_slice(&moov);
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
         std::io::Write::write_all(&mut tmp, &mov_bytes).unwrap();
-        let (mut input, _) = MediaInput::open_path(
-            tmp.path().to_str().unwrap(),
-            &crate::common::sync::Cancel::default(),
-        )
-        .unwrap();
+        let (mut input, _) =
+            MediaInput::open_path(tmp.path().to_str().unwrap(), std::sync::Arc::new(|| false))
+                .unwrap();
         let mov_expected = expected_tag_off - ftyp.len() as u64 + wide.len() as u64;
         assert_eq!(
             find_oversized_video_config_boxes(&mut input),
@@ -1663,7 +1666,6 @@ mod tests {
     }
 }
 
-#[cfg(not(feature = "ffmpeg"))]
 fn is_supported_mp4_audio(fourcc: &[u8; 4]) -> bool {
     matches!(
         fourcc,

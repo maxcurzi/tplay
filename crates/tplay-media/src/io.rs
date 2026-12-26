@@ -1,9 +1,7 @@
 //! Pure-Rust media input sources: local files, blocking piped streams, and
 //! chunked HTTP `Range` requests over `reqwest`.
 
-use crate::common::errors::{ERROR_OPENING_VIDEO, MyError};
-use crate::common::sync::Cancel;
-use crate::pipeline::piped::PipedReader;
+use crate::{ERROR_OPENING_VIDEO, MediaError, OpenError};
 use reqwest::StatusCode;
 use reqwest::blocking::{Client, Response};
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE};
@@ -13,27 +11,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use symphonia_core::io::MediaSource;
 
-/// Why a video or audio source couldn't be opened.
-#[derive(Debug)]
-pub(crate) enum OpenError {
-    /// The server answered 403 Forbidden.
-    Forbidden,
-    Other(MyError),
-}
-
-impl OpenError {
-    pub(crate) fn into_error(self, path: &str) -> MyError {
-        match self {
-            OpenError::Forbidden => MyError::Application(format!(
-                "{ERROR_OPENING_VIDEO}: {path} (HTTP 403 Forbidden)"
-            )),
-            OpenError::Other(e) => e,
-        }
-    }
+/// Streaming pipe source backed by caller-managed buffering (e.g., a growing temp file).
+pub trait PipeStream: Read + Seek + Send + Sync {
+    /// Whether the upstream pipe has finished delivering all bytes.
+    fn is_complete(&self) -> bool;
+    /// Whether container headers require waiting for the end of the stream.
+    fn waits_for_the_end(&self) -> bool;
 }
 
 /// Callback checked while blocking on pipe or network reads.
-pub(crate) type StopFn = Arc<dyn Fn() -> bool + Send + Sync>;
+pub type StopFn = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Chunk size for YouTube `googlevideo.com` ranged requests (avoids throttling).
 const GOOGLEVIDEO_CHUNK_BYTES: u64 = 10 * 1024 * 1024;
@@ -49,7 +36,7 @@ const RECONNECT_DELAYS: [Duration; 3] = [
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Whether an http(s) URL points at this computer.
-pub(crate) fn is_loopback(url: &str) -> bool {
+pub fn is_loopback(url: &str) -> bool {
     let rest = url.split("://").nth(1).unwrap_or_default();
     let host = rest.split(['/', '?']).next().unwrap_or_default();
     let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
@@ -89,26 +76,26 @@ pub fn is_stream_url(path: &str) -> bool {
 }
 
 /// Whether a path is an HTTP(S) URL.
-pub(crate) fn is_http_url(path: &str) -> bool {
+pub fn is_http_url(path: &str) -> bool {
     path.starts_with("http://") || path.starts_with("https://")
 }
 
-/// Wraps [`PipedReader`] so `Interrupted` retries until bytes arrive or `stop` fires.
-pub(crate) struct BlockingPipedReader {
-    inner: PipedReader,
+/// Wraps a [`PipeStream`] so `Interrupted` retries until bytes arrive or `stop` fires.
+pub struct BlockingPipedReader {
+    inner: Box<dyn PipeStream>,
     stop: StopFn,
 }
 
 impl BlockingPipedReader {
-    pub(crate) fn new(inner: PipedReader, stop: StopFn) -> Self {
+    pub fn new(inner: Box<dyn PipeStream>, stop: StopFn) -> Self {
         Self { inner, stop }
     }
 
-    pub(crate) fn is_complete(&self) -> bool {
+    pub fn is_complete(&self) -> bool {
         self.inner.is_complete()
     }
 
-    pub(crate) fn waits_for_the_end(&self) -> bool {
+    pub fn waits_for_the_end(&self) -> bool {
         self.inner.waits_for_the_end()
     }
 }
@@ -134,7 +121,7 @@ impl Seek for BlockingPipedReader {
 }
 
 /// Seekable chunked HTTP `Range` reader backed by `reqwest::blocking`.
-pub(crate) struct HttpRangeReader {
+pub struct HttpRangeReader {
     client: Client,
     url: String,
     chunk_size: u64,
@@ -148,13 +135,13 @@ pub(crate) struct HttpRangeReader {
 }
 
 impl HttpRangeReader {
-    pub(crate) fn open(url: &str, stop: StopFn) -> Result<(Self, bool), OpenError> {
+    pub fn open(url: &str, stop: StopFn) -> Result<(Self, bool), OpenError> {
         let client = Client::builder()
             .timeout(HTTP_TIMEOUT)
-            .user_agent(concat!("tplay/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("tplay-media/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| {
-                OpenError::Other(MyError::Application(format!(
+                OpenError::Other(MediaError::Open(format!(
                     "{ERROR_OPENING_VIDEO}: {url} ({e})"
                 )))
             })?;
@@ -172,7 +159,7 @@ impl HttpRangeReader {
             .header(RANGE, range_header)
             .send()
             .map_err(|e| {
-                OpenError::Other(MyError::Application(format!(
+                OpenError::Other(MediaError::Open(format!(
                     "{ERROR_OPENING_VIDEO}: {url} ({e})"
                 )))
             })?;
@@ -182,7 +169,7 @@ impl HttpRangeReader {
             return Err(OpenError::Forbidden);
         }
         if !status.is_success() {
-            return Err(OpenError::Other(MyError::Application(format!(
+            return Err(OpenError::Other(MediaError::Open(format!(
                 "{ERROR_OPENING_VIDEO}: {url} (HTTP {status})"
             ))));
         }
@@ -408,7 +395,7 @@ impl Seek for HttpRangeReader {
 }
 
 /// Unified pure-Rust readable/seekable media source for containers and audio.
-pub(crate) enum MediaInput {
+pub enum MediaInput {
     File {
         file: File,
         len: Option<u64>,
@@ -424,20 +411,14 @@ pub(crate) enum MediaInput {
 }
 
 impl MediaInput {
-    /// Opens a local file path or HTTP(S) URL.
-    pub(crate) fn open_path(path: &str, cancel: &Cancel) -> Result<(Self, bool), OpenError> {
-        let cancel = cancel.clone();
-        Self::open_path_with_stop(path, Arc::new(move || cancel.is_cancelled()))
-    }
-
     /// Opens a local file path or HTTP(S) URL with a custom stop predicate.
-    pub(crate) fn open_path_with_stop(path: &str, stop: StopFn) -> Result<(Self, bool), OpenError> {
+    pub fn open_path(path: &str, stop: StopFn) -> Result<(Self, bool), OpenError> {
         if is_http_url(path) {
             let (reader, is_streaming) = HttpRangeReader::open(path, stop)?;
             Ok((MediaInput::Http(reader), is_streaming))
         } else {
             let file = File::open(path).map_err(|e| {
-                OpenError::Other(MyError::Application(format!(
+                OpenError::Other(MediaError::Open(format!(
                     "{ERROR_OPENING_VIDEO}: {path} ({e})"
                 )))
             })?;
@@ -446,13 +427,13 @@ impl MediaInput {
         }
     }
 
-    /// Wraps a [`PipedReader`] with a stop predicate.
-    pub(crate) fn from_piped(reader: PipedReader, stop: StopFn) -> Self {
-        MediaInput::Piped(BlockingPipedReader::new(reader, stop))
+    /// Wraps a [`PipeStream`] with a stop predicate.
+    pub fn from_pipe(stream: Box<dyn PipeStream>, stop: StopFn) -> Self {
+        MediaInput::Piped(BlockingPipedReader::new(stream, stop))
     }
 
     /// Wraps a non-seekable input so `prefix` bytes are replayed before reading further.
-    pub(crate) fn with_prefix(self, prefix: Vec<u8>) -> Self {
+    pub fn with_prefix(self, prefix: Vec<u8>) -> Self {
         if prefix.is_empty() {
             return self;
         }
@@ -464,7 +445,7 @@ impl MediaInput {
     }
 
     /// Whether this input can reliably seek backwards/forwards.
-    pub(crate) fn is_seekable(&self) -> bool {
+    pub fn is_seekable(&self) -> bool {
         match self {
             MediaInput::File { .. } => true,
             MediaInput::Piped(p) => p.is_complete() || p.waits_for_the_end(),
@@ -474,7 +455,7 @@ impl MediaInput {
     }
 
     /// Total byte length if known without seeking to end.
-    pub(crate) fn byte_len(&self) -> Option<u64> {
+    pub fn byte_len(&self) -> Option<u64> {
         match self {
             MediaInput::File { len, .. } => *len,
             MediaInput::Piped(_) => None,
@@ -564,7 +545,7 @@ mod tests {
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
         std::io::Write::write_all(&mut tmp, b"0123456789").unwrap();
         let (mut input, _) =
-            MediaInput::open_path(tmp.path().to_str().unwrap(), &Cancel::default()).unwrap();
+            MediaInput::open_path(tmp.path().to_str().unwrap(), Arc::new(|| false)).unwrap();
         let mut head = [0u8; 4];
         input.read_exact(&mut head).unwrap();
         let mut prefixed = input.with_prefix(head.to_vec());

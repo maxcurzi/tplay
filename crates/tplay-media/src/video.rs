@@ -2,11 +2,10 @@
 //! [`VideoCodecDecoder`] + [`FrameConverter`] with full parity with the
 //! Step 1 FFmpeg video decoder.
 
-use crate::common::errors::MyError;
-use crate::pipeline::pure::container::{PacketStream, VideoDemuxer, push_subtitle_packet};
-use crate::pipeline::pure::convert::{DecodedPicture, FrameConverter};
-use crate::pipeline::pure::video_codec::{self, VideoCodecDecoder};
-use crate::subtitle::SubtitleStore;
+use crate::MediaError;
+use crate::container::{PacketStream, SubtitleSink, VideoDemuxer};
+use crate::convert::{DecodedPicture, FrameConverter};
+use crate::video_codec::{self, VideoCodecDecoder};
 use image::DynamicImage;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -20,7 +19,7 @@ pub struct PureVideoDecoder {
     demuxer: Box<dyn VideoDemuxer>,
     codec: Box<dyn VideoCodecDecoder>,
     converter: FrameConverter,
-    subtitles: Option<Arc<SubtitleStore>>,
+    subtitles: Option<Arc<dyn SubtitleSink>>,
     smooth: bool,
     output_size: Option<(u32, u32)>,
     last_decoded: Option<DecodedPicture>,
@@ -39,14 +38,13 @@ pub struct PureVideoDecoder {
 
 impl PureVideoDecoder {
     /// Wraps an already-probed demuxer and builds the matching pure-Rust decoder.
-    pub(crate) fn new(demuxer: Box<dyn VideoDemuxer>, is_streaming: bool) -> Result<Self, MyError> {
+    pub fn new(
+        demuxer: Box<dyn VideoDemuxer>,
+        is_streaming: bool,
+        subtitles: Option<Arc<dyn SubtitleSink>>,
+    ) -> Result<Self, MediaError> {
         let info = demuxer.video_info().clone();
         let codec = video_codec::create_decoder(&info)?;
-        let sub_tracks = demuxer.subtitle_tracks();
-        let subtitles = (!sub_tracks.is_empty()).then(|| {
-            let langs = sub_tracks.iter().map(|t| t.language.clone()).collect();
-            Arc::new(SubtitleStore::new(langs))
-        });
 
         Ok(Self {
             demuxer,
@@ -68,10 +66,6 @@ impl PureVideoDecoder {
             pts_offset_secs: info.start_offset_secs,
             start_offset: info.start_offset_secs,
         })
-    }
-
-    pub fn subtitles(&self) -> Option<Arc<SubtitleStore>> {
-        self.subtitles.clone()
     }
 
     pub fn fps(&self) -> f64 {
@@ -174,13 +168,12 @@ impl PureVideoDecoder {
                     store_track_idx,
                     format,
                 } => {
-                    if let Some(store) = &self.subtitles {
+                    if let Some(sink) = &self.subtitles {
                         let offset = self.pts_offset_secs.or(self.start_offset).unwrap_or(0.0);
                         let raw_start = pkt.pts_secs.unwrap_or(self.current_secs + offset);
-                        push_subtitle_packet(
-                            store,
-                            format,
+                        sink.push_packet(
                             store_track_idx,
+                            format,
                             &pkt.data,
                             raw_start - offset,
                             pkt.duration_secs,
@@ -202,8 +195,8 @@ impl PureVideoDecoder {
     pub fn reset(&mut self) {
         let _ = self.demuxer.reset();
         self.codec.reset();
-        if let Some(store) = &self.subtitles {
-            store.clear_entries();
+        if let Some(sink) = &self.subtitles {
+            sink.clear();
         }
         self.last_decoded = None;
         self.ready.clear();

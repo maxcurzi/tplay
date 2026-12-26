@@ -2,9 +2,9 @@
 //! H.264 (`rusty_h264-decoder`), HEVC (`rust_h265`), VP9 (`rusty_vp9`),
 //! AV1 (`rusty_av1d`), and MJPEG (`image`).
 
-use crate::common::errors::{ERROR_OPENING_VIDEO, MyError};
-use crate::pipeline::pure::container::{VideoCodec, VideoTrackInfo};
-use crate::pipeline::pure::convert::{ChromaLayout, DecodedPicture, PlaneSamples, RawVideoFrame};
+use crate::container::{VideoCodec, VideoTrackInfo};
+use crate::convert::{ChromaLayout, DecodedPicture, PlaneSamples, RawVideoFrame};
+use crate::{ERROR_OPENING_VIDEO, MediaError};
 use rust_h265::{
     Decoder as HevcInner, PixelData as HevcPixelData, parse_annex_b, parse_hvcc, parse_nal,
 };
@@ -20,7 +20,7 @@ use std::collections::BinaryHeap;
 use yuv::{YuvRange, YuvStandardMatrix};
 
 /// Trait implemented by each pure-Rust compressed video decoder.
-pub(crate) trait VideoCodecDecoder: Send {
+pub trait VideoCodecDecoder: Send {
     /// Submits one compressed packet and appends any newly available display-order frames.
     fn decode_packet(&mut self, data: &[u8], pts_secs: Option<f64>, out: &mut Vec<DecodedPicture>);
     /// Drains all buffered frames at end-of-stream.
@@ -30,7 +30,7 @@ pub(crate) trait VideoCodecDecoder: Send {
 }
 
 /// Builds a pure-Rust decoder for `info`.
-pub(crate) fn create_decoder(info: &VideoTrackInfo) -> Result<Box<dyn VideoCodecDecoder>, MyError> {
+pub fn create_decoder(info: &VideoTrackInfo) -> Result<Box<dyn VideoCodecDecoder>, MediaError> {
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4));
     match info.codec {
         VideoCodec::H264 => Ok(Box::new(H264Decoder::new(&info.extra_data))),
@@ -569,11 +569,11 @@ struct Av1Decoder {
 }
 
 impl Av1Decoder {
-    fn new(threads: u32) -> Result<Self, MyError> {
+    fn new(threads: u32) -> Result<Self, MediaError> {
         let mut settings = Av1Settings::new();
         settings.set_n_threads(threads);
         let inner = Av1Inner::with_settings(&settings).map_err(|e| {
-            MyError::Application(format!("{ERROR_OPENING_VIDEO}: AV1 init failed ({e:?})"))
+            MediaError::Open(format!("{ERROR_OPENING_VIDEO}: AV1 init failed ({e:?})"))
         })?;
         Ok(Self { inner, threads })
     }

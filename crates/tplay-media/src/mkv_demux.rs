@@ -5,12 +5,12 @@
 //! fixed lacing, video codec private data, audio track detection, and embedded
 //! text subtitles (`S_TEXT/UTF8`, `S_TEXT/ASS`, `S_TEXT/SSA`, `S_TEXT/WEBVTT`).
 
-use crate::common::errors::{ERROR_OPENING_VIDEO, MyError};
-use crate::pipeline::pure::container::{
+use crate::container::{
     DemuxPacket, PacketStream, SubtitleFormat, SubtitleTrackInfo, VideoCodec, VideoDemuxer,
     VideoTrackInfo,
 };
-use crate::pipeline::pure::io::MediaInput;
+use crate::io::MediaInput;
+use crate::{ERROR_OPENING_VIDEO, MediaError};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
 
@@ -78,14 +78,15 @@ struct CueEntry {
 }
 
 /// Container probe summary for MKV/WebM files.
-pub(crate) struct MkvProbe {
-    pub(crate) has_video: bool,
-    pub(crate) has_audio: bool,
-    pub(crate) demuxer: Option<MkvDemuxer>,
+pub struct MkvProbe {
+    pub has_video: bool,
+    pub has_audio: bool,
+    pub has_supported_audio: bool,
+    pub demuxer: Option<MkvDemuxer>,
 }
 
 /// Pure-Rust Matroska / WebM demuxer.
-pub(crate) struct MkvDemuxer {
+pub struct MkvDemuxer {
     reader: MediaInput,
     pos: u64,
     segment_end: Option<u64>,
@@ -104,23 +105,23 @@ pub(crate) struct MkvDemuxer {
 
 impl MkvDemuxer {
     /// Opens an MKV/WebM container and classifies its tracks.
-    pub(crate) fn probe(mut reader: MediaInput) -> Result<MkvProbe, MyError> {
+    pub fn probe(mut reader: MediaInput) -> Result<MkvProbe, MediaError> {
         let mut pos = 0u64;
         let ebml_hdr = read_element_header(&mut reader, &mut pos)
-            .map_err(|e| MyError::Application(format!("{ERROR_OPENING_VIDEO}: {e}")))?
-            .ok_or_else(|| MyError::Application(format!("{ERROR_OPENING_VIDEO}: empty file")))?;
+            .map_err(|e| MediaError::Open(format!("{ERROR_OPENING_VIDEO}: {e}")))?
+            .ok_or_else(|| MediaError::Open(format!("{ERROR_OPENING_VIDEO}: empty file")))?;
         if ebml_hdr.id != ID_EBML {
-            return Err(MyError::Application(format!(
+            return Err(MediaError::Open(format!(
                 "{ERROR_OPENING_VIDEO}: not a Matroska/WebM file"
             )));
         }
         let ebml_end = ebml_hdr
             .size
             .map(|s| pos.saturating_add(s))
-            .ok_or_else(|| MyError::Application(format!("{ERROR_OPENING_VIDEO}: unsized EBML")))?;
+            .ok_or_else(|| MediaError::Open(format!("{ERROR_OPENING_VIDEO}: unsized EBML")))?;
         let doc_type = parse_ebml_doc_type(&mut reader, &mut pos, ebml_end)?;
         if !matches!(doc_type.as_str(), "matroska" | "webm") {
-            return Err(MyError::Application(format!(
+            return Err(MediaError::Open(format!(
                 "{ERROR_OPENING_VIDEO}: unsupported Matroska docType {doc_type:?}"
             )));
         }
@@ -135,14 +136,14 @@ impl MkvDemuxer {
                 Some(h) if h.id == ID_SEGMENT => break h,
                 Some(h) => {
                     let Some(s) = h.size else {
-                        return Err(MyError::Application(format!(
+                        return Err(MediaError::Open(format!(
                             "{ERROR_OPENING_VIDEO}: missing Matroska Segment"
                         )));
                     };
                     skip_bytes(&mut reader, &mut pos, s)?;
                 }
                 None => {
-                    return Err(MyError::Application(format!(
+                    return Err(MediaError::Open(format!(
                         "{ERROR_OPENING_VIDEO}: missing Matroska Segment"
                     )));
                 }
@@ -272,10 +273,8 @@ impl MkvDemuxer {
             }
         }
 
-        #[cfg(feature = "ffmpeg")]
         let has_audio = tracks.iter().any(|t| t.track_type == TRACK_TYPE_AUDIO);
-        #[cfg(not(feature = "ffmpeg"))]
-        let has_audio = tracks
+        let has_supported_audio = tracks
             .iter()
             .any(|t| t.track_type == TRACK_TYPE_AUDIO && is_supported_mkv_audio(&t.codec_id));
         let video_track = tracks
@@ -287,6 +286,7 @@ impl MkvDemuxer {
             return Ok(MkvProbe {
                 has_video,
                 has_audio,
+                has_supported_audio,
                 demuxer: None,
             });
         };
@@ -355,6 +355,7 @@ impl MkvDemuxer {
         Ok(MkvProbe {
             has_video: true,
             has_audio,
+            has_supported_audio,
             demuxer: Some(demuxer),
         })
     }
@@ -428,7 +429,7 @@ impl MkvDemuxer {
         }
     }
 
-    fn find_cluster_before(&mut self, target_ticks: u64) -> Result<u64, MyError> {
+    fn find_cluster_before(&mut self, target_ticks: u64) -> Result<u64, MediaError> {
         // Prefer cues matching the video track; otherwise use any cue point.
         let video_id = self.video_info.track_id;
         let cue = self
@@ -516,7 +517,7 @@ impl VideoDemuxer for MkvDemuxer {
         &self.subtitle_tracks
     }
 
-    fn next_packet(&mut self) -> Result<Option<DemuxPacket>, MyError> {
+    fn next_packet(&mut self) -> Result<Option<DemuxPacket>, MediaError> {
         loop {
             if let Some(pkt) = self.pending.pop_front() {
                 return Ok(Some(pkt));
@@ -630,7 +631,7 @@ impl VideoDemuxer for MkvDemuxer {
         }
     }
 
-    fn seek_keyframe(&mut self, target_abs_secs: f64) -> Result<bool, MyError> {
+    fn seek_keyframe(&mut self, target_abs_secs: f64) -> Result<bool, MediaError> {
         let target_ticks = self.secs_to_ticks(target_abs_secs);
         let cluster_pos = if target_ticks == 0 {
             self.first_cluster_pos
@@ -648,7 +649,7 @@ impl VideoDemuxer for MkvDemuxer {
         Ok(true)
     }
 
-    fn reset(&mut self) -> Result<(), MyError> {
+    fn reset(&mut self) -> Result<(), MediaError> {
         let _ = self.seek_keyframe(0.0)?;
         Ok(())
     }
@@ -673,7 +674,6 @@ fn map_subtitle_format(codec_id: &str) -> Option<SubtitleFormat> {
     }
 }
 
-#[cfg(not(feature = "ffmpeg"))]
 fn is_supported_mkv_audio(codec_id: &str) -> bool {
     codec_id == "A_AAC"
         || codec_id.starts_with("A_AAC/")
@@ -691,7 +691,7 @@ struct ElementHeader {
     size: Option<u64>,
 }
 
-fn read_byte<R: Read>(r: &mut R, pos: &mut u64) -> Result<Option<u8>, MyError> {
+fn read_byte<R: Read>(r: &mut R, pos: &mut u64) -> Result<Option<u8>, MediaError> {
     let mut b = [0u8; 1];
     loop {
         match r.read(&mut b) {
@@ -702,29 +702,33 @@ fn read_byte<R: Read>(r: &mut R, pos: &mut u64) -> Result<Option<u8>, MyError> {
             }
             Ok(_) => unreachable!(),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(MyError::from(e)),
+            Err(e) => return Err(MediaError::from(e)),
         }
     }
 }
 
-fn read_exact_vec<R: Read>(r: &mut R, pos: &mut u64, len: usize) -> Result<Vec<u8>, MyError> {
+fn read_exact_vec<R: Read>(r: &mut R, pos: &mut u64, len: usize) -> Result<Vec<u8>, MediaError> {
     let mut buf = vec![0u8; len];
     let mut done = 0;
     while done < len {
         match r.read(&mut buf[done..]) {
-            Ok(0) => return Err(MyError::from(io::Error::from(io::ErrorKind::UnexpectedEof))),
+            Ok(0) => {
+                return Err(MediaError::from(io::Error::from(
+                    io::ErrorKind::UnexpectedEof,
+                )));
+            }
             Ok(n) => {
                 done += n;
                 *pos += n as u64;
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(MyError::from(e)),
+            Err(e) => return Err(MediaError::from(e)),
         }
     }
     Ok(buf)
 }
 
-fn skip_bytes<R: Read + Seek>(r: &mut R, pos: &mut u64, mut len: u64) -> Result<(), MyError> {
+fn skip_bytes<R: Read + Seek>(r: &mut R, pos: &mut u64, mut len: u64) -> Result<(), MediaError> {
     if len == 0 {
         return Ok(());
     }
@@ -736,13 +740,17 @@ fn skip_bytes<R: Read + Seek>(r: &mut R, pos: &mut u64, mut len: u64) -> Result<
     while len > 0 {
         let take = len.min(scratch.len() as u64) as usize;
         match r.read(&mut scratch[..take]) {
-            Ok(0) => return Err(MyError::from(io::Error::from(io::ErrorKind::UnexpectedEof))),
+            Ok(0) => {
+                return Err(MediaError::from(io::Error::from(
+                    io::ErrorKind::UnexpectedEof,
+                )));
+            }
             Ok(n) => {
                 len -= n as u64;
                 *pos += n as u64;
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(MyError::from(e)),
+            Err(e) => return Err(MediaError::from(e)),
         }
     }
     Ok(())
@@ -751,13 +759,13 @@ fn skip_bytes<R: Read + Seek>(r: &mut R, pos: &mut u64, mut len: u64) -> Result<
 fn read_element_header<R: Read>(
     r: &mut R,
     pos: &mut u64,
-) -> Result<Option<ElementHeader>, MyError> {
+) -> Result<Option<ElementHeader>, MediaError> {
     let Some(first_id) = read_byte(r, pos)? else {
         return Ok(None);
     };
     let id_len = first_id.leading_zeros() as usize + 1;
     if id_len > 4 {
-        return Err(MyError::Application(
+        return Err(MediaError::Open(
             "invalid EBML element ID length".to_string(),
         ));
     }
@@ -770,11 +778,13 @@ fn read_element_header<R: Read>(
     }
 
     let Some(first_sz) = read_byte(r, pos)? else {
-        return Err(MyError::from(io::Error::from(io::ErrorKind::UnexpectedEof)));
+        return Err(MediaError::from(io::Error::from(
+            io::ErrorKind::UnexpectedEof,
+        )));
     };
     let sz_len = first_sz.leading_zeros() as usize + 1;
     if sz_len > 8 {
-        return Err(MyError::Application(
+        return Err(MediaError::Open(
             "invalid EBML element size length".to_string(),
         ));
     }
@@ -791,7 +801,7 @@ fn read_element_header<R: Read>(
     Ok(Some(ElementHeader { id, size }))
 }
 
-fn read_uint<R: Read>(r: &mut R, pos: &mut u64, len: u64) -> Result<u64, MyError> {
+fn read_uint<R: Read>(r: &mut R, pos: &mut u64, len: u64) -> Result<u64, MediaError> {
     let bytes = read_exact_vec(r, pos, len as usize)?;
     let mut v = 0u64;
     for b in bytes {
@@ -800,7 +810,7 @@ fn read_uint<R: Read>(r: &mut R, pos: &mut u64, len: u64) -> Result<u64, MyError
     Ok(v)
 }
 
-fn read_float<R: Read>(r: &mut R, pos: &mut u64, len: u64) -> Result<f64, MyError> {
+fn read_float<R: Read>(r: &mut R, pos: &mut u64, len: u64) -> Result<f64, MediaError> {
     let bytes = read_exact_vec(r, pos, len as usize)?;
     match bytes.as_slice() {
         [a, b, c, d] => Ok(f32::from_be_bytes([*a, *b, *c, *d]) as f64),
@@ -809,7 +819,7 @@ fn read_float<R: Read>(r: &mut R, pos: &mut u64, len: u64) -> Result<f64, MyErro
     }
 }
 
-fn read_string<R: Read>(r: &mut R, pos: &mut u64, len: u64) -> Result<String, MyError> {
+fn read_string<R: Read>(r: &mut R, pos: &mut u64, len: u64) -> Result<String, MediaError> {
     let bytes = read_exact_vec(r, pos, len as usize)?;
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     Ok(String::from_utf8_lossy(&bytes[..end]).into_owned())
@@ -913,7 +923,7 @@ fn parse_ebml_doc_type<R: Read + Seek>(
     r: &mut R,
     pos: &mut u64,
     end: u64,
-) -> Result<String, MyError> {
+) -> Result<String, MediaError> {
     let mut doc_type = String::new();
     while *pos < end {
         let Some(hdr) = read_element_header(r, pos)? else {
@@ -938,7 +948,7 @@ fn parse_seek_head<R: Read + Seek>(
     r: &mut R,
     pos: &mut u64,
     end: u64,
-) -> Result<Vec<(u32, u64)>, MyError> {
+) -> Result<Vec<(u32, u64)>, MediaError> {
     let mut out = Vec::new();
     while *pos < end {
         let Some(hdr) = read_element_header(r, pos)? else {
@@ -996,7 +1006,7 @@ fn parse_info<R: Read + Seek>(
     r: &mut R,
     pos: &mut u64,
     end: u64,
-) -> Result<(u64, Option<f64>), MyError> {
+) -> Result<(u64, Option<f64>), MediaError> {
     let mut scale = 1_000_000u64;
     let mut duration = None;
     while *pos < end {
@@ -1037,7 +1047,7 @@ fn parse_tracks<R: Read + Seek>(
     r: &mut R,
     pos: &mut u64,
     end: u64,
-) -> Result<Vec<MkvTrack>, MyError> {
+) -> Result<Vec<MkvTrack>, MediaError> {
     let mut tracks = Vec::new();
     while *pos < end {
         let Some(hdr) = read_element_header(r, pos)? else {
@@ -1169,7 +1179,7 @@ fn parse_cues<R: Read + Seek>(
     pos: &mut u64,
     end: u64,
     segment_data_offset: u64,
-) -> Result<Vec<CueEntry>, MyError> {
+) -> Result<Vec<CueEntry>, MediaError> {
     let mut cues = Vec::new();
     while *pos < end {
         let Some(hdr) = read_element_header(r, pos)? else {

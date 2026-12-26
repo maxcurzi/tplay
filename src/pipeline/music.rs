@@ -4,7 +4,6 @@
 //!
 //! The audio decoder decodes the sound once and shares the mono PCM stream here
 //! via [`AudioTap`].
-use crate::audio::tap::AudioTap;
 #[cfg(feature = "ffmpeg")]
 use ffmpeg_next as ffmpeg;
 #[cfg(feature = "ffmpeg")]
@@ -13,6 +12,7 @@ use image::{DynamicImage, Rgb, RgbImage};
 use std::f32::consts::PI;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tplay_media::audio::AudioTap;
 
 /// Pictures per second. (The cover only has to notice seeks and the end.)
 const BARS_FPS: f64 = 30.0;

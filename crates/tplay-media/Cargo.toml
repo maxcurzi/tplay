@@ -1,0 +1,35 @@
+[package]
+name = "tplay-media"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+authors = ["Max Curzi <massimiliano.curzi@gmail.com>"]
+description = "Pure-Rust media demuxing, video/audio decoding, YUV conversion, HTTP range I/O, V4L2 capture, and cpal/WSOLA playback."
+repository = "https://github.com/maxcurzi/tplay"
+license = "MIT"
+readme = "README.md"
+keywords = ["media", "video", "audio", "decoder", "demuxer"]
+categories = ["multimedia", "multimedia::video", "multimedia::audio"]
+
+[dependencies]
+cpal = "0.15"
+crossbeam-channel = "0.5"
+fast_image_resize = "5.0.0"
+image = "0.25"
+reqwest = { version = "0.12", features = ["blocking"] }
+rust_h265 = "0.5.0"
+rusty_av1d = { version = "1.3.0", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+rusty_h264-common = { version = "1.0.0", default-features = false, features = ["std"] }
+rusty_h264-decoder = { version = "1.0.0", default-features = false, features = ["std"] }
+rusty_vp9 = "0.4.0"
+symphonia = { version = "0.6.1", default-features = false, features = ["all", "opt-simd"] }
+symphonia-core = "0.6.1"
+symphonia-opus = "0.1.3"
+thiserror = "2.0"
+yuv = "0.8.23"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3.5"

@@ -1,8 +1,8 @@
 //! Minimal pure-Rust Linux V4L2 webcam capture via `libc::ioctl` + `mmap`.
 //! Zero `bindgen` or `libv4l` C library dependencies.
 
-use crate::common::errors::{ERROR_OPENING_VIDEO, MyError};
-use crate::pipeline::pure::convert::FrameConverter;
+use crate::convert::FrameConverter;
+use crate::{ERROR_OPENING_VIDEO, MediaError};
 use image::DynamicImage;
 use std::ffi::CString;
 use std::ptr;
@@ -168,17 +168,17 @@ unsafe impl Send for V4l2Capture {}
 
 impl V4l2Capture {
     /// Returns true if `path` looks like a Linux V4L2 capture device (`/dev/video*`).
-    pub(crate) fn is_device_path(path: &str) -> bool {
+    pub fn is_device_path(path: &str) -> bool {
         path.starts_with("/dev/video")
     }
 
-    pub(crate) fn open(path: &str) -> Result<Self, MyError> {
+    pub fn open(path: &str) -> Result<Self, MediaError> {
         let c_path = CString::new(path)
-            .map_err(|e| MyError::Application(format!("{ERROR_OPENING_VIDEO}: {path} ({e})")))?;
+            .map_err(|e| MediaError::Open(format!("{ERROR_OPENING_VIDEO}: {path} ({e})")))?;
         // SAFETY: `c_path` is a valid NUL-terminated string.
         let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR) };
         if fd < 0 {
-            return Err(MyError::Application(format!(
+            return Err(MediaError::Open(format!(
                 "{ERROR_OPENING_VIDEO}: {path} ({})",
                 std::io::Error::last_os_error()
             )));
@@ -216,7 +216,7 @@ impl V4l2Capture {
         else {
             // SAFETY: `fd` is owned here and not yet wrapped in `Self`.
             unsafe { libc::close(fd) };
-            return Err(MyError::Application(format!(
+            return Err(MediaError::Open(format!(
                 "{ERROR_OPENING_VIDEO}: {path} (unsupported V4L2 pixel format; build with --features ffmpeg)"
             )));
         };
@@ -229,7 +229,7 @@ impl V4l2Capture {
         // SAFETY: valid fd and properly initialized `V4l2RequestBuffers`.
         if unsafe { libc::ioctl(fd, VIDIOC_REQBUFS, &mut req) } < 0 || req.count == 0 {
             unsafe { libc::close(fd) };
-            return Err(MyError::Application(format!(
+            return Err(MediaError::Open(format!(
                 "{ERROR_OPENING_VIDEO}: {path} (VIDIOC_REQBUFS failed)"
             )));
         }
@@ -242,7 +242,7 @@ impl V4l2Capture {
             buf.index = i;
             if unsafe { libc::ioctl(fd, VIDIOC_QUERYBUF, &mut buf) } < 0 {
                 cleanup_v4l2(fd, &buffers);
-                return Err(MyError::Application(format!(
+                return Err(MediaError::Open(format!(
                     "{ERROR_OPENING_VIDEO}: {path} (VIDIOC_QUERYBUF failed)"
                 )));
             }
@@ -260,14 +260,14 @@ impl V4l2Capture {
             };
             if ptr == libc::MAP_FAILED {
                 cleanup_v4l2(fd, &buffers);
-                return Err(MyError::Application(format!(
+                return Err(MediaError::Open(format!(
                     "{ERROR_OPENING_VIDEO}: {path} (mmap failed)"
                 )));
             }
             buffers.push(MmapBuffer { ptr, len });
             if unsafe { libc::ioctl(fd, VIDIOC_QBUF, &mut buf) } < 0 {
                 cleanup_v4l2(fd, &buffers);
-                return Err(MyError::Application(format!(
+                return Err(MediaError::Open(format!(
                     "{ERROR_OPENING_VIDEO}: {path} (VIDIOC_QBUF failed)"
                 )));
             }
@@ -276,7 +276,7 @@ impl V4l2Capture {
         let mut buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE as i32;
         if unsafe { libc::ioctl(fd, VIDIOC_STREAMON, &mut buf_type) } < 0 {
             cleanup_v4l2(fd, &buffers);
-            return Err(MyError::Application(format!(
+            return Err(MediaError::Open(format!(
                 "{ERROR_OPENING_VIDEO}: {path} (VIDIOC_STREAMON failed)"
             )));
         }

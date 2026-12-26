@@ -1,14 +1,10 @@
 //! In-process FFmpeg audio player (`libavcodec` + `libswresample`), driving
 //! [`AudioSink`] (`cpal` or silent wall-clock fallback) through [`Wsola`] for
 //! pitch-preserving speed control (`0.5x..=2.0x`).
-use crate::audio::output::{AudioSink, OutputState};
 use crate::audio::player::{AudioPlayerControls, AudioSource};
-use crate::audio::stretch::Wsola;
-use crate::audio::tap::AudioTap;
 use crate::common::{errors::MyError, sync::Cancel};
-use crate::pipeline::ffmpeg_video::{
-    self, OpenError, SubtitleDecoderTrack, decode_subtitle_packet,
-};
+use crate::pipeline::ffmpeg_video::{self, SubtitleDecoderTrack, decode_subtitle_packet};
+use crate::pipeline::video_decoder::OpenError;
 use crate::subtitle::SubtitleStore;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use ffmpeg_next as ffmpeg;
@@ -20,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use tplay_media::audio::{AudioSink, AudioTap, OutputState, Wsola};
 
 /// How much stretched audio to keep queued ahead of the output callback.
 const BUFFER_TARGET_SECS: f64 = 0.25;

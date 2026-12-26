@@ -5,23 +5,16 @@
 //! functions to open and process media files, as well as downloading and opening YouTube videos.
 #[cfg(feature = "ffmpeg")]
 use crate::pipeline::ffmpeg_video;
-#[cfg(feature = "ffmpeg")]
-use crate::pipeline::music;
 use crate::{
-    audio::{player::AudioSource, pure_player, tap::AudioTap},
+    audio::player::AudioSource,
     common::{errors::*, sync::Cancel},
     downloader::youtube,
     pipeline::{
-        music::Music,
+        music::{self, Music},
         piped::Piped,
-        pure::{
-            PureAudioSubtitles,
-            io::{self, MediaInput},
-            mkv_demux::MkvDemuxer,
-            mp4_demux::Mp4Demuxer,
-            video::PureVideoDecoder,
+        video_decoder::{
+            self, OpenError, TplaySubtitleSink, VideoDecoder, make_subtitle_store_and_sink,
         },
-        video_decoder::{self, ContainerKind, OpenError, VideoDecoder, sniff_container},
     },
     subtitle::SubtitleStore,
 };
@@ -37,6 +30,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tempfile::{TempDir, TempPath, tempdir};
+use tplay_media::{
+    AudioTap, ContainerKind, MediaInput, MkvDemuxer, Mp4Demuxer, PureAudioSubtitles,
+    PureVideoDecoder, StopFn, VideoDemuxer, is_http_url, probe_audio, sniff_container,
+};
 use url::Url;
 
 /// An iterator over the frames of a media file.
@@ -335,7 +332,7 @@ pub fn open_media(
 ) -> Result<MediaData, MyError> {
     // Check for streaming protocol URLs (RTSP, RTMP, SRT, UDP, etc.)
     // These require FFmpeg (`--features ffmpeg`).
-    if video_decoder::is_stream_url(&path) && !io::is_http_url(&path) {
+    if video_decoder::is_stream_url(&path) && !is_http_url(&path) {
         return open_ffmpeg_only(&path, cancel);
     }
 
@@ -552,8 +549,8 @@ fn open_ffmpeg_only(path: &str, cancel: &Cancel) -> Result<MediaData, MyError> {
 /// FFmpeg when compiled with `--features ffmpeg`.
 fn open_playable(path: &str, cancel: &Cancel) -> Result<MediaData, MyError> {
     #[cfg(target_os = "linux")]
-    if crate::pipeline::pure::v4l2::V4l2Capture::is_device_path(path) {
-        let capture = crate::pipeline::pure::v4l2::V4l2Capture::open(path)?;
+    if tplay_media::V4l2Capture::is_device_path(path) {
+        let capture = tplay_media::V4l2Capture::open(path)?;
         let frame_iter = FrameIterator::Video(VideoDecoder::from_v4l2(capture));
         let fps = frame_iter.source_fps();
         return Ok(MediaData {
@@ -581,8 +578,13 @@ fn open_playable(path: &str, cancel: &Cancel) -> Result<MediaData, MyError> {
     }
 }
 
+fn cancel_stop(cancel: &Cancel) -> StopFn {
+    let cancel = cancel.clone();
+    Arc::new(move || cancel.is_cancelled())
+}
+
 fn open_pure_playable(path: &str, cancel: &Cancel) -> Result<MediaData, OpenError> {
-    let (mut input, is_streaming) = MediaInput::open_path(path, cancel)?;
+    let (mut input, is_streaming) = MediaInput::open_path(path, cancel_stop(cancel))?;
     let mut head = [0u8; 32];
     let mut n = 0;
     while n < head.len() {
@@ -599,14 +601,19 @@ fn open_pure_playable(path: &str, cancel: &Cancel) -> Result<MediaData, OpenErro
 
     match sniff_container(&head[..n]) {
         ContainerKind::Mkv => {
-            let probe = MkvDemuxer::probe(input).map_err(OpenError::Other)?;
+            let probe = MkvDemuxer::probe(input).map_err(|e| OpenError::Other(MyError::from(e)))?;
             if let Some(demuxer) = probe.demuxer {
-                let decoder = PureVideoDecoder::new(Box::new(demuxer), is_streaming)
-                    .map_err(OpenError::Other)?;
-                let subtitles = decoder.subtitles();
-                let frame_iter = FrameIterator::Video(VideoDecoder::from_pure(decoder));
+                let (subtitles, sink) = make_subtitle_store_and_sink(demuxer.subtitle_tracks());
+                let decoder = PureVideoDecoder::new(Box::new(demuxer), is_streaming, sink)
+                    .map_err(|e| OpenError::Other(MyError::from(e)))?;
+                let frame_iter =
+                    FrameIterator::Video(VideoDecoder::from_pure(decoder, subtitles.clone()));
                 let fps = frame_iter.source_fps();
-                let audio = probe.has_audio.then(|| AudioSource::Path(path.to_string()));
+                #[cfg(feature = "ffmpeg")]
+                let has_audio = probe.has_audio;
+                #[cfg(not(feature = "ffmpeg"))]
+                let has_audio = probe.has_supported_audio;
+                let audio = has_audio.then(|| AudioSource::Path(path.to_string()));
                 return Ok(MediaData {
                     frame_iter,
                     fps,
@@ -622,14 +629,19 @@ fn open_pure_playable(path: &str, cancel: &Cancel) -> Result<MediaData, OpenErro
             }
         }
         ContainerKind::Mp4 => {
-            let probe = Mp4Demuxer::probe(input).map_err(OpenError::Other)?;
+            let probe = Mp4Demuxer::probe(input).map_err(|e| OpenError::Other(MyError::from(e)))?;
             if let Some(demuxer) = probe.demuxer {
-                let decoder = PureVideoDecoder::new(Box::new(demuxer), is_streaming)
-                    .map_err(OpenError::Other)?;
-                let subtitles = decoder.subtitles();
-                let frame_iter = FrameIterator::Video(VideoDecoder::from_pure(decoder));
+                let (subtitles, sink) = make_subtitle_store_and_sink(demuxer.subtitle_tracks());
+                let decoder = PureVideoDecoder::new(Box::new(demuxer), is_streaming, sink)
+                    .map_err(|e| OpenError::Other(MyError::from(e)))?;
+                let frame_iter =
+                    FrameIterator::Video(VideoDecoder::from_pure(decoder, subtitles.clone()));
                 let fps = frame_iter.source_fps();
-                let audio = probe.has_audio.then(|| AudioSource::Path(path.to_string()));
+                #[cfg(feature = "ffmpeg")]
+                let has_audio = probe.has_audio;
+                #[cfg(not(feature = "ffmpeg"))]
+                let has_audio = probe.has_supported_audio;
+                let audio = has_audio.then(|| AudioSource::Path(path.to_string()));
                 return Ok(MediaData {
                     frame_iter,
                     fps,
@@ -650,23 +662,27 @@ fn open_pure_playable(path: &str, cancel: &Cancel) -> Result<MediaData, OpenErro
     }
 
     // Audio-only (or re-open fresh for Symphonia probing after container probe consumed `input`).
-    let (input, is_streaming) = MediaInput::open_path(path, cancel)?;
+    let (input, is_streaming) = MediaInput::open_path(path, cancel_stop(cancel))?;
     open_pure_audio(input, Some(path), is_streaming).map_err(OpenError::Other)
 }
 
 fn open_pure_piped(piped: &Piped, start: &[u8], cancel: &Cancel) -> Result<MediaData, MyError> {
-    let cancel_stop = cancel.clone();
-    let stop: io::StopFn = Arc::new(move || cancel_stop.is_cancelled());
+    let stop = cancel_stop(cancel);
     match sniff_container(start) {
         ContainerKind::Mkv => {
-            let input = MediaInput::from_piped(piped.reader(cancel)?, Arc::clone(&stop));
+            let input = MediaInput::from_pipe(Box::new(piped.reader(cancel)?), Arc::clone(&stop));
             let probe = MkvDemuxer::probe(input)?;
             if let Some(demuxer) = probe.demuxer {
-                let decoder = PureVideoDecoder::new(Box::new(demuxer), false)?;
-                let subtitles = decoder.subtitles();
-                let frame_iter = FrameIterator::Video(VideoDecoder::from_pure(decoder));
+                let (subtitles, sink) = make_subtitle_store_and_sink(demuxer.subtitle_tracks());
+                let decoder = PureVideoDecoder::new(Box::new(demuxer), false, sink)?;
+                let frame_iter =
+                    FrameIterator::Video(VideoDecoder::from_pure(decoder, subtitles.clone()));
                 let fps = frame_iter.source_fps();
-                let audio = if probe.has_audio {
+                #[cfg(feature = "ffmpeg")]
+                let has_audio = probe.has_audio;
+                #[cfg(not(feature = "ffmpeg"))]
+                let has_audio = probe.has_supported_audio;
+                let audio = if has_audio {
                     Some(AudioSource::Piped(piped.reader(cancel)?))
                 } else {
                     None
@@ -687,14 +703,19 @@ fn open_pure_piped(piped: &Piped, start: &[u8], cancel: &Cancel) -> Result<Media
             }
         }
         ContainerKind::Mp4 => {
-            let input = MediaInput::from_piped(piped.reader(cancel)?, Arc::clone(&stop));
+            let input = MediaInput::from_pipe(Box::new(piped.reader(cancel)?), Arc::clone(&stop));
             let probe = Mp4Demuxer::probe(input)?;
             if let Some(demuxer) = probe.demuxer {
-                let decoder = PureVideoDecoder::new(Box::new(demuxer), false)?;
-                let subtitles = decoder.subtitles();
-                let frame_iter = FrameIterator::Video(VideoDecoder::from_pure(decoder));
+                let (subtitles, sink) = make_subtitle_store_and_sink(demuxer.subtitle_tracks());
+                let decoder = PureVideoDecoder::new(Box::new(demuxer), false, sink)?;
+                let frame_iter =
+                    FrameIterator::Video(VideoDecoder::from_pure(decoder, subtitles.clone()));
                 let fps = frame_iter.source_fps();
-                let audio = if probe.has_audio {
+                #[cfg(feature = "ffmpeg")]
+                let has_audio = probe.has_audio;
+                #[cfg(not(feature = "ffmpeg"))]
+                let has_audio = probe.has_supported_audio;
+                let audio = if has_audio {
                     Some(AudioSource::Piped(piped.reader(cancel)?))
                 } else {
                     None
@@ -717,7 +738,7 @@ fn open_pure_piped(piped: &Piped, start: &[u8], cancel: &Cancel) -> Result<Media
         ContainerKind::Unknown => {}
     }
 
-    let input = MediaInput::from_piped(piped.reader(cancel)?, stop);
+    let input = MediaInput::from_pipe(Box::new(piped.reader(cancel)?), stop);
     open_pure_audio(input, None, false)
 }
 
@@ -726,16 +747,10 @@ fn open_pure_audio(
     hint: Option<&str>,
     is_streaming: bool,
 ) -> Result<MediaData, MyError> {
-    let mut format = pure_player::probe_format(input, hint)?;
-    let track_id = pure_player::select_audio_track(format.as_ref())?;
-    if !pure_player::supports_audio_track(format.as_ref(), track_id) {
-        return Err(MyError::Audio(
-            "unsupported audio codec (build with --features ffmpeg)".to_string(),
-        ));
-    }
-    let cover_image = pure_player::extract_cover_art(format.as_mut());
-    let duration = pure_player::track_duration_secs(format.as_ref(), track_id);
-    let (subtitles, audio_subs) = extract_symphonia_subtitles(format.as_ref());
+    let mut opened = probe_audio(input, hint)?;
+    let cover_image = opened.extract_cover_art(music::normalize_cover);
+    let duration = opened.duration_secs();
+    let (subtitles, audio_subs) = extract_audio_subtitles(&opened);
     let tap = Arc::new(Mutex::new(AudioTap::default()));
     let frame_iter = FrameIterator::Music(Box::new(Music::new(
         cover_image,
@@ -746,64 +761,30 @@ fn open_pure_audio(
     Ok(MediaData {
         fps: frame_iter.source_fps(),
         frame_iter,
-        audio: Some(AudioSource::PureOpened {
-            format,
-            track_id,
-            duration_secs: duration,
-            tap: Some(tap),
-            subtitles: audio_subs,
-        }),
+        audio: Some(AudioSource::PureOpened(
+            opened.into_source(Some(tap), audio_subs),
+        )),
         subtitles,
         ..Default::default()
     })
 }
 
-fn extract_symphonia_subtitles(
-    format: &dyn symphonia_core::formats::FormatReader,
+fn extract_audio_subtitles(
+    opened: &tplay_media::OpenedAudio,
 ) -> (Option<Arc<SubtitleStore>>, Option<PureAudioSubtitles>) {
-    use crate::pipeline::pure::container::{SubtitleFormat, SubtitleTrackInfo};
-    use symphonia_core::codecs::CodecParameters;
-    use symphonia_core::codecs::subtitle::well_known::{
-        CODEC_ID_ASS, CODEC_ID_MOV_TEXT, CODEC_ID_SRT, CODEC_ID_SSA, CODEC_ID_TEXT_UTF8,
-        CODEC_ID_WEBVTT,
-    };
-
-    let mut tracks = Vec::new();
-    let mut languages = Vec::new();
-    for track in format.tracks() {
-        let Some(CodecParameters::Subtitle(sub)) = &track.codec_params else {
-            continue;
-        };
-        let fmt = if sub.codec == CODEC_ID_TEXT_UTF8
-            || sub.codec == CODEC_ID_SRT
-            || sub.codec == CODEC_ID_WEBVTT
-        {
-            SubtitleFormat::PlainText
-        } else if sub.codec == CODEC_ID_ASS || sub.codec == CODEC_ID_SSA {
-            SubtitleFormat::MkvAss
-        } else if sub.codec == CODEC_ID_MOV_TEXT {
-            SubtitleFormat::MovText
-        } else {
-            continue;
-        };
-        let idx = tracks.len();
-        languages.push(track.language.clone());
-        tracks.push(SubtitleTrackInfo {
-            container_track_id: track.id as u64,
-            store_track_idx: idx,
-            language: track.language.clone(),
-            format: fmt,
-        });
-    }
-    if tracks.is_empty() {
+    let raw_tracks = opened.subtitle_tracks();
+    if raw_tracks.is_empty() {
         return (None, None);
     }
+    let mut languages = Vec::with_capacity(raw_tracks.len());
+    let mut tracks = std::collections::HashMap::with_capacity(raw_tracks.len());
+    for (idx, (container_id, lang, fmt)) in raw_tracks.into_iter().enumerate() {
+        languages.push(lang);
+        tracks.insert(container_id, (idx, fmt));
+    }
     let store = Arc::new(SubtitleStore::new(languages));
-    let side = PureAudioSubtitles {
-        store: Arc::clone(&store),
-        tracks,
-    };
-    (Some(store), Some(side))
+    let sink: Arc<dyn tplay_media::SubtitleSink> = Arc::new(TplaySubtitleSink(Arc::clone(&store)));
+    (Some(store), Some(PureAudioSubtitles { sink, tracks }))
 }
 
 #[cfg(feature = "ffmpeg")]

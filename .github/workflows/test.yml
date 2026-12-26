@@ -42,17 +42,17 @@ jobs:
       - name: Formatting
         run: cargo fmt --check
       - name: Tests
-        run: cargo test --locked
+        run: cargo test --workspace --locked
       - name: The library on its own
-        run: cargo check --locked --lib --no-default-features
+        run: cargo check --workspace --locked --lib --no-default-features
       - name: Examples
         run: cargo check --locked --examples
       - name: Documentation
-        run: cargo doc --locked --no-deps
+        run: cargo doc --workspace --locked --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
       - name: The package as crates.io gets it
-        run: cargo package --locked
+        run: cargo package --workspace --locked
       - name: Playback
         run: |
           cargo build --locked --release
@@ -105,7 +105,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: msrv-${{ env.FFMPEG }}
-      - run: cargo check --locked && cargo check --locked --features ffmpeg
+      - run: cargo check --workspace --locked && cargo check --locked --features ffmpeg
 
   macos:
     name: macOS (pure-Rust)
@@ -121,7 +121,7 @@ jobs:
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Tests
-        run: cargo test --locked
+        run: cargo test --workspace --locked
       - name: Playback
         run: |
           cargo build --locked --release
@@ -147,7 +147,7 @@ jobs:
       - name: Tests
         shell: msys2 {0}
         run: |
-          cargo test --locked
+          cargo test --workspace --locked
           cargo build --locked --release
       - name: Playback
         shell: pwsh

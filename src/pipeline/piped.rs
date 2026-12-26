@@ -14,6 +14,16 @@ use std::{
 };
 use tempfile::{NamedTempFile, TempPath};
 
+impl tplay_media::PipeStream for PipedReader {
+    fn is_complete(&self) -> bool {
+        PipedReader::is_complete(self)
+    }
+
+    fn waits_for_the_end(&self) -> bool {
+        PipedReader::waits_for_the_end(self)
+    }
+}
+
 /// How often waiting for more looks whether playback was stopped.
 const LOOK_UP_EVERY: Duration = Duration::from_millis(50);
 

@@ -4,11 +4,11 @@
 //! using the `ffmpeg-next` crate (Rust bindings to libavformat/libavcodec/libswscale).
 
 use super::piped::{Piped, PipedReader};
-pub(crate) use super::pure::io::OpenError;
-use super::pure::io::is_loopback;
 use crate::common::{errors::*, sync::Cancel};
+pub(crate) use crate::pipeline::video_decoder::OpenError;
 use crate::subtitle::{SubtitleEntry, SubtitleStore, parse_ass_dialogue, strip_formatting};
 use image::{DynamicImage, ImageBuffer, Rgb};
+use tplay_media::is_loopback;
 
 use ffmpeg_next as ffmpeg;
 use ffmpeg_next::Dictionary;

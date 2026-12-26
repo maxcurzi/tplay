@@ -39,7 +39,7 @@ struct SampleQueue {
 }
 
 /// Shared playback buffer and controls between the decode thread and output callback.
-pub(crate) struct OutputState {
+pub struct OutputState {
     queue: Mutex<SampleQueue>,
     paused: AtomicBool,
     muted: AtomicBool,
@@ -52,7 +52,7 @@ pub(crate) struct OutputState {
 }
 
 impl OutputState {
-    pub(crate) fn new(start_secs: f64) -> Self {
+    pub fn new(start_secs: f64) -> Self {
         Self {
             queue: Mutex::new(SampleQueue {
                 segments: VecDeque::new(),
@@ -73,7 +73,7 @@ impl OutputState {
     }
 
     /// Appends a segment only if `seek_gen` still matches the queue's active generation.
-    pub(crate) fn push_segment(
+    pub fn push_segment(
         &self,
         samples: Vec<f32>,
         start_secs: f64,
@@ -102,7 +102,7 @@ impl OutputState {
     }
 
     /// Clears queued audio and advances `seek_gen` if `seek_gen >= current`.
-    pub(crate) fn clear_and_seek(&self, target_secs: f64, seek_gen: u64) {
+    pub fn clear_and_seek(&self, target_secs: f64, seek_gen: u64) {
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         if seek_gen < queue.seek_gen {
             return;
@@ -114,48 +114,48 @@ impl OutputState {
         queue.eof = false;
     }
 
-    pub(crate) fn buffered_frames(&self) -> usize {
+    pub fn buffered_frames(&self) -> usize {
         self.queue
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .buffered_frames
     }
 
-    pub(crate) fn media_pos_secs(&self) -> f64 {
+    pub fn media_pos_secs(&self) -> f64 {
         self.queue
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .media_pos_secs
     }
 
-    pub(crate) fn active_speed(&self) -> f32 {
+    pub fn active_speed(&self) -> f32 {
         f32::from_bits(self.active_speed_bits.load(Ordering::Acquire))
     }
 
-    pub(crate) fn set_eof(&self, eof: bool, seek_gen: u64) {
+    pub fn set_eof(&self, eof: bool, seek_gen: u64) {
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         if queue.seek_gen == seek_gen {
             queue.eof = eof;
         }
     }
 
-    pub(crate) fn set_paused(&self, paused: bool) {
+    pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Release);
     }
 
-    pub(crate) fn is_paused(&self) -> bool {
+    pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Acquire)
     }
 
-    pub(crate) fn set_muted(&self, muted: bool) {
+    pub fn set_muted(&self, muted: bool) {
         self.muted.store(muted, Ordering::Release);
     }
 
-    pub(crate) fn is_muted(&self) -> bool {
+    pub fn is_muted(&self) -> bool {
         self.muted.load(Ordering::Acquire)
     }
 
-    pub(crate) fn set_volume(&self, linear: f32) {
+    pub fn set_volume(&self, linear: f32) {
         let clamped = if linear.is_finite() {
             linear.clamp(0.0, 1.5)
         } else {
@@ -164,21 +164,21 @@ impl OutputState {
         self.volume_bits.store(clamped.to_bits(), Ordering::Release);
     }
 
-    pub(crate) fn volume(&self) -> f32 {
+    pub fn volume(&self) -> f32 {
         f32::from_bits(self.volume_bits.load(Ordering::Acquire))
     }
 
-    pub(crate) fn set_stopped(&self) {
+    pub fn set_stopped(&self) {
         self.stopped.store(true, Ordering::Release);
     }
 
-    pub(crate) fn is_stopped(&self) -> bool {
+    pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
     }
 
     /// Fills `out` with interleaved `f32` audio and advances the media clock
     /// only for decoded frames actually consumed.
-    pub(crate) fn fill_output(&self, out: &mut [f32], channels: usize) {
+    pub fn fill_output(&self, out: &mut [f32], channels: usize) {
         self.callbacks_seen.fetch_add(1, Ordering::Relaxed);
         if self.is_paused() || self.is_stopped() {
             out.fill(0.0);
@@ -260,7 +260,7 @@ enum SinkBackend {
 }
 
 /// Active audio output sink (either a live `cpal` stream or silent pacemaker).
-pub(crate) struct AudioSink {
+pub struct AudioSink {
     state: Arc<OutputState>,
     sample_rate: u32,
     channels: usize,
@@ -270,7 +270,7 @@ pub(crate) struct AudioSink {
 impl AudioSink {
     /// Opens the default output device, or falls back to a silent wall-clock
     /// pacemaker so playback proceeds without a sound card.
-    pub(crate) fn new(start_secs: f64) -> Self {
+    pub fn new(start_secs: f64) -> Self {
         let state = Arc::new(OutputState::new(start_secs));
         if let Some((stream, sample_rate, channels)) = try_open_cpal(Arc::clone(&state)) {
             let (stop_tx, stop_rx) = bounded(0);
@@ -302,15 +302,15 @@ impl AudioSink {
         }
     }
 
-    pub(crate) fn state(&self) -> Arc<OutputState> {
+    pub fn state(&self) -> Arc<OutputState> {
         Arc::clone(&self.state)
     }
 
-    pub(crate) fn sample_rate(&self) -> u32 {
+    pub fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
 
-    pub(crate) fn channels(&self) -> usize {
+    pub fn channels(&self) -> usize {
         self.channels
     }
 }

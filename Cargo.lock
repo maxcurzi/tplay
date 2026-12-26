@@ -3085,13 +3085,29 @@ name = "tplay"
 version = "0.14.0"
 dependencies = [
  "clap",
- "cpal",
  "crossbeam-channel",
  "crossterm",
  "fast_image_resize",
  "ffmpeg-next",
  "gif 0.13.3",
  "gif-dispose",
+ "image",
+ "libc",
+ "reqwest",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tplay-media",
+ "unicode-width",
+ "url",
+]
+
+[[package]]
+name = "tplay-media"
+version = "0.1.0"
+dependencies = [
+ "cpal",
+ "crossbeam-channel",
+ "fast_image_resize",
  "image",
  "libc",
  "reqwest",
@@ -3105,8 +3121,6 @@ dependencies = [
  "symphonia-opus",
  "tempfile",
  "thiserror 2.0.18",
- "unicode-width",
- "url",
  "yuv",
 ]
 

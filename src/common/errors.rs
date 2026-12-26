@@ -42,6 +42,15 @@ impl From<io::Error> for MyError {
     }
 }
 
+impl From<tplay_media::MediaError> for MyError {
+    fn from(error: tplay_media::MediaError) -> Self {
+        match error {
+            tplay_media::MediaError::Audio(msg) => MyError::Audio(msg),
+            other => MyError::Application(other.to_string()),
+        }
+    }
+}
+
 #[cfg(feature = "ffmpeg")]
 impl From<ffmpeg_next::Error> for MyError {
     fn from(error: ffmpeg_next::Error) -> Self {

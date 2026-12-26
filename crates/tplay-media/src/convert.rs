@@ -12,7 +12,7 @@ use yuv::{
 
 /// Chroma subsampling layout for planar YUV frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ChromaLayout {
+pub enum ChromaLayout {
     Gray,
     Yuv420,
     Yuv422,
@@ -21,7 +21,7 @@ pub(crate) enum ChromaLayout {
 
 /// Raw planar pixel buffers produced by a video codec decoder.
 #[derive(Debug, Clone)]
-pub(crate) enum PlaneSamples {
+pub enum PlaneSamples {
     U8 {
         y: Vec<u8>,
         u: Vec<u8>,
@@ -41,19 +41,19 @@ pub(crate) enum PlaneSamples {
 
 /// A decoded planar YUV frame carrying presentation time and color metadata.
 #[derive(Debug, Clone)]
-pub(crate) struct RawVideoFrame {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) layout: ChromaLayout,
-    pub(crate) samples: PlaneSamples,
-    pub(crate) range: YuvRange,
-    pub(crate) matrix: YuvStandardMatrix,
-    pub(crate) pts_secs: Option<f64>,
+pub struct RawVideoFrame {
+    pub width: u32,
+    pub height: u32,
+    pub layout: ChromaLayout,
+    pub samples: PlaneSamples,
+    pub range: YuvRange,
+    pub matrix: YuvStandardMatrix,
+    pub pts_secs: Option<f64>,
 }
 
 /// Either a planar YUV picture or an already-decoded RGB frame (e.g. MJPEG).
 #[derive(Debug, Clone)]
-pub(crate) enum DecodedPicture {
+pub enum DecodedPicture {
     Yuv(RawVideoFrame),
     Rgb {
         image: RgbImage,
@@ -62,14 +62,14 @@ pub(crate) enum DecodedPicture {
 }
 
 impl DecodedPicture {
-    pub(crate) fn pts_secs(&self) -> Option<f64> {
+    pub fn pts_secs(&self) -> Option<f64> {
         match self {
             DecodedPicture::Yuv(f) => f.pts_secs,
             DecodedPicture::Rgb { pts_secs, .. } => *pts_secs,
         }
     }
 
-    pub(crate) fn dimensions(&self) -> (u32, u32) {
+    pub fn dimensions(&self) -> (u32, u32) {
         match self {
             DecodedPicture::Yuv(f) => (f.width, f.height),
             DecodedPicture::Rgb { image, .. } => (image.width(), image.height()),
@@ -79,7 +79,7 @@ impl DecodedPicture {
 
 /// Reusable YUV->RGB converter and resizer matching Step 1 scaling semantics.
 #[derive(Default)]
-pub(crate) struct FrameConverter {
+pub struct FrameConverter {
     resizer: Resizer,
     rgb_full: Vec<u8>,
     rgba_scratch: Vec<u8>,
@@ -88,7 +88,7 @@ pub(crate) struct FrameConverter {
 
 impl FrameConverter {
     /// Converts a decoded frame to RGB24 at `output_size` (or source size if `None`).
-    pub(crate) fn convert(
+    pub fn convert(
         &mut self,
         pic: &DecodedPicture,
         output_size: Option<(u32, u32)>,
@@ -124,7 +124,7 @@ impl FrameConverter {
 
     /// Converts packed `YUYV` 4:2:2 (e.g., Linux V4L2 camera capture) to RGB24.
     #[cfg(target_os = "linux")]
-    pub(crate) fn convert_yuyv(
+    pub fn convert_yuyv(
         &mut self,
         yuyv: &[u8],
         src_w: u32,

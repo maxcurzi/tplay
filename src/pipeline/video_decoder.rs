@@ -1,51 +1,147 @@
 //! Backend-agnostic `VideoDecoder` facade.
 //!
-//! Uses the pure-Rust backend (MKV/WebM + MP4/fMP4 + H.264/HEVC/VP9/AV1/MJPEG
-//! and Linux V4L2 webcam capture) by default, and transparently falls back to
-//! FFmpeg when built with `--features ffmpeg`.
+//! Uses the pure-Rust `tplay-media` backend (MKV/WebM + MP4/fMP4 +
+//! H.264/HEVC/VP9/AV1/MJPEG and Linux V4L2 webcam capture) by default, and
+//! transparently falls back to FFmpeg when built with `--features ffmpeg`.
 
 #[cfg(feature = "ffmpeg")]
 use crate::pipeline::ffmpeg_video::FfmpegVideoDecoder;
-pub(crate) use crate::pipeline::pure::io::{OpenError, is_stream_url};
-#[cfg(target_os = "linux")]
-use crate::pipeline::pure::v4l2::V4l2Capture;
-use crate::pipeline::pure::video::PureVideoDecoder;
-use crate::pipeline::pure::{io::MediaInput, mkv_demux::MkvDemuxer, mp4_demux::Mp4Demuxer};
-use crate::subtitle::SubtitleStore;
-use crate::{common::errors::MyError, common::sync::Cancel};
+use crate::subtitle::{SubtitleEntry, SubtitleStore, parse_ass_dialogue, strip_formatting};
+use crate::{common::errors::ERROR_OPENING_VIDEO, common::errors::MyError, common::sync::Cancel};
 use image::DynamicImage;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use tplay_media::V4l2Capture;
+pub(crate) use tplay_media::is_stream_url;
+use tplay_media::{
+    ContainerKind, MediaInput, MkvDemuxer, Mp4Demuxer, PureVideoDecoder, SubtitleFormat,
+    SubtitleSink, SubtitleTrackInfo, VideoDemuxer, sniff_container,
+};
 
-/// Container magic sniff result for pure-Rust video demuxing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ContainerKind {
-    Mkv,
-    Mp4,
-    Unknown,
+/// Why a video or audio source could not be opened.
+#[derive(Debug)]
+pub(crate) enum OpenError {
+    /// The server answered HTTP 403 Forbidden.
+    Forbidden,
+    /// Any other open or probe failure.
+    Other(MyError),
 }
 
-/// Sniffs MKV/WebM vs MP4/MOV/fMP4 from leading bytes.
-pub(crate) fn sniff_container(head: &[u8]) -> ContainerKind {
-    if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
-        return ContainerKind::Mkv;
+impl OpenError {
+    pub(crate) fn into_error(self, path: &str) -> MyError {
+        match self {
+            OpenError::Forbidden => MyError::Application(format!(
+                "{ERROR_OPENING_VIDEO}: {path} (HTTP 403 Forbidden)"
+            )),
+            OpenError::Other(e) => e,
+        }
     }
-    if head.len() >= 8
-        && matches!(
-            &head[4..8],
-            b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip" | b"styp"
-        )
-    {
-        return ContainerKind::Mp4;
+}
+
+impl From<tplay_media::OpenError> for OpenError {
+    fn from(err: tplay_media::OpenError) -> Self {
+        match err {
+            tplay_media::OpenError::Forbidden => OpenError::Forbidden,
+            tplay_media::OpenError::Other(e) => OpenError::Other(MyError::from(e)),
+        }
     }
-    ContainerKind::Unknown
+}
+
+/// Adapter routing raw subtitle packets from `tplay-media` into [`SubtitleStore`].
+pub(crate) struct TplaySubtitleSink(pub(crate) Arc<SubtitleStore>);
+
+impl SubtitleSink for TplaySubtitleSink {
+    fn push_packet(
+        &self,
+        track_idx: usize,
+        format: SubtitleFormat,
+        data: &[u8],
+        start_secs: f64,
+        duration_secs: Option<f64>,
+    ) {
+        push_subtitle_packet(&self.0, format, track_idx, data, start_secs, duration_secs);
+    }
+
+    fn clear(&self) {
+        self.0.clear_entries();
+    }
+}
+
+/// Builds a [`SubtitleStore`] and matching [`SubtitleSink`] when `tracks` is non-empty.
+pub(crate) fn make_subtitle_store_and_sink(
+    tracks: &[SubtitleTrackInfo],
+) -> (Option<Arc<SubtitleStore>>, Option<Arc<dyn SubtitleSink>>) {
+    if tracks.is_empty() {
+        return (None, None);
+    }
+    let langs = tracks.iter().map(|t| t.language.clone()).collect();
+    let store = Arc::new(SubtitleStore::new(langs));
+    let sink: Arc<dyn SubtitleSink> = Arc::new(TplaySubtitleSink(Arc::clone(&store)));
+    (Some(store), Some(sink))
+}
+
+/// Parses a single raw subtitle packet and pushes it into `store`.
+pub(crate) fn push_subtitle_packet(
+    store: &SubtitleStore,
+    format: SubtitleFormat,
+    track_idx: usize,
+    data: &[u8],
+    start_secs: f64,
+    duration_secs: Option<f64>,
+) {
+    let text = match format {
+        SubtitleFormat::PlainText => {
+            let raw = String::from_utf8_lossy(data);
+            strip_formatting(&raw)
+        }
+        SubtitleFormat::MkvAss | SubtitleFormat::Ass => {
+            let raw = String::from_utf8_lossy(data);
+            parse_ass_dialogue(&raw)
+        }
+        SubtitleFormat::MovText => {
+            if data.len() < 2 {
+                return;
+            }
+            let text_len = u16::from_be_bytes([data[0], data[1]]) as usize;
+            let end = 2usize.saturating_add(text_len).min(data.len());
+            let raw = String::from_utf8_lossy(&data[2..end]);
+            strip_formatting(&raw)
+        }
+    };
+    if text.is_empty() {
+        return;
+    }
+    let start = start_secs.max(0.0);
+    let dur = duration_secs
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .unwrap_or(5.0);
+    let end = start + dur;
+    if !start.is_finite() || !end.is_finite() || end <= start {
+        return;
+    }
+    let (Ok(start_dur), Ok(end_dur)) = (
+        Duration::try_from_secs_f64(start),
+        Duration::try_from_secs_f64(end),
+    ) else {
+        return;
+    };
+    store.push_entry(
+        track_idx,
+        SubtitleEntry {
+            start: start_dur,
+            end: end_dur,
+            text,
+        },
+    );
 }
 
 /// Probes a [`MediaInput`] as a video container (`MkvDemuxer` or `Mp4Demuxer`).
 pub(crate) fn try_open_pure_video(
     mut input: MediaInput,
     is_streaming: bool,
-) -> Result<PureVideoDecoder, OpenError> {
+) -> Result<(PureVideoDecoder, Option<Arc<SubtitleStore>>), OpenError> {
     let mut head = [0u8; 16];
     let mut n = 0;
     while n < head.len() {
@@ -61,22 +157,28 @@ pub(crate) fn try_open_pure_video(
     }
     match sniff_container(&head[..n]) {
         ContainerKind::Mkv => {
-            let probe = MkvDemuxer::probe(input).map_err(OpenError::Other)?;
+            let probe = MkvDemuxer::probe(input).map_err(|e| OpenError::Other(MyError::from(e)))?;
             let demuxer = probe.demuxer.ok_or_else(|| {
                 OpenError::Other(MyError::Application(
                     "no supported video stream".to_string(),
                 ))
             })?;
-            PureVideoDecoder::new(Box::new(demuxer), is_streaming).map_err(OpenError::Other)
+            let (store, sink) = make_subtitle_store_and_sink(demuxer.subtitle_tracks());
+            let decoder = PureVideoDecoder::new(Box::new(demuxer), is_streaming, sink)
+                .map_err(|e| OpenError::Other(MyError::from(e)))?;
+            Ok((decoder, store))
         }
         ContainerKind::Mp4 => {
-            let probe = Mp4Demuxer::probe(input).map_err(OpenError::Other)?;
+            let probe = Mp4Demuxer::probe(input).map_err(|e| OpenError::Other(MyError::from(e)))?;
             let demuxer = probe.demuxer.ok_or_else(|| {
                 OpenError::Other(MyError::Application(
                     "no supported video stream".to_string(),
                 ))
             })?;
-            PureVideoDecoder::new(Box::new(demuxer), is_streaming).map_err(OpenError::Other)
+            let (store, sink) = make_subtitle_store_and_sink(demuxer.subtitle_tracks());
+            let decoder = PureVideoDecoder::new(Box::new(demuxer), is_streaming, sink)
+                .map_err(|e| OpenError::Other(MyError::from(e)))?;
+            Ok((decoder, store))
         }
         ContainerKind::Unknown => Err(OpenError::Other(MyError::Application(
             "unsupported container format (build with --features ffmpeg for more formats)"
@@ -86,7 +188,7 @@ pub(crate) fn try_open_pure_video(
 }
 
 enum VideoBackend {
-    Pure(PureVideoDecoder),
+    Pure(PureVideoDecoder, Option<Arc<SubtitleStore>>),
     #[cfg(target_os = "linux")]
     V4l2(V4l2Capture),
     #[cfg(feature = "ffmpeg")]
@@ -98,8 +200,11 @@ enum VideoBackend {
 pub struct VideoDecoder(VideoBackend);
 
 impl VideoDecoder {
-    pub(crate) fn from_pure(decoder: PureVideoDecoder) -> Self {
-        Self(VideoBackend::Pure(decoder))
+    pub(crate) fn from_pure(
+        decoder: PureVideoDecoder,
+        subtitles: Option<Arc<SubtitleStore>>,
+    ) -> Self {
+        Self(VideoBackend::Pure(decoder, subtitles))
     }
 
     #[cfg(target_os = "linux")]
@@ -119,14 +224,17 @@ impl VideoDecoder {
         if V4l2Capture::is_device_path(path) {
             return V4l2Capture::open(path)
                 .map(Self::from_v4l2)
-                .map_err(OpenError::Other);
+                .map_err(|e| OpenError::Other(MyError::from(e)));
         }
 
-        let pure_res = MediaInput::open_path(path, cancel)
+        let cancel_stop = cancel.clone();
+        let stop: tplay_media::StopFn = Arc::new(move || cancel_stop.is_cancelled());
+        let pure_res = MediaInput::open_path(path, stop)
+            .map_err(OpenError::from)
             .and_then(|(input, is_streaming)| try_open_pure_video(input, is_streaming));
 
         match pure_res {
-            Ok(decoder) => Ok(Self::from_pure(decoder)),
+            Ok((decoder, subtitles)) => Ok(Self::from_pure(decoder, subtitles)),
             Err(OpenError::Forbidden) => Err(OpenError::Forbidden),
             Err(err) if cancel.is_cancelled() => Err(err),
             Err(err) => {
@@ -145,7 +253,7 @@ impl VideoDecoder {
 
     pub fn subtitles(&self) -> Option<Arc<SubtitleStore>> {
         match &self.0 {
-            VideoBackend::Pure(d) => d.subtitles(),
+            VideoBackend::Pure(_, subs) => subs.clone(),
             #[cfg(target_os = "linux")]
             VideoBackend::V4l2(_) => None,
             #[cfg(feature = "ffmpeg")]
@@ -155,7 +263,7 @@ impl VideoDecoder {
 
     pub fn fps(&self) -> f64 {
         match &self.0 {
-            VideoBackend::Pure(d) => d.fps(),
+            VideoBackend::Pure(d, _) => d.fps(),
             #[cfg(target_os = "linux")]
             VideoBackend::V4l2(d) => d.fps(),
             #[cfg(feature = "ffmpeg")]
@@ -165,7 +273,7 @@ impl VideoDecoder {
 
     pub fn dimensions(&self) -> (u32, u32) {
         match &self.0 {
-            VideoBackend::Pure(d) => d.dimensions(),
+            VideoBackend::Pure(d, _) => d.dimensions(),
             #[cfg(target_os = "linux")]
             VideoBackend::V4l2(d) => d.dimensions(),
             #[cfg(feature = "ffmpeg")]
@@ -175,7 +283,7 @@ impl VideoDecoder {
 
     pub fn is_streaming(&self) -> bool {
         match &self.0 {
-            VideoBackend::Pure(d) => d.is_streaming(),
+            VideoBackend::Pure(d, _) => d.is_streaming(),
             #[cfg(target_os = "linux")]
             VideoBackend::V4l2(_) => true,
             #[cfg(feature = "ffmpeg")]
@@ -185,7 +293,7 @@ impl VideoDecoder {
 
     pub fn duration_secs(&self) -> Option<f64> {
         match &self.0 {
-            VideoBackend::Pure(d) => d.duration_secs(),
+            VideoBackend::Pure(d, _) => d.duration_secs(),
             #[cfg(target_os = "linux")]
             VideoBackend::V4l2(_) => None,
             #[cfg(feature = "ffmpeg")]
@@ -195,7 +303,7 @@ impl VideoDecoder {
 
     pub fn set_output_size(&mut self, width: u32, height: u32, smooth: bool) {
         match &mut self.0 {
-            VideoBackend::Pure(d) => d.set_output_size(width, height, smooth),
+            VideoBackend::Pure(d, _) => d.set_output_size(width, height, smooth),
             #[cfg(target_os = "linux")]
             VideoBackend::V4l2(d) => d.set_output_size(width, height, smooth),
             #[cfg(feature = "ffmpeg")]
@@ -205,7 +313,7 @@ impl VideoDecoder {
 
     pub fn next_frame(&mut self) -> Option<DynamicImage> {
         match &mut self.0 {
-            VideoBackend::Pure(d) => d.next_frame(),
+            VideoBackend::Pure(d, _) => d.next_frame(),
             #[cfg(target_os = "linux")]
             VideoBackend::V4l2(d) => d.next_frame(),
             #[cfg(feature = "ffmpeg")]
@@ -215,7 +323,7 @@ impl VideoDecoder {
 
     pub fn reconvert_last(&mut self) -> Option<DynamicImage> {
         match &mut self.0 {
-            VideoBackend::Pure(d) => d.reconvert_last(),
+            VideoBackend::Pure(d, _) => d.reconvert_last(),
             #[cfg(target_os = "linux")]
             VideoBackend::V4l2(d) => d.reconvert_last(),
             #[cfg(feature = "ffmpeg")]
@@ -225,7 +333,7 @@ impl VideoDecoder {
 
     pub fn skip_frames(&mut self, n: usize) {
         match &mut self.0 {
-            VideoBackend::Pure(d) => d.skip_frames(n),
+            VideoBackend::Pure(d, _) => d.skip_frames(n),
             #[cfg(target_os = "linux")]
             VideoBackend::V4l2(_) => {}
             #[cfg(feature = "ffmpeg")]
@@ -235,7 +343,7 @@ impl VideoDecoder {
 
     pub fn reset(&mut self) {
         match &mut self.0 {
-            VideoBackend::Pure(d) => d.reset(),
+            VideoBackend::Pure(d, _) => d.reset(),
             #[cfg(target_os = "linux")]
             VideoBackend::V4l2(_) => {}
             #[cfg(feature = "ffmpeg")]
@@ -245,7 +353,7 @@ impl VideoDecoder {
 
     pub fn is_at_end(&self) -> bool {
         match &self.0 {
-            VideoBackend::Pure(d) => d.is_at_end(),
+            VideoBackend::Pure(d, _) => d.is_at_end(),
             #[cfg(target_os = "linux")]
             VideoBackend::V4l2(_) => false,
             #[cfg(feature = "ffmpeg")]
@@ -255,7 +363,7 @@ impl VideoDecoder {
 
     pub fn seek_to_seconds_abs(&mut self, seconds: f64) -> bool {
         match &mut self.0 {
-            VideoBackend::Pure(d) => d.seek_to_seconds_abs(seconds),
+            VideoBackend::Pure(d, _) => d.seek_to_seconds_abs(seconds),
             #[cfg(target_os = "linux")]
             VideoBackend::V4l2(_) => false,
             #[cfg(feature = "ffmpeg")]
@@ -265,7 +373,7 @@ impl VideoDecoder {
 
     pub fn seek_seconds(&mut self, seconds: f64) -> bool {
         match &mut self.0 {
-            VideoBackend::Pure(d) => d.seek_seconds(seconds),
+            VideoBackend::Pure(d, _) => d.seek_seconds(seconds),
             #[cfg(target_os = "linux")]
             VideoBackend::V4l2(_) => false,
             #[cfg(feature = "ffmpeg")]
@@ -275,7 +383,7 @@ impl VideoDecoder {
 
     pub fn get_position_frames(&self) -> i64 {
         match &self.0 {
-            VideoBackend::Pure(d) => d.get_position_frames(),
+            VideoBackend::Pure(d, _) => d.get_position_frames(),
             #[cfg(target_os = "linux")]
             VideoBackend::V4l2(d) => d.get_position_frames(),
             #[cfg(feature = "ffmpeg")]
@@ -285,7 +393,7 @@ impl VideoDecoder {
 
     pub fn position_secs(&self) -> f64 {
         match &self.0 {
-            VideoBackend::Pure(d) => d.position_secs(),
+            VideoBackend::Pure(d, _) => d.position_secs(),
             #[cfg(target_os = "linux")]
             VideoBackend::V4l2(d) => d.position_secs(),
             #[cfg(feature = "ffmpeg")]
@@ -330,6 +438,82 @@ pub(crate) mod tests {
 
         assert!(status.success(), "ffmpeg failed to create test video");
         tmp
+    }
+
+    #[test]
+    fn test_push_subtitle_packet_formats() {
+        let store = SubtitleStore::new(vec![Some("eng".into())]);
+        store.set_enabled(true);
+
+        push_subtitle_packet(
+            &store,
+            SubtitleFormat::PlainText,
+            0,
+            b"<i>Hello</i>\nworld",
+            1.0,
+            Some(2.0),
+        );
+        push_subtitle_packet(
+            &store,
+            SubtitleFormat::MkvAss,
+            0,
+            b"0,0,Default,,0,0,0,,{\\i1}ASS\\Nline{\\i0}",
+            4.0,
+            Some(2.0),
+        );
+        let mut mov_text = Vec::from(11u16.to_be_bytes());
+        mov_text.extend_from_slice(b"Timed text!");
+        push_subtitle_packet(
+            &store,
+            SubtitleFormat::MovText,
+            0,
+            &mov_text,
+            7.0,
+            Some(2.0),
+        );
+
+        assert_eq!(
+            store
+                .get_subtitle_at(Duration::from_secs_f64(1.5))
+                .as_deref(),
+            Some("Hello world")
+        );
+        assert_eq!(
+            store
+                .get_subtitle_at(Duration::from_secs_f64(4.5))
+                .as_deref(),
+            Some("ASS line")
+        );
+        assert_eq!(
+            store
+                .get_subtitle_at(Duration::from_secs_f64(7.5))
+                .as_deref(),
+            Some("Timed text!")
+        );
+    }
+
+    #[test]
+    fn test_push_subtitle_packet_ignores_overflow_timestamps() {
+        let store = SubtitleStore::new(vec![Some("eng".into())]);
+        store.set_enabled(true);
+
+        push_subtitle_packet(
+            &store,
+            SubtitleFormat::PlainText,
+            0,
+            b"huge",
+            1e30,
+            Some(2.0),
+        );
+        push_subtitle_packet(
+            &store,
+            SubtitleFormat::PlainText,
+            0,
+            b"inf",
+            f64::INFINITY,
+            Some(2.0),
+        );
+        assert!(store.get_subtitle_at(Duration::from_secs(0)).is_none());
     }
 
     #[test]
@@ -400,16 +584,12 @@ pub(crate) mod tests {
         while decoder.next_frame().is_some() {}
         store.set_enabled(true);
         assert_eq!(
-            store
-                .get_subtitle_at(std::time::Duration::from_secs(1))
-                .as_deref(),
+            store.get_subtitle_at(Duration::from_secs(1)).as_deref(),
             Some("First track")
         );
         store.cycle_track();
         assert_eq!(
-            store
-                .get_subtitle_at(std::time::Duration::from_secs(1))
-                .as_deref(),
+            store.get_subtitle_at(Duration::from_secs(1)).as_deref(),
             Some("Second track")
         );
         assert!(decoder.seek_to_seconds_abs(0.5));
@@ -459,10 +639,9 @@ pub(crate) mod tests {
     #[test]
     fn test_pure_audio_player_decodes_seeks_and_sets_speed() {
         use crate::audio::player::{AudioPlayer, AudioPlayerControls, AudioSource};
-        use crate::audio::pure_player;
-        use crate::audio::tap::AudioTap;
         use std::sync::Mutex;
-        use std::time::{Duration, Instant};
+        use std::time::Instant;
+        use tplay_media::AudioTap;
 
         let tmp = tempfile::Builder::new().suffix(".flac").tempfile().unwrap();
         let status = Command::new("ffmpeg")
@@ -483,19 +662,11 @@ pub(crate) mod tests {
         assert!(status.success());
 
         let (input, _) =
-            MediaInput::open_path(tmp.path().to_str().unwrap(), &Cancel::default()).unwrap();
-        let format = pure_player::probe_format(input, tmp.path().to_str()).unwrap();
-        let track_id = pure_player::select_audio_track(format.as_ref()).unwrap();
-        let duration_secs = pure_player::track_duration_secs(format.as_ref(), track_id);
+            MediaInput::open_path(tmp.path().to_str().unwrap(), Arc::new(|| false)).unwrap();
+        let opened = tplay_media::probe_audio(input, tmp.path().to_str()).unwrap();
         let tap = Arc::new(Mutex::new(AudioTap::default()));
         let mut player = AudioPlayer::new(
-            AudioSource::PureOpened {
-                format,
-                track_id,
-                duration_secs,
-                tap: Some(Arc::clone(&tap)),
-                subtitles: None,
-            },
+            AudioSource::PureOpened(opened.into_source(Some(Arc::clone(&tap)), None)),
             None,
             &Cancel::default(),
         )
