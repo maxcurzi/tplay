@@ -273,18 +273,17 @@ impl OutputState {
         let now = self.opened.elapsed().as_secs_f64();
         let secs_per_frame = 1.0 / f64::from(sample_rate.max(1));
         let secs = (out.len() / channels.max(1)) as f64 * secs_per_frame;
-        let from = {
-            let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-            while queue.given_out.get(1).is_some_and(|p| p.heard_at <= now) {
-                queue.given_out.pop_front();
-            }
-            let from = queue.segments.front();
-            let from = from.map(|s| s.start_secs + (s.offset / channels) as f64 * s.secs_per_frame);
-            (from.unwrap_or(queue.media_pos_secs), queue.seek_gen)
-        };
-        let frames = self.fill_output(out, channels);
-
+        // Locked until it is noted when this will be heard: until then, it would look as
+        // if it had been.
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        while queue.given_out.get(1).is_some_and(|p| p.heard_at <= now) {
+            queue.given_out.pop_front();
+        }
+        let from = queue.segments.front();
+        let from = from.map(|s| s.start_secs + (s.offset / channels) as f64 * s.secs_per_frame);
+        let from = from.unwrap_or(queue.media_pos_secs);
+        let frames = self.fill_from(&mut queue, out, channels);
+
         // It follows what the device was given before. What it says about its delay is not
         // exact, so it is followed slowly.
         let said = now + delay.as_secs_f64();
@@ -296,8 +295,7 @@ impl OutputState {
             expected + (said - expected) * 0.05
         };
         queue.device_end = heard_at + secs;
-        let (from, seek_gen) = from;
-        if frames > 0 && queue.seek_gen == seek_gen {
+        if frames > 0 {
             let until = queue.media_pos_secs;
             queue.given_out.push_back(GivenOut {
                 heard_at,
@@ -312,6 +310,11 @@ impl OutputState {
     /// only for decoded frames actually consumed, or after the end of the sound. Returns
     /// for how many frames that was.
     pub(crate) fn fill_output(&self, out: &mut [f32], channels: usize) -> usize {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        self.fill_from(&mut queue, out, channels)
+    }
+
+    fn fill_from(&self, queue: &mut SampleQueue, out: &mut [f32], channels: usize) -> usize {
         self.callbacks_seen.fetch_add(1, Ordering::Relaxed);
         if self.is_paused() || self.is_stopped() {
             out.fill(0.0);
@@ -322,56 +325,52 @@ impl OutputState {
         let mut written = 0;
         let mut frames_advanced = 0;
 
-        {
-            let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-            while written < out.len() {
-                let Some(seg) = queue.segments.front_mut() else {
-                    break;
-                };
-                let avail = seg.samples.len() - seg.offset;
-                let take = avail.min(out.len() - written);
-                // Keep transfers aligned to whole frames.
-                let take = take - (take % channels);
-                if take == 0 {
-                    if avail == 0 {
-                        queue.segments.pop_front();
-                        continue;
-                    }
-                    // Remaining output buffer holds less than one full frame:
-                    // leave the segment queued for the next callback.
-                    break;
-                }
-                for (dst, &src) in out[written..written + take]
-                    .iter_mut()
-                    .zip(&seg.samples[seg.offset..seg.offset + take])
-                {
-                    *dst = soft_limit(src * gain);
-                }
-                seg.offset += take;
-                written += take;
-                let frames_taken = take / channels;
-                frames_advanced += frames_taken;
-                let frames_consumed = seg.offset / channels;
-                let next_pos = seg.start_secs + frames_consumed as f64 * seg.secs_per_frame;
-                let seg_speed = seg.speed;
-                let finished = seg.offset >= seg.samples.len();
-                queue.buffered_frames = queue.buffered_frames.saturating_sub(frames_taken);
-                queue.media_pos_secs = next_pos;
-                self.active_speed_bits
-                    .store(seg_speed.to_bits(), Ordering::Release);
-                if finished {
+        while written < out.len() {
+            let Some(seg) = queue.segments.front_mut() else {
+                break;
+            };
+            let avail = seg.samples.len() - seg.offset;
+            let take = avail.min(out.len() - written);
+            // Keep transfers aligned to whole frames.
+            let take = take - (take % channels);
+            if take == 0 {
+                if avail == 0 {
                     queue.segments.pop_front();
+                    continue;
                 }
+                // Remaining output buffer holds less than one full frame:
+                // leave the segment queued for the next callback.
+                break;
             }
-            if let (true, Some((speed, secs_per_frame))) =
-                (queue.segments.is_empty(), queue.after_end)
+            for (dst, &src) in out[written..written + take]
+                .iter_mut()
+                .zip(&seg.samples[seg.offset..seg.offset + take])
             {
-                let frames = (out.len() - written) / channels;
-                frames_advanced += frames;
-                queue.media_pos_secs += frames as f64 * secs_per_frame;
-                self.active_speed_bits
-                    .store(speed.to_bits(), Ordering::Release);
+                *dst = soft_limit(src * gain);
             }
+            seg.offset += take;
+            written += take;
+            let frames_taken = take / channels;
+            frames_advanced += frames_taken;
+            let frames_consumed = seg.offset / channels;
+            let next_pos = seg.start_secs + frames_consumed as f64 * seg.secs_per_frame;
+            let seg_speed = seg.speed;
+            let finished = seg.offset >= seg.samples.len();
+            queue.buffered_frames = queue.buffered_frames.saturating_sub(frames_taken);
+            queue.media_pos_secs = next_pos;
+            self.active_speed_bits
+                .store(seg_speed.to_bits(), Ordering::Release);
+            if finished {
+                queue.segments.pop_front();
+            }
+        }
+        if let (true, Some((speed, secs_per_frame))) = (queue.segments.is_empty(), queue.after_end)
+        {
+            let frames = (out.len() - written) / channels;
+            frames_advanced += frames;
+            queue.media_pos_secs += frames as f64 * secs_per_frame;
+            self.active_speed_bits
+                .store(speed.to_bits(), Ordering::Release);
         }
 
         if written < out.len() {
