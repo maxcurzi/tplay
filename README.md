@@ -104,7 +104,6 @@ Being a Rust crate, you will need to have Rust 1.88 or later installed on your s
 
 The following dependencies are also required:
 - [FFmpeg](https://ffmpeg.org/download.html) (development libraries) — Tested with FFmpeg 6.1, 7.1 and 8.x (Linux) and 9.x (macOS/Homebrew, Windows/MSYS2). YouTube videos play without stalling in fast-motion scenes with FFmpeg 8.1 or later; older versions play them, but YouTube's throttling can pause playback in places
-- [libmpv](https://mpv.io/installation/) 0.35 or later (development libraries for audio playback)
 - Optional dependency for YouTube playback support: [yt-dlp](https://github.com/yt-dlp/yt-dlp/wiki/installation). Keep it up to date: YouTube changes often, and an old version stops working
 
 They can all be installed with a package manager; see below for Ubuntu, macOS and Windows.
@@ -120,7 +119,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 Then install `tplay`'s prerequisite dependencies:
 
 ```bash
-sudo apt install libssl-dev ffmpeg libavfilter-dev libavdevice-dev libavformat-dev libavcodec-dev libswscale-dev libasound2-dev libmpv-dev clang
+sudo apt install libssl-dev ffmpeg libavfilter-dev libavdevice-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev libasound2-dev clang
 ```
 
 For YouTube, install the current `yt-dlp` (Ubuntu's own package is usually too old for YouTube):
@@ -138,7 +137,7 @@ Minimal setup on macOS using Homebrew. Commands below set the needed env vars, r
 # 1) Install dependencies
 xcode-select -p >/dev/null 2>&1 || xcode-select --install
 brew update
-brew install pkg-config cmake ffmpeg yt-dlp mpv
+brew install pkg-config cmake ffmpeg yt-dlp
 ```
 
 ```bash
@@ -169,7 +168,7 @@ PKG_CONFIG_PATH="$(brew --prefix ffmpeg@7)/lib/pkgconfig:$PKG_CONFIG_PATH" cargo
 ## Prerequisites installation on Windows
 To just use `tplay`, download the [ready-made version](#windows) instead. This is for building it, or using it as a library.
 
-[MSYS2](https://www.msys2.org) has everything ready-made (Rust, FFmpeg, mpv and yt-dlp), so nothing has to be compiled but `tplay` itself. Install it, open **MSYS2 UCRT64** from the Start menu, and run:
+[MSYS2](https://www.msys2.org) has everything ready-made (Rust, FFmpeg and yt-dlp), so nothing has to be compiled but `tplay` itself. Install it, open **MSYS2 UCRT64** from the Start menu, and run:
 
 ```bash
 # 1) Update MSYS2 (if it closes the window, open it and run this again)
@@ -178,7 +177,7 @@ pacman -Syu
 
 ```bash
 # 2) Install dependencies
-pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,rust,clang,pkgconf,ffmpeg,mpv,yt-dlp}
+pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,rust,clang,pkgconf,ffmpeg,yt-dlp}
 ```
 
 ```bash
@@ -216,7 +215,7 @@ Download **[tplay-windows-x64.zip](https://github.com/maxcurzi/tplay/releases/la
 .\tplay.exe <media> [options]
 ```
 
-It brings its own FFmpeg and mpv, so there is nothing else to install. For YouTube, put [yt-dlp.exe](https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe) in the same folder. Windows may warn that it doesn't know the publisher (the program isn't signed): choose "More info", then "Run anyway".
+It brings its own FFmpeg, so there is nothing else to install. For YouTube, put [yt-dlp.exe](https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe) in the same folder. Windows may warn that it doesn't know the publisher (the program isn't signed): choose "More info", then "Run anyway".
 
 ### Arch Linux
 
@@ -273,13 +272,6 @@ cargo run --release -- <media> [options]
 ```
 
 ## Feature flags
-By default, the crate uses MPV (`libmpv`) for audio playback.
-
-Alternative rodio backend, which doesn't need MPV (changing the speed also changes the pitch, and it can't show subtitles of network streams):
-```bash
-cargo build --release --no-default-features --features cli,rodio_audio
-```
-
 `cli` (on by default) builds the `tplay` command; programs using tplay as a library can leave
 it out (see [Use as a library](#use-as-a-library)).
 
@@ -372,7 +364,7 @@ yt-dlp -o - <link> | tplay -
 ssh <computer> cat video.mp4 | tplay -
 ```
 
-What arrives is kept in a temporary file until tplay quits, so that you can skip back. For a live source that runs for hours, that needs a lot of disk space. With the rodio backend, tplay waits for all of it before it starts, so live sources don't work there. On Windows, pipe in `cmd` or in PowerShell 7.4 or later: older versions damage what goes through a pipe.
+What arrives is kept in a temporary file until tplay quits, so that you can skip back. For a live source that runs for hours, that needs a lot of disk space. On Windows, pipe in `cmd` or in PowerShell 7.4 or later: older versions damage what goes through a pipe.
 
 # Playback commands
 - `0-9` - change the [picture mode](#picture-modes)
@@ -410,18 +402,17 @@ The smaller the font, the finer the picture. In mode `5` and with small characte
 
 Real pixels reach the terminal through shared memory, or over ssh through the connection, which is slower. To choose yourself, set `TPLAY_PIXELS_VIA` to `shm`, `file` (a temporary file) or `direct` (through the connection).
 
+# Sound
+On Linux, sound goes to ALSA's default device. That is also how it gets to PipeWire and PulseAudio: if there is no sound, check that `pipewire-alsa` (or `pulseaudio-alsa`, or on Debian and Ubuntu `libasound2-plugins`) is installed, as it is on most desktops. Without any sound device, tplay plays on in silence.
+
 # Playback Speed Control
-Speed range: 0.5x to 2.0x with pitch-preserving audio.
+Speed range: 0.5x to 2.0x with pitch-preserving audio (built-in WSOLA time-stretching).
 - `[` / `]` - 0.25x adjustments
 - `,` / `.` - 0.1x fine adjustments  
 - `\` - reset to 1.0x
 
-**Note:** The pitch is preserved with the MPV backend (default). With the rodio backend it changes with the speed.
-
 # Subtitle Support
-Subtitles appear at the bottom of the terminal. Use `c` to cycle tracks and `Shift+C` to toggle visibility.
-
-**Note:** Subtitles of network streams require the MPV backend (default).
+Subtitles appear at the bottom of the terminal. Use `c` to cycle tracks and `Shift+C` to toggle visibility. Text subtitles (such as SRT and ASS) are decoded in-process from local files, pipes, and network streams.
 
 # Use as a library
 tplay is also a Rust library, so a TUI can play media in part of its screen and drive it.
@@ -429,10 +420,10 @@ Add it without the command-line parts (the `cli` feature, on by default for `car
 
 ```toml
 [dependencies]
-tplay = { version = "0.14", default-features = false, features = ["mpv"] }
+tplay = { version = "0.14", default-features = false }
 ```
 
-It needs the same FFmpeg and mpv as the command (see Prerequisites), and yt-dlp for YouTube.
+It needs the same FFmpeg development libraries as the command (see Prerequisites), and yt-dlp for YouTube.
 
 ```rust
 use tplay::{Options, Player, Rect, modes};

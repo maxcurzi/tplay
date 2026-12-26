@@ -15,8 +15,9 @@ use tempfile::{self, TempPath};
 /// Direct URLs for a YouTube video, as returned by `yt-dlp -g`.
 ///
 /// YouTube rarely offers pre-muxed formats above 360p, so the video and audio
-/// tracks usually live at separate URLs. FFmpeg decodes `video` while MPV plays
-/// `audio`, so there is no need to download and mux anything up front.
+/// tracks usually live at separate URLs. The video decoder opens `video` while
+/// the audio player opens `audio`, so there is no need to download and mux
+/// anything up front.
 pub struct StreamUrls {
     /// URL of the video track (or of a muxed stream, when one is available).
     pub video: String,
@@ -34,7 +35,7 @@ const STREAM_FORMAT: &str =
 
 /// Extracts direct streaming URLs from a YouTube video using `yt-dlp -g`.
 ///
-/// Returns URLs that can be passed straight to FFmpeg/MPV without downloading
+/// Returns URLs that can be passed straight to FFmpeg without downloading
 /// the entire video first.
 ///
 /// # Arguments

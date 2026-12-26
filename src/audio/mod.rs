@@ -1,19 +1,12 @@
-//! The `audio` module contains the necessary components for playing audio files.
-//!
-//! It consists of the following sub-modules:
-//! - `mpv_player`: Defines an `MpvPlayer` struct and related functionality for playing audio files
-//!   via the mpv player.
-//! - `player`: Defines an `AudioPlayer` struct and related functionality for playing audio files,
-//!   it also defines the trait AudioPlayerControls which an audio player backend should implement.
-//! - `rodio_player`: Defines a `RodioPlayer` struct and related functionality for playing audio via
-//!   the rodio crate.
-//! - `runner`: Implements the main functionality for running the audio playback.
-//! - `utils`: Contains utility functions for working with audio files.
-#[cfg(not(feature = "rodio_audio"))]
-pub mod mpv_player;
+//! The `audio` module handles in-process audio decoding (`libavcodec` +
+//! `libswresample`), pitch-preserving time-stretching (`WSOLA`), and output
+//! playback (ALSA on Linux, `cpal` elsewhere, a silent wall clock without a device).
+#[cfg_attr(target_os = "linux", path = "device_alsa.rs")]
+#[cfg_attr(not(target_os = "linux"), path = "device_cpal.rs")]
+mod device;
+pub mod ffmpeg_player;
+pub mod output;
 pub mod player;
-#[cfg(feature = "rodio_audio")]
-pub mod rodio_player;
 pub mod runner;
-#[cfg(feature = "rodio_audio")]
-pub mod utils;
+pub mod stretch;
+pub(crate) mod tap;

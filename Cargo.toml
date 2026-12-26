@@ -41,20 +41,14 @@ clap = { version = "4.2", features = ["derive"], optional = true }
 crossterm = "0.28"
 gif = "0.13.1"
 gif-dispose = "5.0.0-beta.2"
-libwebp-sys = "0.11"
 image = "0.25"
 thiserror = "2.0"
 fast_image_resize = "5.0.0"
 tempfile = "3.5"
 url = "2.3"
 unicode-width = "0.2"
-serde_json = "1.0"
 ffmpeg-next = "9.0.0"
 crossbeam-channel = "0.5"
-either = "1.8"
-serde = { version = "1.0", features = ["derive"] }
-libmpv = { version = "5.0.3", package = "libmpv2", optional = true } # MPV 0.35+
-rodio = { version = "0.20.1", optional = true } # Audio playback alternative to mpv
 reqwest = { version = "0.12", features = ["blocking"] }
 # Pixel mode (kitty graphics protocol): encoding and handing frames over
 # (both already built for reqwest and image; on unix, libc below too).
@@ -63,6 +57,13 @@ flate2 = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Sound output.
+[target.'cfg(target_os = "linux")'.dependencies]
+alsa = "0.9" # the one that cpal 0.15 uses: there can only be one
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+cpal = "0.15"
 
 [lib]
 name = "tplay"
@@ -75,16 +76,10 @@ required-features = ["cli"]
 
 [package.metadata.deb]
 maintainer = "Max Curzi <massimiliano.curzi@gmail.com>"
-depends = "ffmpeg libavfilter-dev libavdevice-dev libasound2-dev"
-
-[package.metadata.features]
-mpv = []
-rodio_audio = []
+depends = "ffmpeg libavfilter-dev libavdevice-dev libswresample-dev libasound2-dev"
 
 [features]
 # `cli` builds the `tplay` command; a program using the library can leave
-# it out with `default-features = false` (keeping `mpv` for sound).
-default = ["mpv", "cli"]
+# it out with `default-features = false`.
+default = ["cli"]
 cli = ["dep:clap"]
-mpv = ["libmpv"]
-rodio_audio = ["rodio"]

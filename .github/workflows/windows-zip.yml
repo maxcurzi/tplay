@@ -47,7 +47,6 @@ jobs:
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-python
             mingw-w64-ucrt-x86_64-ffmpeg
-            mingw-w64-ucrt-x86_64-mpv
       - name: Build
         shell: msys2 {0}
         run: ./packaging/windows/build.sh
