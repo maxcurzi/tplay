@@ -86,7 +86,7 @@ jobs:
       - name: Playback
         run: |
           cargo build --locked --release --features ffmpeg
-          python3 tests/playback.py target/release/tplay
+          python3 tests/playback.py --with-ffmpeg target/release/tplay
 
   oldest-rust:
     name: Oldest supported Rust

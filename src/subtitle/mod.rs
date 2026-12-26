@@ -74,11 +74,14 @@ impl SubtitleStore {
             return;
         }
         if track.entries.len() >= MAX_ENTRIES_PER_TRACK {
-            // Evict from the end furthest from the newly inserted cue.
+            // Evict from the end furthest from the newly inserted cue, but rather a cue
+            // that is over than one that is still on the screen.
             if pos > track.entries.len() / 2 {
-                track.entries.remove(0);
-                let adjusted = pos.saturating_sub(1);
-                track.entries.insert(adjusted, entry);
+                let over = track.entries[..pos]
+                    .iter()
+                    .position(|e| e.end <= entry.start);
+                track.entries.remove(over.unwrap_or(0));
+                track.entries.insert(pos - 1, entry);
             } else {
                 track.entries.pop();
                 track.entries.insert(pos, entry);
@@ -139,6 +142,28 @@ impl SubtitleStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_full_store_keeps_a_cue_that_is_still_shown() {
+        let store = SubtitleStore::new(vec![None]);
+        store.set_enabled(true);
+        let push = |start, end, text: &str| {
+            store.push_entry(
+                0,
+                SubtitleEntry {
+                    start: Duration::from_secs(start),
+                    end: Duration::from_secs(end),
+                    text: text.to_string(),
+                },
+            );
+        };
+        push(0, 7200, "Live");
+        let last = MAX_ENTRIES_PER_TRACK as u64;
+        (1..=last).for_each(|second| push(second, second + 1, "Short"));
+        let shown = |second| store.get_subtitle_at(Duration::from_secs(second));
+        assert_eq!(shown(last + 2).as_deref(), Some("Live"));
+        assert_eq!(shown(1).as_deref(), Some("Live"));
+    }
 
     #[test]
     fn test_subtitle_store_cycles_dedups_and_joins_overlaps() {

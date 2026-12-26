@@ -395,14 +395,14 @@ impl DecodeWorker {
                 break;
             }
             if self.eof {
-                // Hold `tap.all` until queued tail audio finishes playing so
+                // Hold `tap.ended_at` until queued tail audio finishes playing so
                 // Music does not end or loop while audio is still in the buffer.
                 if !self.tap_finished && !self.is_seek_stale() && self.state.buffered_frames() == 0
                 {
                     if let Some(tap) = &self.tap {
                         if let Ok(mut tap) = tap.lock() {
                             if !self.is_seek_stale() {
-                                tap.all = true;
+                                tap.ended_at = Some(self.last_pts_secs);
                             }
                         }
                     }

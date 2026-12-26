@@ -157,7 +157,8 @@ pub struct V4l2Capture {
     converter: FrameConverter,
     output_size: Option<(u32, u32)>,
     smooth: bool,
-    last_frame: Option<DynamicImage>,
+    /// As it came from the camera.
+    last_frame: Option<Vec<u8>>,
     frame_index: i64,
     fps: f64,
 }
@@ -328,51 +329,52 @@ impl V4l2Capture {
                 return None;
             }
         }
-        let idx = buf.index as usize;
-        let image = if let Some(mb) = self.buffers.get(idx) {
+        let source = self.buffers.get(buf.index as usize).map(|mb| {
             let used = (buf.bytesused as usize).min(mb.len);
             // SAFETY: kernel dequeued this buffer exclusively to userspace until QBUF.
-            let slice = unsafe { std::slice::from_raw_parts(mb.ptr as *const u8, used) };
-            match self.pixelformat {
-                V4L2_PIX_FMT_MJPG => image::load_from_memory(slice).ok().map(|img| {
-                    let (dw, dh) = self.output_size.unwrap_or((img.width(), img.height()));
-                    if dw == img.width() && dh == img.height() {
-                        DynamicImage::ImageRgb8(img.into_rgb8())
-                    } else {
-                        img.resize_exact(
-                            dw,
-                            dh,
-                            if self.smooth {
-                                image::imageops::FilterType::CatmullRom
-                            } else {
-                                image::imageops::FilterType::Triangle
-                            },
-                        )
-                    }
-                }),
-                V4L2_PIX_FMT_YUYV => self.converter.convert_yuyv(
-                    slice,
-                    self.width,
-                    self.height,
-                    self.bytesperline,
-                    self.output_size,
-                    self.smooth,
-                ),
-                _ => None,
-            }
-        } else {
-            None
-        };
+            unsafe { std::slice::from_raw_parts(mb.ptr as *const u8, used) }.to_vec()
+        });
         let _ = unsafe { libc::ioctl(self.fd, VIDIOC_QBUF, &mut buf) };
-        if let Some(ref img) = image {
-            self.last_frame = Some(img.clone());
-            self.frame_index += 1;
-        }
+        let source = source?;
+        let image = self.convert(&source)?;
+        self.last_frame = Some(source);
+        self.frame_index += 1;
+        Some(image)
+    }
+
+    /// The last picture again, at the current output size.
+    pub fn reconvert_last(&mut self) -> Option<DynamicImage> {
+        let source = self.last_frame.take()?;
+        let image = self.convert(&source);
+        self.last_frame = Some(source);
         image
     }
 
-    pub fn reconvert_last(&mut self) -> Option<DynamicImage> {
-        self.last_frame.clone()
+    fn convert(&mut self, source: &[u8]) -> Option<DynamicImage> {
+        match self.pixelformat {
+            V4L2_PIX_FMT_MJPG => {
+                let img = image::load_from_memory(source).ok()?;
+                let (width, height) = self.output_size.unwrap_or((img.width(), img.height()));
+                if (width, height) == (img.width(), img.height()) {
+                    return Some(DynamicImage::ImageRgb8(img.into_rgb8()));
+                }
+                let filter = if self.smooth {
+                    image::imageops::FilterType::CatmullRom
+                } else {
+                    image::imageops::FilterType::Triangle
+                };
+                Some(img.resize_exact(width, height, filter))
+            }
+            V4L2_PIX_FMT_YUYV => self.converter.convert_yuyv(
+                source,
+                self.width,
+                self.height,
+                self.bytesperline,
+                self.output_size,
+                self.smooth,
+            ),
+            _ => None,
+        }
     }
 
     pub fn get_position_frames(&self) -> i64 {
@@ -399,5 +401,45 @@ fn cleanup_v4l2(fd: libc::c_int, buffers: &[MmapBuffer]) {
 impl Drop for V4l2Capture {
     fn drop(&mut self) {
         cleanup_v4l2(self.fd, &self.buffers);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_last_picture_again_at_another_size() {
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        let picture = image::RgbImage::from_pixel(64, 48, image::Rgb([200, 30, 30]));
+        picture
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let yuyv = [80, 90, 80, 240].repeat(64 * 48 / 2);
+        for (pixelformat, frame) in [
+            (V4L2_PIX_FMT_MJPG, jpeg.into_inner()),
+            (V4L2_PIX_FMT_YUYV, yuyv),
+        ] {
+            // No camera: only what converting needs.
+            let mut capture = V4l2Capture {
+                fd: -1,
+                buffers: Vec::new(),
+                width: 64,
+                height: 48,
+                bytesperline: 128,
+                pixelformat,
+                converter: FrameConverter::default(),
+                output_size: None,
+                smooth: false,
+                last_frame: Some(frame),
+                frame_index: 1,
+                fps: 30.0,
+            };
+            for (width, height) in [(32, 24), (80, 60)] {
+                capture.set_output_size(width, height, false);
+                let image = capture.reconvert_last().unwrap();
+                assert_eq!((image.width(), image.height()), (width, height));
+            }
+        }
     }
 }

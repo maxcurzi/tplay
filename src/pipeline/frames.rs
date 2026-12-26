@@ -546,18 +546,6 @@ fn open_ffmpeg_only(path: &str, cancel: &Cancel) -> Result<MediaData, MyError> {
 /// Opens a video or music file/URL using pure-Rust first, falling back to
 /// FFmpeg when compiled with `--features ffmpeg`.
 fn open_playable(path: &str, cancel: &Cancel) -> Result<MediaData, MyError> {
-    #[cfg(target_os = "linux")]
-    if tplay_media::V4l2Capture::is_device_path(path) {
-        let capture = tplay_media::V4l2Capture::open(path)?;
-        let frame_iter = FrameIterator::Video(VideoDecoder::from_v4l2(capture));
-        let fps = frame_iter.source_fps();
-        return Ok(MediaData {
-            frame_iter,
-            fps,
-            ..Default::default()
-        });
-    }
-
     match open_pure_playable(path, cancel) {
         Ok(data) => Ok(data),
         Err(OpenError::Forbidden) => Err(OpenError::Forbidden.into_error(path)),
@@ -582,6 +570,19 @@ fn cancel_stop(cancel: &Cancel) -> StopFn {
 }
 
 fn open_pure_playable(path: &str, cancel: &Cancel) -> Result<MediaData, OpenError> {
+    #[cfg(target_os = "linux")]
+    if tplay_media::V4l2Capture::is_device_path(path) {
+        let capture =
+            tplay_media::V4l2Capture::open(path).map_err(|e| OpenError::Other(MyError::from(e)))?;
+        let frame_iter = FrameIterator::Video(VideoDecoder::from_v4l2(capture));
+        let fps = frame_iter.source_fps();
+        return Ok(MediaData {
+            frame_iter,
+            fps,
+            ..Default::default()
+        });
+    }
+
     let (mut input, is_streaming) = MediaInput::open_path(path, cancel_stop(cancel))?;
     let mut head = [0u8; 32];
     let mut n = 0;
@@ -966,23 +967,15 @@ fn open_pair(
     // Separate audio track when the format isn't muxed; otherwise the audio
     // player opens the same stream.
     let audio = urls.audio.as_ref().unwrap_or(&urls.video);
-    check_served(audio)?;
+    check_served(audio, cancel)?;
     Ok((VideoDecoder::try_open(&urls.video, cancel)?, audio.clone()))
 }
 
-/// Checks that the server answers a normal (open-ended) request for this URL,
-/// as the audio player will make. Only the headers are read.
-fn check_served(url: &str) -> Result<(), OpenError> {
-    let other = |e: reqwest::Error| OpenError::Other(MyError::Application(e.to_string()));
-    let response = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .and_then(|client| client.get(url).header("Range", "bytes=0-").send())
-        .map_err(other)?;
-    if response.status() == reqwest::StatusCode::FORBIDDEN {
-        return Err(OpenError::Forbidden);
-    }
-    response.error_for_status().map(|_| ()).map_err(other)
+/// Checks that the server answers a request for this URL, the same one as the audio
+/// player will make. Only the headers are read.
+fn check_served(url: &str, cancel: &Cancel) -> Result<(), OpenError> {
+    MediaInput::open_path(url, cancel_stop(cancel))?;
+    Ok(())
 }
 
 /// Opens the specified animated GIF file and returns a `FrameIterator`.

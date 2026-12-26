@@ -120,14 +120,15 @@ impl Music {
         let step = 1.0 / self.fps();
         let at = self.position + if self.shown { step } else { 0.0 };
 
-        // Give the audio decoder a brief moment on the very first picture so it isn't blank.
+        // Give the audio decoder a brief moment on the first picture, also after a
+        // seek, so it isn't blank.
         if !self.shown {
             let deadline = Instant::now() + STARTUP_WAIT;
             loop {
                 let ready = self
                     .tap
                     .lock()
-                    .map(|t| t.all || !t.samples.is_empty())
+                    .map(|t| t.ended_at.is_some() || (t.from..t.until()).contains(&at))
                     .unwrap_or(true);
                 if ready || Instant::now() >= deadline {
                     break;
@@ -139,8 +140,8 @@ impl Music {
         let (ended, samples, rate) = {
             let mut tap = self.tap.lock().unwrap_or_else(|e| e.into_inner());
             let over =
-                !self.shown && tap.samples.is_empty() || self.shown && at > tap.until() - 0.05;
-            if tap.all && over {
+                (tap.ended_at).is_some_and(|end| at >= if self.shown { end - 0.05 } else { end });
+            if over {
                 (true, Vec::new(), 0.0)
             } else {
                 let samples = tap.around(at, WINDOW);
@@ -173,12 +174,9 @@ impl Music {
         self.position += pictures as f64 / self.fps();
     }
 
-    /// Continues from a position in seconds. Clears stale tap EOF state so
-    /// looping or seeking backward after EOF never sees the previous end.
+    /// Continues from a position in seconds. The tap is the audio player's to
+    /// reset: it may have got there first, and even have reached the end again.
     pub fn seek_to(&mut self, seconds: f64) -> bool {
-        if let Ok(mut tap) = self.tap.lock() {
-            tap.reset();
-        }
         if let Picture::Bars(bars) = &mut self.picture {
             bars.start_afresh();
         }
@@ -434,7 +432,7 @@ mod tests {
         {
             let mut t = tap.lock().unwrap();
             t.add(Some(0.0), 44_100.0, tone(440.0));
-            t.all = true;
+            t.ended_at = Some(t.until());
         }
         let mut music = Music::new(None, Some(0.1), false, Arc::clone(&tap));
         assert!(music.next_picture().is_some());
@@ -442,11 +440,14 @@ mod tests {
         while music.next_picture().is_some() {}
         assert!(music.is_at_end());
 
-        // Seeking/looping clears stale tap.all so playback restarts cleanly.
+        // Looping, before the audio player has heard of it.
         assert!(music.seek_to(0.0));
         assert!(!music.is_at_end());
-        assert!(!tap.lock().unwrap().all);
-        tap.lock().unwrap().add(Some(0.0), 44_100.0, tone(440.0));
         assert!(music.next_picture().is_some());
+        // And after it has played to the end again.
+        let end = tap.lock().unwrap().until();
+        assert!(music.seek_to(end - 0.06));
+        while music.next_picture().is_some() {}
+        assert!(music.is_at_end());
     }
 }

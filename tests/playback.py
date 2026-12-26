@@ -2,7 +2,9 @@
 """Plays short clips with tplay in a real (pseudo) terminal, presses keys, and
 checks what ends up on the screen.
 
-    python3 tests/playback.py target/release/tplay [check ...]
+    python3 tests/playback.py [--with-ffmpeg] target/release/tplay [check ...]
+
+--with-ffmpeg: tplay was built with `--features ffmpeg`.
 
 Needs ffmpeg with libx264 (the one on the PATH, or the one that the environment
 variable TPLAY_TEST_FFMPEG names); on Windows also `pip install pywinpty`. Works
@@ -541,7 +543,8 @@ def errors():
 @check
 def video_that_only_ffmpeg_decodes():
     run = Run(["-x", "-m", "3", FULL_CHROMA], seconds=12, from_start=True)
-    if run.exit == 0:  # built with FFmpeg
+    if WITH_FFMPEG:
+        assert run.exit == 0, f"exit code {run.exit}: {run.text()[-200:]!r}"
         full(run.screen(2.5), "4:4:4 video")
     else:
         assert run.exit == 1, f"exit code {run.exit}"
@@ -633,6 +636,9 @@ def feed(file, command):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--feed"]:
         sys.exit(feed(sys.argv[2], sys.argv[3:]))
+    WITH_FFMPEG = "--with-ffmpeg" in sys.argv
+    if WITH_FFMPEG:
+        sys.argv.remove("--with-ffmpeg")
     if len(sys.argv) < 2:
         sys.exit(__doc__)
     TPLAY = pathlib.Path(sys.argv[1]).resolve()

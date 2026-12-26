@@ -708,7 +708,7 @@ impl DecodeWorker {
                     if let Some(tap) = &self.tap {
                         if let Ok(mut tap) = tap.lock() {
                             if !self.is_seek_stale() {
-                                tap.all = true;
+                                tap.ended_at = Some(self.last_pts_secs);
                             }
                         }
                     }
@@ -1383,15 +1383,15 @@ mod tests {
         let song = |codec: &str, rate: &str, hz: u32| {
             let tone = format!("sine=f={hz}:r={rate}:d=0.5");
             let out = std::process::Command::new("ffmpeg")
-                .args(["-v", "error", "-f", "lavfi", "-i", &tone, "-c:a", codec])
-                .args(["-f", "ogg", "-"])
+                .args(["-v", "error", "-f", "lavfi", "-i", &tone, "-ac", "2"])
+                .args(["-c:a", codec, "-strict", "-2", "-f", "ogg", "-"])
                 .output()
                 .expect("failed to run ffmpeg");
             assert!(out.status.success(), "ffmpeg failed to make a test song");
             out.stdout
         };
         let mut file = tempfile::Builder::new().suffix(".ogg").tempfile().unwrap();
-        for (codec, rate, hz) in [("libvorbis", "44100", 440), ("libopus", "48000", 880)] {
+        for (codec, rate, hz) in [("vorbis", "44100", 440), ("flac", "48000", 880)] {
             std::io::Write::write_all(&mut file, &song(codec, rate, hz)).unwrap();
         }
 
@@ -1404,7 +1404,7 @@ mod tests {
         let mut player = PureAudioPlayer::new(source, None, never).unwrap();
         player.resume().unwrap();
         for _ in 0..500 {
-            if tap.lock().unwrap().all {
+            if tap.lock().unwrap().ended_at.is_some() {
                 break;
             }
             thread::sleep(Duration::from_millis(20));

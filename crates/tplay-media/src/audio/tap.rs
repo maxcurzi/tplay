@@ -9,8 +9,9 @@ pub struct AudioTap {
     pub from: f64,
     /// Samples per second.
     pub rate: f64,
-    /// There is no more audio to decode.
-    pub all: bool,
+    /// When the audio ends (seconds), once all of it has been played. It stays true
+    /// after a seek, so it doesn't matter who hears of the seek first.
+    pub ended_at: Option<f64>,
 }
 
 impl AudioTap {
@@ -56,6 +57,6 @@ impl AudioTap {
         self.samples.clear();
         self.from = 0.0;
         self.rate = 0.0;
-        self.all = false;
+        self.ended_at = None;
     }
 }

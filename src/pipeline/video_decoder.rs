@@ -230,21 +230,26 @@ impl VideoDecoder {
     /// Opens a video file, URL, or webcam device, trying pure-Rust first and
     /// falling back to FFmpeg (when compiled with `--features ffmpeg`).
     pub(crate) fn try_open(path: &str, cancel: &Cancel) -> Result<Self, OpenError> {
-        #[cfg(target_os = "linux")]
-        if V4l2Capture::is_device_path(path) {
-            return V4l2Capture::open(path)
-                .map(Self::from_v4l2)
-                .map_err(|e| OpenError::Other(MyError::from(e)));
-        }
-
         let cancel_stop = cancel.clone();
         let stop: tplay_media::StopFn = Arc::new(move || cancel_stop.is_cancelled());
-        let pure_res = MediaInput::open_path(path, stop)
-            .map_err(OpenError::from)
-            .and_then(|(input, is_streaming)| try_open_pure_video(input, is_streaming));
+        let open_file = || {
+            let (input, is_streaming) = MediaInput::open_path(path, stop)?;
+            let (decoder, subtitles) = try_open_pure_video(input, is_streaming)?;
+            Ok(Self::from_pure(decoder, subtitles))
+        };
+        #[cfg(target_os = "linux")]
+        let opened = if V4l2Capture::is_device_path(path) {
+            V4l2Capture::open(path)
+                .map(Self::from_v4l2)
+                .map_err(|e| OpenError::Other(MyError::from(e)))
+        } else {
+            open_file()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let opened = open_file();
 
-        match pure_res {
-            Ok((decoder, subtitles)) => Ok(Self::from_pure(decoder, subtitles)),
+        match opened {
+            Ok(decoder) => Ok(decoder),
             Err(OpenError::Forbidden) => Err(OpenError::Forbidden),
             Err(err) if cancel.is_cancelled() => Err(err),
             Err(err) => {
