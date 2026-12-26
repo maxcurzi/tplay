@@ -146,7 +146,7 @@ def record(example, players, server, folder):
         one["message"] = one["message"].replace(f"{run.FOLDER.absolute()}/", "")
         seen.append((one, kept))
     (old, _), (new, _) = seen
-    seconds = max(old["ended"] or 0, new["ended"] or 0)
+    seconds = max(one["ended"] or max([entry[0] for entry in one["pictures"] + one["sound"]], default=0) for one in (old, new))
     video = folder / "both.mp4"
     film(seen, seconds, example.get("channel", 0), video)
     how, said = result(old, new, compare.differences(case, old, new), case)

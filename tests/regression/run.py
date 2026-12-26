@@ -138,6 +138,8 @@ if __name__ == "__main__":
         case ["check", tplay, *report]:
             sys.exit(check(tplay, *report, ffmpeg=with_ffmpeg))
         case ["play", tplay, results, *parts]:
+            if not parts:  # (Parts are added to what is there.)
+                pathlib.Path(results).unlink(missing_ok=True)
             play(tplay, results, parts)
         case ["compare", old, new, *report]:
             import compare

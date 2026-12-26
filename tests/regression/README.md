@@ -6,10 +6,10 @@ someone who watches and listens?
 
 ```bash
 cargo build --release
-python3 tests/regression/run.py check target/release/tplay report.md
+python3 tests/regression/run.py check target/release/tplay report.md --ffmpeg
 ```
 
-`report.md` lists every case that differs, and how. The first run makes the clips
+`--ffmpeg` says that this tplay has FFmpeg built in, so every format has to play. `report.md` lists every case that differs, and how. The first run makes the clips
 (in `target/corpus`, about 5 minutes). Playing them takes about 12 minutes with four
 processor cores. Parts of it can be played too:
 

@@ -6,6 +6,7 @@ installed, or lacks an encoder) are left out, and `run.py` says which.
 """
 
 import concurrent.futures
+import contextlib
 import os
 import pathlib
 import shutil
@@ -19,6 +20,14 @@ import pattern
 FFMPEG = os.environ.get("TPLAY_TEST_FFMPEG", "ffmpeg")
 SECONDS = 6
 CLIPS = {}
+
+
+@contextlib.contextmanager
+def whole(path):
+    """Where to write a file, which gets its name only when it is complete."""
+    part = path.with_name(f"part-{threading.get_ident()}-{path.name}")
+    yield part
+    part.replace(path)
 
 
 class Clip:
@@ -42,13 +51,15 @@ class Maker:
     def video(self, width=320, height=180, fps=25, seconds=SECONDS):
         path = self.folder / "masters" / f"{width}x{height}-{fps}-{seconds}.mkv"
         if not path.exists():
-            pattern.write_video(FFMPEG, path, width, height, fps, seconds)
+            with whole(path) as part:
+                pattern.write_video(FFMPEG, part, width, height, fps, seconds)
         return path
 
     def sound(self, seconds=SECONDS, steady=pattern.STEADY):
         path = self.folder / "masters" / f"{seconds}-{steady:.0f}.wav"
         if not path.exists():
-            pattern.write_sound(path, seconds, steady)
+            with whole(path) as part:
+                pattern.write_sound(part, seconds, steady)
         return path
 
     def subtitles(self, kind, name="First", seconds=SECONDS):

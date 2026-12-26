@@ -312,17 +312,20 @@ def main(old, new, report_file=None, ffmpeg=False):
             out["new"].append((case.name, "could not be checked", unplayed(new, case), None))
         if not usable(old, new, case):
             left.append(case.name)
+            if case.name in new and case.name not in old:
+                out["new"].append((case.name, "isn't in the baseline", "", None))
             continue
         (x, problems), y = closest(case, old, new, entries), new[case.name]
         compared += 1
         for what, details, section, why in judged(entries, case.name, problems, y):
             out[section].append((case.name, what, details, why))
-        out["better"] += [(case.name, what, details, None) for what, details in gains(case, x, y, problems)]
+        better = gains(case, x, y, problems)
+        out["better"] += [(case.name, what, details, None) for what, details in better]
         if failed(x) and failed(y):
             out["both"].append((case.name, "", y["message"], None))
         elif failed(x):
             out["better"].append((case.name, "plays", f"before: {x['message'] or 'nothing was shown'}", None))
-        elif not problems:
+        elif not problems and not better:
             same += 1
         if not failed(x) and not failed(y):
             cpu.append((x["cpu"], y["cpu"]))
