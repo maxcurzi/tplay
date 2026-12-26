@@ -148,10 +148,11 @@ def closeness(rgb, seconds):
 
 
 def watch(tplay, arguments, server, *, keys=(), seconds=9.0, length=6.0, pixels=True, piped=None, patience=25,
-          env=None, size=(COLUMNS, ROWS), pattern_shown=True, cell=CELL):  # fmt: skip
+          env=None, size=(COLUMNS, ROWS), pattern_shown=True, cell=CELL, delay=0.0):  # fmt: skip
     """Plays for `seconds` from the first picture on, or to the end. `keys` are (time,
     bytes to type or (columns, rows) to resize to). `length` is the length of the media
-    (to tell the time from the pitch). Returns what was seen and heard, ready for JSON.
+    (to tell the time from the pitch). `delay` is how many seconds the sound device takes
+    to play what it gets, as Bluetooth headphones do. Returns what was seen and heard, ready for JSON.
     """
     sound = Recording(server)
     time.sleep(2.2)  # a new device plays only what comes after its first two seconds
@@ -162,6 +163,8 @@ def watch(tplay, arguments, server, *, keys=(), seconds=9.0, length=6.0, pixels=
         command = [sys.executable, playback.__file__, "--feed", str(piped), *command]
     environment = {**server.env, "TERM": "xterm-256color", "PULSE_SINK": sound.name, "NO_COLOR": "",
                    "ALSA_CONFIG_PATH": str(server.alsa), "RUST_BACKTRACE": "0", **(env or {})}  # fmt: skip
+    if delay:
+        environment["PULSE_LATENCY_MSEC"] = str(round(delay * 1000))
     import fcntl
     import pty
     import struct

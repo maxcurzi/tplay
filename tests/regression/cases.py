@@ -57,6 +57,10 @@ def controls():
         # As the keyboard repeats it: to the middle, and past the end.
         for times in (6, 14):
             yield Case(f"held-key/{times}-times/{name}", name, keys=[(2 + i * 0.033, RIGHT) for i in range(times)], seconds=6)
+    # Headphones that play the sound late, and say so: the picture has to wait for it.
+    for name in (h264, mkv, webm):
+        yield Case(f"sound-delay/400-ms/{name}", name, ["-x"], delay=0.4)
+    yield Case("sound-delay/200-ms-and-jumps", "long/h264.mp4", keys=[(3, RIGHT), (6, LEFT)], seconds=10, delay=0.2)
     # Speeds beyond the limits, and the volume at its limits.
     yield Case("speed/fastest", "long/h264.mp4", keys=[(1 + i / 20, b"]") for i in range(8)], seconds=8)
     yield Case("speed/slowest", "long/h264.mp4", keys=[(1 + i / 20, b"[") for i in range(8)], seconds=8)

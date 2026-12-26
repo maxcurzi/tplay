@@ -1,6 +1,6 @@
 # Regression suite
 
-Plays about 380 media files in 570 ways, and compares what is seen and heard with an
+Plays about 380 media files in 577 ways, and compares what is seen and heard with an
 older version of tplay. It answers one question: does a change make anything worse for
 someone who watches and listens?
 
