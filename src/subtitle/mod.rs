@@ -1,7 +1,190 @@
-//! Subtitle extraction and parsing for local media files.
-//! Uses ffprobe to detect subtitle tracks and ffmpeg to extract them to temporary .srt files.
-mod extractor;
+//! In-process subtitle store and text formatting parsers (SRT / ASS).
+//!
+//! Subtitle packets are decoded directly by `VideoDecoder` via FFmpeg's
+//! `libavcodec` and pushed into [`SubtitleStore`], so subtitles work across
+//! local files, pipes, and network streams without `ffprobe`/`ffmpeg` CLI tools.
 mod parser;
 
-pub use extractor::{SubtitleTrack, extract_subtitles};
-pub use parser::SubtitleManager;
+pub use parser::{SubtitleEntry, parse_ass_dialogue, strip_formatting};
+
+use std::sync::RwLock;
+use std::time::Duration;
+
+/// Maximum cached cues per track so infinite live streams stay bounded.
+const MAX_ENTRIES_PER_TRACK: usize = 5_000;
+
+struct Track {
+    #[allow(dead_code)]
+    language: Option<String>,
+    entries: Vec<SubtitleEntry>,
+}
+
+struct SubtitleState {
+    tracks: Vec<Track>,
+    current_track: usize,
+    enabled: bool,
+}
+
+/// Thread-safe store of decoded subtitle cues fed by the video decoder and
+/// queried by the terminal renderer.
+pub struct SubtitleStore {
+    state: RwLock<SubtitleState>,
+}
+
+impl SubtitleStore {
+    /// Creates a store with one empty track per language slot.
+    pub fn new(languages: Vec<Option<String>>) -> Self {
+        let tracks = languages
+            .into_iter()
+            .map(|language| Track {
+                language,
+                entries: Vec::new(),
+            })
+            .collect();
+        Self {
+            state: RwLock::new(SubtitleState {
+                tracks,
+                current_track: 0,
+                enabled: false,
+            }),
+        }
+    }
+
+    /// Appends a decoded cue to `track_idx`, ignoring empty/invalid cues and
+    /// exact duplicates across the entire track (e.g., after seeking backward
+    /// or looping). Entries stay sorted by `(start, end, text)`.
+    pub fn push_entry(&self, track_idx: usize, entry: SubtitleEntry) {
+        if entry.text.is_empty() || entry.end <= entry.start {
+            return;
+        }
+        let Ok(mut state) = self.state.write() else {
+            return;
+        };
+        let Some(track) = state.tracks.get_mut(track_idx) else {
+            return;
+        };
+        let pos = track.entries.partition_point(|e| {
+            (e.start, e.end, e.text.as_str()) < (entry.start, entry.end, entry.text.as_str())
+        });
+        if track
+            .entries
+            .get(pos)
+            .is_some_and(|e| e.start == entry.start && e.end == entry.end && e.text == entry.text)
+        {
+            return;
+        }
+        if track.entries.len() >= MAX_ENTRIES_PER_TRACK {
+            // Evict from the end furthest from the newly inserted cue.
+            if pos > track.entries.len() / 2 {
+                track.entries.remove(0);
+                let adjusted = pos.saturating_sub(1);
+                track.entries.insert(adjusted, entry);
+            } else {
+                track.entries.pop();
+                track.entries.insert(pos, entry);
+            }
+        } else {
+            track.entries.insert(pos, entry);
+        }
+    }
+
+    /// Clears cached cues on replay while preserving enabled state and track selection.
+    pub fn clear_entries(&self) {
+        if let Ok(mut state) = self.state.write() {
+            for track in &mut state.tracks {
+                track.entries.clear();
+            }
+        }
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        if let Ok(mut state) = self.state.write() {
+            state.enabled = enabled;
+        }
+    }
+
+    pub fn cycle_track(&self) {
+        if let Ok(mut state) = self.state.write() {
+            if !state.tracks.is_empty() {
+                state.current_track = (state.current_track + 1) % state.tracks.len();
+            }
+        }
+    }
+
+    pub fn get_subtitle_at(&self, position: Duration) -> Option<String> {
+        let state = self.state.read().ok()?;
+        if !state.enabled || state.tracks.is_empty() {
+            return None;
+        }
+        let track = state.tracks.get(state.current_track)?;
+        let active: Vec<&str> = track
+            .entries
+            .iter()
+            .filter(|e| position >= e.start && position <= e.end)
+            .map(|e| e.text.as_str())
+            .collect();
+        if active.is_empty() {
+            None
+        } else {
+            Some(active.join(" "))
+        }
+    }
+
+    #[cfg(test)]
+    pub fn track_count(&self) -> usize {
+        self.state.read().map_or(0, |s| s.tracks.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_subtitle_store_cycles_dedups_and_joins_overlaps() {
+        let store = SubtitleStore::new(vec![Some("eng".into()), Some("ita".into())]);
+        let entry = |s, e, t: &str| SubtitleEntry {
+            start: Duration::from_secs(s),
+            end: Duration::from_secs(e),
+            text: t.to_string(),
+        };
+        store.push_entry(0, entry(1, 5, "First"));
+        store.push_entry(0, entry(1, 5, "First")); // dup ignored
+        store.push_entry(0, entry(3, 6, "Overlap"));
+        store.push_entry(1, entry(1, 5, "Secondo"));
+
+        assert_eq!(store.get_subtitle_at(Duration::from_secs(2)), None); // disabled
+        store.set_enabled(true);
+        assert_eq!(
+            store.get_subtitle_at(Duration::from_secs(2)).as_deref(),
+            Some("First")
+        );
+        assert_eq!(
+            store.get_subtitle_at(Duration::from_secs(4)).as_deref(),
+            Some("First Overlap")
+        );
+        store.cycle_track();
+        assert_eq!(
+            store.get_subtitle_at(Duration::from_secs(2)).as_deref(),
+            Some("Secondo")
+        );
+
+        // Dedup works across >64 entries and clear_entries preserves selection/enabled.
+        store.cycle_track();
+        for i in 10..90 {
+            store.push_entry(0, entry(i, i + 1, "Filler"));
+        }
+        store.push_entry(0, entry(1, 5, "First"));
+        assert_eq!(
+            store.get_subtitle_at(Duration::from_secs(2)).as_deref(),
+            Some("First")
+        );
+        store.clear_entries();
+        assert_eq!(store.get_subtitle_at(Duration::from_secs(2)), None);
+        store.push_entry(0, entry(1, 5, "Again"));
+        assert_eq!(
+            store.get_subtitle_at(Duration::from_secs(2)).as_deref(),
+            Some("Again")
+        );
+    }
+}

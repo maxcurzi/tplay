@@ -2,14 +2,15 @@
 //! else bars that follow the sound, from the low notes on the left to the high
 //! ones on the right.
 //!
-//! mpv plays the sound. This reads the file a second time, only to know what
-//! there is to hear at each moment.
-use crate::common::errors::*;
-use ffmpeg::format::{context::Input, sample::Sample, stream::Disposition};
-use ffmpeg::media::Type;
+//! [`crate::audio::ffmpeg_player::FfmpegAudioPlayer`] decodes the sound once and
+//! shares the mono PCM stream here via [`AudioTap`].
+use crate::audio::ffmpeg_player::AudioTap;
+use ffmpeg::format::{context::Input, stream::Disposition};
 use ffmpeg_next as ffmpeg;
 use image::{DynamicImage, Rgb, RgbImage};
 use std::f32::consts::PI;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Pictures per second. (The cover only has to notice seeks and the end.)
 const BARS_FPS: f64 = 30.0;
@@ -29,19 +30,13 @@ const QUIET_DB: f32 = -65.0;
 /// quieter music, in dB per second.
 const FALL: f32 = 1.6;
 const ADAPT_DB: f32 = 2.0;
+/// Brief wait on startup so the first frame has audio to visualize.
+const STARTUP_WAIT: Duration = Duration::from_millis(50);
 
 pub struct Music {
-    input: Input,
     is_streaming: bool,
-    stream_index: usize,
-    decoder: ffmpeg::decoder::Audio,
-    /// Seconds per unit of the stream's timestamps.
-    time_base: f64,
-    /// The file's start time (seconds), or else that of the first sound;
-    /// positions count from it, as mpv's do.
-    start: Option<f64>,
     duration: Option<f64>,
-    heard: Heard,
+    tap: Arc<Mutex<AudioTap>>,
     picture: Picture,
     /// Size to draw at, in pixels.
     size: (u32, u32),
@@ -57,81 +52,19 @@ enum Picture {
     Bars(Bars),
 }
 
-/// The decoded sound around the current position, in mono.
-#[derive(Default)]
-struct Heard {
-    samples: Vec<f32>,
-    /// Time of the first one (seconds).
-    from: f64,
-    /// Samples per second.
-    rate: f64,
-    /// There is no more to decode.
-    all: bool,
-}
-
-impl Heard {
-    fn until(&self) -> f64 {
-        self.from + self.samples.len() as f64 / self.rate.max(1.0)
-    }
-
-    fn add(&mut self, at: Option<f64>, rate: f64, samples: impl Iterator<Item = f32>) {
-        let at = at.unwrap_or_else(|| self.until());
-        if self.samples.is_empty() || self.rate != rate || (at - self.until()).abs() > 0.1 {
-            self.samples.clear();
-            (self.from, self.rate) = (at, rate);
-        }
-        self.samples.extend(samples);
-    }
-
-    /// The samples around a moment; silence where there are none.
-    fn around(&self, at: f64) -> impl Iterator<Item = f32> + '_ {
-        let first = ((at - self.from) * self.rate) as i64 - WINDOW as i64 / 2;
-        (first..first + WINDOW as i64).map(|i| {
-            usize::try_from(i)
-                .ok()
-                .and_then(|i| self.samples.get(i))
-                .copied()
-                .unwrap_or(0.0)
-        })
-    }
-
-    /// Forgets what is over.
-    fn forget_before(&mut self, at: f64) {
-        let over = ((at - self.from) * self.rate) as i64 - WINDOW as i64;
-        if over > 16 * WINDOW as i64 {
-            let over = (over as usize).min(self.samples.len());
-            self.samples.drain(..over);
-            self.from += over as f64 / self.rate;
-        }
-    }
-}
-
 impl Music {
-    /// Takes over an opened file or stream that has sound, but no video.
-    pub fn new(input: Input, is_streaming: bool) -> Result<Self, MyError> {
-        let failed = |e| MyError::Application(format!("{ERROR_OPENING_VIDEO}: {e:?}"));
-        let stream = (input.streams().best(Type::Audio))
-            .ok_or_else(|| MyError::Application(format!("{ERROR_OPENING_VIDEO}: no sound")))?;
-        let decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
-            .and_then(|context| context.decoder().audio())
-            .map_err(failed)?;
-        let (stream_index, time_base) = (stream.index(), f64::from(stream.time_base()));
-        // SAFETY: reads a plain field of the open format context.
-        let start = match unsafe { (*input.as_ptr()).start_time } {
-            i64::MIN => None,
-            t => Some(t as f64 / 1_000_000.0),
-        };
-        let duration = (input.duration() > 0).then(|| input.duration() as f64 / 1_000_000.0);
-        let picture = cover(&input).map_or(Picture::Bars(Bars::default()), Picture::Cover);
+    /// Builds music visuals backed by `tap` (fed by the single audio decoder).
+    pub(crate) fn new(
+        cover_image: Option<DynamicImage>,
+        duration: Option<f64>,
+        is_streaming: bool,
+        tap: Arc<Mutex<AudioTap>>,
+    ) -> Self {
+        let picture = cover_image.map_or(Picture::Bars(Bars::default()), Picture::Cover);
         let mut music = Self {
-            input,
             is_streaming,
-            stream_index,
-            decoder,
-            time_base,
-            start,
             duration,
-            heard: Heard::default(),
+            tap,
             picture,
             size: crate::DEFAULT_TERMINAL_SIZE,
             position: 0.0,
@@ -139,7 +72,7 @@ impl Music {
             ended: false,
         };
         music.set_output_size(music.size.0, music.size.1);
-        Ok(music)
+        music
     }
 
     /// Whether it comes from the network.
@@ -184,17 +117,44 @@ impl Music {
     pub fn next_picture(&mut self) -> Option<DynamicImage> {
         let step = 1.0 / self.fps();
         let at = self.position + if self.shown { step } else { 0.0 };
-        self.listen_until(at);
-        // The player's clock can stop a moment before the end.
-        let over = !self.shown && self.heard.samples.is_empty()
-            || self.shown && at > self.heard.until() - 0.05;
-        if self.heard.all && over {
+
+        // Give the audio decoder a brief moment on the very first picture so it isn't blank.
+        if !self.shown {
+            let deadline = Instant::now() + STARTUP_WAIT;
+            loop {
+                let ready = self
+                    .tap
+                    .lock()
+                    .map(|t| t.all || !t.samples.is_empty())
+                    .unwrap_or(true);
+                if ready || Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        let (ended, samples, rate) = {
+            let mut tap = self.tap.lock().unwrap_or_else(|e| e.into_inner());
+            let over =
+                !self.shown && tap.samples.is_empty() || self.shown && at > tap.until() - 0.05;
+            if tap.all && over {
+                (true, Vec::new(), 0.0)
+            } else {
+                let samples = tap.around(at, WINDOW);
+                let rate = tap.rate;
+                tap.forget_before(at, WINDOW);
+                (false, samples, rate)
+            }
+        };
+
+        if ended {
             self.ended = true;
             return None;
         }
         (self.position, self.shown) = (at, true);
         if let Picture::Bars(bars) = &mut self.picture {
-            bars.follow(self.heard.around(at), self.heard.rate as f32, step as f32);
+            bars.follow(samples.into_iter(), rate as f32, step as f32);
         }
         Some(self.picture())
     }
@@ -211,56 +171,22 @@ impl Music {
         self.position += pictures as f64 / self.fps();
     }
 
-    /// Continues from a position in seconds. Returns whether that worked.
+    /// Continues from a position in seconds. Clears stale tap EOF state so
+    /// looping or seeking backward after EOF never sees the previous end.
     pub fn seek_to(&mut self, seconds: f64) -> bool {
-        let seconds = seconds.max(0.0);
-        let target = ((seconds + self.start.unwrap_or(0.0)) * 1_000_000.0) as i64;
-        if self.input.seek(target, ..target + 1).is_err() {
-            return false;
+        if let Ok(mut tap) = self.tap.lock() {
+            tap.reset();
         }
-        self.decoder.flush();
-        self.heard = Heard::default();
         if let Picture::Bars(bars) = &mut self.picture {
             bars.start_afresh();
         }
-        (self.position, self.shown, self.ended) = (seconds, false, false);
+        (self.position, self.shown, self.ended) = (seconds.max(0.0), false, false);
         true
-    }
-
-    /// Decodes until there is enough to hear around a moment (seconds).
-    fn listen_until(&mut self, moment: f64) {
-        let until = moment + 0.2;
-        while !self.heard.all && (self.heard.samples.is_empty() || self.heard.until() < until) {
-            let packet = loop {
-                match self.input.packets().next() {
-                    Some((stream, packet)) if stream.index() == self.stream_index => {
-                        break Some(packet);
-                    }
-                    Some(_) => {}
-                    None => break None,
-                }
-            };
-            // (What can't be decoded is left out.)
-            let _ = match &packet {
-                Some(packet) => self.decoder.send_packet(packet),
-                None => self.decoder.send_eof(),
-            };
-            let mut frame = ffmpeg::frame::Audio::empty();
-            while self.decoder.receive_frame(&mut frame).is_ok() {
-                let at = (frame.pts()).map(|pts| pts as f64 * self.time_base);
-                let start = *self.start.get_or_insert(at.unwrap_or(0.0));
-                let at = at.map(|at| at - start);
-                let sound = mono(&frame);
-                (self.heard).add(at, frame.rate() as f64, sound.into_iter());
-                self.heard.forget_before(moment);
-            }
-            self.heard.all = packet.is_none();
-        }
     }
 }
 
 /// The cover that comes with the music, if there is one that can be shown.
-fn cover(input: &Input) -> Option<DynamicImage> {
+pub(crate) fn cover(input: &Input) -> Option<DynamicImage> {
     (input.streams())
         .filter(|s| s.disposition().contains(Disposition::ATTACHED_PIC))
         .find_map(|s| attached_picture(&s))
@@ -283,41 +209,6 @@ fn attached_picture(stream: &ffmpeg::format::stream::Stream) -> Option<DynamicIm
         image
     };
     Some(DynamicImage::ImageRgb8(image.into_rgb8()))
-}
-
-/// A frame's samples, all channels mixed, from -1 to 1.
-fn mono(frame: &ffmpeg::frame::Audio) -> Vec<f32> {
-    /// Mixes the channels: each a plane of its own, or side by side in one.
-    fn mix<T: ffmpeg::frame::audio::Sample + Copy>(
-        frame: &ffmpeg::frame::Audio,
-        value: impl Fn(T) -> f32,
-    ) -> Vec<f32> {
-        if frame.planes() == 0 || frame.samples() == 0 {
-            return Vec::new();
-        }
-        let channels = (frame.channels() as usize).max(1);
-        if frame.is_planar() {
-            let mut mixed = vec![0.0; frame.samples()];
-            for channel in 0..frame.planes() {
-                for (sum, sample) in mixed.iter_mut().zip(frame.plane::<T>(channel)) {
-                    *sum += value(*sample) / channels as f32;
-                }
-            }
-            mixed
-        } else {
-            (frame.plane::<T>(0).chunks_exact(channels))
-                .map(|c| c.iter().map(|s| value(*s)).sum::<f32>() / channels as f32)
-                .collect()
-        }
-    }
-    match frame.format() {
-        Sample::U8(_) => mix(frame, |s: u8| (s as f32 - 128.0) / 128.0),
-        Sample::I16(_) => mix(frame, |s: i16| s as f32 / 32_768.0),
-        Sample::I32(_) => mix(frame, |s: i32| s as f32 / 2_147_483_648.0),
-        Sample::F32(_) => mix(frame, |s: f32| s),
-        Sample::F64(_) => mix(frame, |s: f64| s as f32),
-        _ => vec![0.0; frame.samples()],
-    }
 }
 
 /// Bars for how loud the low to the high notes are.
@@ -526,5 +417,27 @@ mod tests {
             let image = bars.draw(size);
             assert_eq!((image.width(), image.height()), size);
         }
+    }
+
+    #[test]
+    fn test_music_tap_eof_and_seek_reset() {
+        let tap = Arc::new(Mutex::new(AudioTap::default()));
+        {
+            let mut t = tap.lock().unwrap();
+            t.add(Some(0.0), 44_100.0, tone(440.0));
+            t.all = true;
+        }
+        let mut music = Music::new(None, Some(0.1), false, Arc::clone(&tap));
+        assert!(music.next_picture().is_some());
+        assert!(!music.is_at_end());
+        while music.next_picture().is_some() {}
+        assert!(music.is_at_end());
+
+        // Seeking/looping clears stale tap.all so playback restarts cleanly.
+        assert!(music.seek_to(0.0));
+        assert!(!music.is_at_end());
+        assert!(!tap.lock().unwrap().all);
+        tap.lock().unwrap().add(Some(0.0), 44_100.0, tone(440.0));
+        assert!(music.next_picture().is_some());
     }
 }

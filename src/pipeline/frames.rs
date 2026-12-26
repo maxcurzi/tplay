@@ -4,23 +4,24 @@
 //! different media types such as images, videos, and animated GIFs. It also includes helper
 //! functions to open and process media files, as well as downloading and opening YouTube videos.
 use crate::{
+    audio::ffmpeg_player::{AudioSource, AudioTap},
     common::{errors::*, sync::Cancel},
     downloader::youtube,
     pipeline::{
-        music::Music,
+        music::{self, Music},
         piped::Piped,
         video_decoder::{self, OpenError, VideoDecoder},
     },
+    subtitle::SubtitleStore,
 };
-use either::Either;
 use ffmpeg_next::{format::context::Input, format::stream::Disposition, media::Type};
 use gif;
-use image::{DynamicImage, ImageReader};
-use libwebp_sys as webp;
+use image::{AnimationDecoder, DynamicImage, ImageReader, codecs::webp::WebPDecoder};
 use std::{
     fs::File,
-    io::{Read, Write},
+    io::{BufReader, Read, Write},
     path::Path,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tempfile::{TempDir, TempPath, tempdir};
@@ -50,23 +51,15 @@ pub enum FrameIterator {
 }
 
 /// A named struct for storing the data returned by `open_media`.
-///
-/// # Fields
-///
-/// * `frame_iter` - A `FrameIterator` for iterating over the frames of the media file.
-/// * `fps` - The frame rate of the media file, if available.
-/// * `audio_path` - The path to the audio track of the media file, if available.
-/// * `has_subtitles` - Whether the media file has subtitle tracks.
-/// * `piped` - What comes through a pipe, if that is what is played.
-/// * `downloaded` - Where the media file is, if it had to be downloaded.
 #[derive(Default)]
 pub struct MediaData {
     pub frame_iter: FrameIterator,
     pub fps: Option<f64>,
-    pub audio_path: Option<Either<TempPath, String>>,
-    pub has_subtitles: bool,
+    pub audio: Option<AudioSource>,
+    pub subtitles: Option<Arc<SubtitleStore>>,
     pub piped: Option<Piped>,
     pub downloaded: Option<TempDir>,
+    pub downloaded_file: Option<TempPath>,
 }
 
 impl Default for FrameIterator {
@@ -346,19 +339,21 @@ pub fn open_media(
                 if let Some((decoder, audio)) =
                     open_youtube_stream(get_urls, YOUTUBE_GIVE_UP_AFTER, cancel)
                 {
+                    let subtitles = decoder.subtitles();
                     let frame_iter = FrameIterator::Video(decoder);
                     let fps = frame_iter.source_fps();
                     return Ok(MediaData {
                         frame_iter,
                         fps,
-                        audio_path: Some(Either::Right(audio)),
+                        audio: Some(AudioSource::Path(audio)),
+                        subtitles,
                         ..Default::default()
                     });
                 }
                 // Fall back to full download
                 let video = youtube::download_video(path.as_str(), browser.as_deref(), cancel)?;
                 let mut media = open_playable(path_str(&video)?, cancel)?;
-                media.audio_path = Some(Either::Left(video));
+                media.downloaded_file = Some(video);
                 return Ok(media);
             } else {
                 let url_str = url.as_str().to_string();
@@ -429,13 +424,8 @@ pub fn open_piped(
         return kind.open(piped.path(), cancel);
     }
     let mut media = playable(video_decoder::open_piped_input(&piped, cancel)?, false)?;
-    if media.has_sound {
-        if cfg!(feature = "rodio_audio") {
-            // The rodio backend reads the whole file first.
-            piped.wait_until_complete(cancel);
-        }
-        let path = path_str(piped.path())?;
-        media.data.audio_path = Some(Either::Right(path.to_string()));
+    if media.has_sound && media.data.audio.is_none() {
+        media.data.audio = Some(AudioSource::Piped(piped.reader(cancel)?));
     }
     media.data.piped = Some(piped);
     Ok(media.data)
@@ -485,7 +475,7 @@ impl Kind {
         let (frame_iter, fps) = match self {
             Kind::Image => (open_image(path)?, None),
             Kind::Gif => open_gif(path).map(|(frames, fps)| (frames, Some(fps)))?,
-            Kind::Webp => open_webp(path).map(|(frames, fps)| (frames, Some(fps)))?,
+            Kind::Webp => open_webp(path)?,
             Kind::Other => return open_playable(path_str(path)?, cancel),
         };
         Ok(MediaData {
@@ -518,8 +508,8 @@ fn open_playable(path: &str, cancel: &Cancel) -> Result<MediaData, MyError> {
     let (input, is_streaming) =
         video_decoder::open_input(path, cancel).map_err(|e| e.into_error(path))?;
     let mut media = playable(input, is_streaming)?;
-    if media.has_sound {
-        media.data.audio_path = Some(Either::Right(path.to_string()));
+    if media.has_sound && media.data.audio.is_none() {
+        media.data.audio = Some(AudioSource::Path(path.to_string()));
     }
     Ok(media.data)
 }
@@ -532,26 +522,54 @@ struct Playable {
 /// What to show for something FFmpeg has opened.
 fn playable(input: Input, is_streaming: bool) -> Result<Playable, MyError> {
     let has = |kind| input.streams().any(|s| s.parameters().medium() == kind);
-    let (has_sound, has_subtitles) = (has(Type::Audio), has(Type::Subtitle));
+    let has_sound = has(Type::Audio);
     // The cover of a song counts as a video stream too.
     let has_video = input.streams().any(|s| {
         s.parameters().medium() == Type::Video
             && !s.disposition().contains(Disposition::ATTACHED_PIC)
     });
-    let frame_iter = if has_video || !has_sound {
-        FrameIterator::Video(VideoDecoder::with_input(input, is_streaming)?)
+    if has_video || !has_sound {
+        let decoder = VideoDecoder::with_input(input, is_streaming)?;
+        let subtitles = decoder.subtitles();
+        let frame_iter = FrameIterator::Video(decoder);
+        Ok(Playable {
+            data: MediaData {
+                fps: frame_iter.source_fps(),
+                frame_iter,
+                subtitles,
+                ..Default::default()
+            },
+            has_sound,
+        })
     } else {
-        FrameIterator::Music(Box::new(Music::new(input, is_streaming)?))
-    };
-    Ok(Playable {
-        data: MediaData {
-            fps: frame_iter.source_fps(),
-            frame_iter,
-            has_subtitles,
-            ..Default::default()
-        },
-        has_sound,
-    })
+        // Hand the opened demuxer directly to the audio player and share
+        // decoded mono PCM via `AudioTap` so the file is opened only once.
+        let cover_image = music::cover(&input);
+        let duration = (input.duration() > 0).then(|| input.duration() as f64 / 1_000_000.0);
+        let (subtitles, subtitle_decoders) = video_decoder::open_subtitle_tracks(&input);
+        let opened_subs = subtitles.clone().map(|store| (store, subtitle_decoders));
+        let tap = Arc::new(Mutex::new(AudioTap::default()));
+        let frame_iter = FrameIterator::Music(Box::new(Music::new(
+            cover_image,
+            duration,
+            is_streaming,
+            Arc::clone(&tap),
+        )));
+        Ok(Playable {
+            data: MediaData {
+                fps: frame_iter.source_fps(),
+                frame_iter,
+                audio: Some(AudioSource::Opened {
+                    input,
+                    tap: Some(tap),
+                    subtitles: opened_subs,
+                }),
+                subtitles,
+                ..Default::default()
+            },
+            has_sound: true,
+        })
+    }
 }
 
 /// Writes the content downloaded from a url to a file.
@@ -663,22 +681,21 @@ fn open_youtube_stream(
     }
 }
 
-/// Opens the video of a pair of URLs, if its audio can be played as well: MPV
-/// stays silent on a URL it can't open, and without audio the playback clock
-/// never moves, so the picture would freeze.
+/// Opens the video of a pair of URLs, if its audio can be opened as well:
+/// without audio the playback clock never moves, so the picture would freeze.
 fn open_pair(
     urls: &youtube::StreamUrls,
     cancel: &Cancel,
 ) -> Result<(VideoDecoder, String), OpenError> {
-    // Separate audio track when the format isn't muxed; otherwise MPV plays the
-    // audio of the same stream.
+    // Separate audio track when the format isn't muxed; otherwise the audio
+    // player opens the same stream.
     let audio = urls.audio.as_ref().unwrap_or(&urls.video);
     check_served(audio)?;
     Ok((VideoDecoder::try_open(&urls.video, cancel)?, audio.clone()))
 }
 
 /// Checks that the server answers a normal (open-ended) request for this URL,
-/// as MPV will make. Only the headers are read.
+/// as the audio player will make. Only the headers are read.
 fn check_served(url: &str) -> Result<(), OpenError> {
     let other = |e: reqwest::Error| OpenError::Other(MyError::Application(e.to_string()));
     let response = reqwest::blocking::Client::builder()
@@ -750,78 +767,59 @@ fn open_gif(path: &Path) -> Result<(FrameIterator, f64), MyError> {
     ))
 }
 
-/// Opens the specified animated WEBP file and returns a `FrameIterator`.
-///
-/// This helper function opens an animated WEBP file and creates a `FrameIterator::AnimatedWebp`
-/// variant containing all the frames of the animation.
-///
-/// # Arguments
-///
-/// * `path` - A reference to the path of the animated WEBP file.
-///
-/// # Returns
-///
-/// A `Result` containing a `FrameIterator` and fps if the animated WEBP file is successfully opened, or a
-/// `MyError` if an error occurs.
-fn open_webp(path: &Path) -> Result<(FrameIterator, f64), MyError> {
-    let mut file = File::open(path).map_err(|e| {
+/// Opens a static or animated WebP file using pure-Rust `image-webp`.
+fn open_webp(path: &Path) -> Result<(FrameIterator, Option<f64>), MyError> {
+    let file = File::open(path).map_err(|e| {
         MyError::Application(format!("{error}: {e:?}", error = ERROR_OPENING_RESOURCE))
     })?;
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf)?;
-    let mut frames = Vec::new();
-    let mut first_timestamp: i32 = i32::MAX;
-    let mut last_timestamp: i32 = i32::MIN;
-    // this code is based on the code example here:
-    // https://developers.google.com/speed/webp/docs/container-api#webpanimdecoder_api
-    unsafe {
-        let mut options = webp::WebPAnimDecoderOptions {
-            color_mode: webp::WEBP_CSP_MODE::MODE_RGBA,
-            use_threads: 0,
-            padding: [0, 0, 0, 0, 0, 0, 0],
-        };
-        webp::WebPAnimDecoderOptionsInit(&mut options);
-        let dec = webp::WebPAnimDecoderNew(
-            &webp::WebPData {
-                bytes: buf.as_ptr(),
-                size: buf.len(),
-            },
-            &options,
-        );
-        let mut info = webp::WebPAnimInfo::default();
-        webp::WebPAnimDecoderGetInfo(dec, &mut info);
-        let frame_sz = (info.canvas_width * info.canvas_height * 4) as usize;
-        for _ in 0..info.loop_count {
-            while webp::WebPAnimDecoderHasMoreFrames(dec) != 0 {
-                let mut buf: *mut u8 = std::ptr::null_mut();
-                let mut timestamp: i32 = 0;
-                webp::WebPAnimDecoderGetNext(dec, &mut buf, &mut timestamp);
-                first_timestamp = first_timestamp.min(timestamp);
-                last_timestamp = last_timestamp.max(timestamp);
-                if let Some(image) = image::RgbaImage::from_raw(
-                    info.canvas_width,
-                    info.canvas_height,
-                    std::slice::from_raw_parts(buf, frame_sz).to_vec(),
-                ) {
-                    frames.push(DynamicImage::ImageRgba8(image));
-                } else {
-                    // eprintln!("Failed to decode frame");
-                }
-            }
-            webp::WebPAnimDecoderReset(dec);
-        }
-        webp::WebPAnimDecoderDelete(dec);
+    let decoder = WebPDecoder::new(BufReader::new(file)).map_err(|e| {
+        MyError::Application(format!("{error}: {e:?}", error = ERROR_DECODING_IMAGE))
+    })?;
+    if !decoder.has_animation() {
+        let img = DynamicImage::from_decoder(decoder).map_err(|e| {
+            MyError::Application(format!("{error}: {e:?}", error = ERROR_DECODING_IMAGE))
+        })?;
+        return Ok((FrameIterator::Image(Some(img)), None));
     }
 
-    // fps is only an average across all frames, there is no per frame delay modelling
-    let fps = frames.len() as f64
-        / ((last_timestamp.saturating_sub(first_timestamp).max(1)) as f64 / 1000.0);
+    let loop_count = decoder.loop_count();
+    let mut frames = Vec::new();
+    let mut total_ms = 0.0_f64;
+    for frame in decoder.into_frames() {
+        let frame = frame.map_err(|e| {
+            MyError::Application(format!("{error}: {e:?}", error = ERROR_DECODING_IMAGE))
+        })?;
+        let (num, den) = frame.delay().numer_denom_ms();
+        // Clamp zero/tiny delays to 10 ms (matching browser defaults) to avoid spinning.
+        total_ms += (f64::from(num) / f64::from(den.max(1))).max(10.0);
+        frames.push(DynamicImage::ImageRgba8(frame.into_buffer()));
+    }
+    if frames.is_empty() {
+        return Err(MyError::Application(format!(
+            "{ERROR_DECODING_IMAGE}: WebP contains no frames"
+        )));
+    }
+    // fps is an average across all frames, matching open_gif.
+    let fps = frames.len() as f64 / (total_ms / 1000.0).max(0.01);
+    // Repeat finite loops (>1), capped to prevent runaway memory usage; infinite
+    // animations play one pass (matching GIF and `-l` / `--loop-playback`).
+    const MAX_EXPANDED_FRAMES: usize = 10_000;
+    if let image::metadata::LoopCount::Finite(n) = loop_count {
+        let base_len = frames.len();
+        let copies = (n.get() as usize).min(MAX_EXPANDED_FRAMES / base_len.max(1));
+        if copies > 1 {
+            let base = frames.clone();
+            for _ in 1..copies {
+                frames.extend(base.iter().cloned());
+            }
+        }
+    }
     Ok((
         FrameIterator::AnimatedImage {
             frames,
             current_frame: 0,
         },
-        fps,
+        Some(fps),
     ))
 }
 
@@ -1112,6 +1110,54 @@ mod tests {
         };
         assert!(
             open_youtube_stream(get_urls, Duration::from_millis(300), &Cancel::default()).is_some()
+        );
+    }
+
+    #[test]
+    fn test_open_static_webp_pure_rust() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("static.webp");
+        let img = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            8,
+            6,
+            image::Rgb([10, 120, 240]),
+        ));
+        img.save_with_format(&path, image::ImageFormat::WebP)
+            .unwrap();
+        let (mut iter, fps) = open_webp(&path).unwrap();
+        assert!(fps.is_none());
+        let decoded = iter.next().unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (8, 6));
+        assert!(iter.next().is_none());
+    }
+
+    #[test]
+    fn test_open_animated_webp_pure_rust() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("anim.webp");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=16x16:r=5:d=1",
+                "-c:v",
+                "libwebp",
+                "-loop",
+                "0",
+                path.to_str().unwrap(),
+            ])
+            .status();
+        if !status.is_ok_and(|s| s.success()) {
+            return; // skip if this FFmpeg lacks libwebp encoder
+        }
+        let (iter, fps) = open_webp(&path).unwrap();
+        assert!(fps.is_some_and(|f| f > 0.0));
+        assert!(
+            matches!(iter, FrameIterator::AnimatedImage { ref frames, .. } if frames.len() >= 2)
         );
     }
 }

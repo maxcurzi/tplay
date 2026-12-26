@@ -1,0 +1,657 @@
+//! Audio output via `cpal`, with a wall-clock `NullSink` fallback when no sound
+//! device is available (containers, servers, CI).
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
+use crossbeam_channel::{Receiver, Sender, bounded};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// Fallback sample rate when no audio device can be opened.
+const NULL_SAMPLE_RATE: u32 = 48_000;
+const NULL_CHANNELS: usize = 2;
+/// How long an unpaused live stream with queued audio may stop calling back
+/// before falling back to the silent wall-clock pacemaker.
+const WATCHDOG_TIMEOUT_MS: u64 = 2_000;
+const WATCHDOG_POLL: Duration = Duration::from_millis(250);
+
+/// One chunk of stretched interleaved `f32` PCM tagged with its media timeline.
+struct AudioSegment {
+    samples: Vec<f32>,
+    /// Read cursor in samples (always a multiple of `channels`).
+    offset: usize,
+    /// Media timestamp (seconds) of sample index `0`.
+    start_secs: f64,
+    /// Media seconds consumed per output frame (`speed / sample_rate`).
+    secs_per_frame: f64,
+    /// Playback speed multiplier active when this segment was produced.
+    speed: f32,
+}
+
+struct SampleQueue {
+    segments: VecDeque<AudioSegment>,
+    buffered_frames: usize,
+    media_pos_secs: f64,
+    seek_gen: u64,
+    eof: bool,
+}
+
+/// Shared playback buffer and controls between the decode thread and output callback.
+pub(crate) struct OutputState {
+    queue: Mutex<SampleQueue>,
+    paused: AtomicBool,
+    muted: AtomicBool,
+    volume_bits: AtomicU32,
+    active_speed_bits: AtomicU32,
+    stopped: AtomicBool,
+    stream_failed: AtomicBool,
+    fallback_active: AtomicBool,
+    callbacks_seen: AtomicU64,
+}
+
+impl OutputState {
+    pub(crate) fn new(start_secs: f64) -> Self {
+        Self {
+            queue: Mutex::new(SampleQueue {
+                segments: VecDeque::new(),
+                buffered_frames: 0,
+                media_pos_secs: start_secs.max(0.0),
+                seek_gen: 0,
+                eof: false,
+            }),
+            paused: AtomicBool::new(true),
+            muted: AtomicBool::new(false),
+            volume_bits: AtomicU32::new(1.0_f32.to_bits()),
+            active_speed_bits: AtomicU32::new(1.0_f32.to_bits()),
+            stopped: AtomicBool::new(false),
+            stream_failed: AtomicBool::new(false),
+            fallback_active: AtomicBool::new(false),
+            callbacks_seen: AtomicU64::new(0),
+        }
+    }
+
+    /// Appends a segment only if `seek_gen` still matches the queue's active generation.
+    pub(crate) fn push_segment(
+        &self,
+        samples: Vec<f32>,
+        start_secs: f64,
+        secs_per_frame: f64,
+        speed: f32,
+        channels: usize,
+        seek_gen: u64,
+    ) {
+        let channels = channels.max(1);
+        let frames = samples.len() / channels;
+        if frames == 0 {
+            return;
+        }
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.seek_gen != seek_gen {
+            return;
+        }
+        queue.buffered_frames += frames;
+        queue.segments.push_back(AudioSegment {
+            samples,
+            offset: 0,
+            start_secs,
+            secs_per_frame,
+            speed,
+        });
+    }
+
+    /// Clears queued audio and advances `seek_gen` if `seek_gen >= current`.
+    pub(crate) fn clear_and_seek(&self, target_secs: f64, seek_gen: u64) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if seek_gen < queue.seek_gen {
+            return;
+        }
+        queue.seek_gen = seek_gen;
+        queue.segments.clear();
+        queue.buffered_frames = 0;
+        queue.media_pos_secs = target_secs.max(0.0);
+        queue.eof = false;
+    }
+
+    pub(crate) fn buffered_frames(&self) -> usize {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .buffered_frames
+    }
+
+    pub(crate) fn media_pos_secs(&self) -> f64 {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .media_pos_secs
+    }
+
+    pub(crate) fn active_speed(&self) -> f32 {
+        f32::from_bits(self.active_speed_bits.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn set_eof(&self, eof: bool, seek_gen: u64) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.seek_gen == seek_gen {
+            queue.eof = eof;
+        }
+    }
+
+    pub(crate) fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Release);
+    }
+
+    pub(crate) fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_volume(&self, linear: f32) {
+        let clamped = if linear.is_finite() {
+            linear.clamp(0.0, 1.5)
+        } else {
+            1.0
+        };
+        self.volume_bits.store(clamped.to_bits(), Ordering::Release);
+    }
+
+    pub(crate) fn volume(&self) -> f32 {
+        f32::from_bits(self.volume_bits.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn set_stopped(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    /// Fills `out` with interleaved `f32` audio and advances the media clock
+    /// only for decoded frames actually consumed.
+    pub(crate) fn fill_output(&self, out: &mut [f32], channels: usize) {
+        self.callbacks_seen.fetch_add(1, Ordering::Relaxed);
+        if self.is_paused() || self.is_stopped() {
+            out.fill(0.0);
+            return;
+        }
+        let channels = channels.max(1);
+        let gain = if self.is_muted() { 0.0 } else { self.volume() };
+        let mut written = 0;
+
+        {
+            let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            while written < out.len() {
+                let Some(seg) = queue.segments.front_mut() else {
+                    break;
+                };
+                let avail = seg.samples.len() - seg.offset;
+                let take = avail.min(out.len() - written);
+                // Keep transfers aligned to whole frames.
+                let take = take - (take % channels);
+                if take == 0 {
+                    if avail == 0 {
+                        queue.segments.pop_front();
+                        continue;
+                    }
+                    // Remaining output buffer holds less than one full frame:
+                    // leave the segment queued for the next callback.
+                    break;
+                }
+                for (dst, &src) in out[written..written + take]
+                    .iter_mut()
+                    .zip(&seg.samples[seg.offset..seg.offset + take])
+                {
+                    *dst = soft_limit(src * gain);
+                }
+                seg.offset += take;
+                written += take;
+                let frames_taken = take / channels;
+                let frames_consumed = seg.offset / channels;
+                let next_pos = seg.start_secs + frames_consumed as f64 * seg.secs_per_frame;
+                let seg_speed = seg.speed;
+                let finished = seg.offset >= seg.samples.len();
+                queue.buffered_frames = queue.buffered_frames.saturating_sub(frames_taken);
+                queue.media_pos_secs = next_pos;
+                self.active_speed_bits
+                    .store(seg_speed.to_bits(), Ordering::Release);
+                if finished {
+                    queue.segments.pop_front();
+                }
+            }
+        }
+
+        if written < out.len() {
+            out[written..].fill(0.0);
+        }
+    }
+}
+
+/// Linear below `0.9`, smoothly compressed toward `±1.0` above it so volume
+/// boosts (100%–150%) avoid harsh digital clipping.
+fn soft_limit(sample: f32) -> f32 {
+    const KNEE: f32 = 0.9;
+    let abs = sample.abs();
+    if abs <= KNEE {
+        sample
+    } else {
+        let compressed = KNEE + (1.0 - KNEE) * ((abs - KNEE) / (1.0 - KNEE)).tanh();
+        compressed.copysign(sample)
+    }
+}
+
+enum SinkBackend {
+    Cpal {
+        // Dropping `stream` stops playback; keep it owned here (`cpal::Stream` is `!Send`).
+        _stream: cpal::Stream,
+        stop_tx: Option<Sender<()>>,
+        watchdog: Option<JoinHandle<()>>,
+    },
+    Null(Option<JoinHandle<()>>),
+}
+
+/// Active audio output sink (either a live `cpal` stream or silent pacemaker).
+pub(crate) struct AudioSink {
+    state: Arc<OutputState>,
+    sample_rate: u32,
+    channels: usize,
+    backend: SinkBackend,
+}
+
+impl AudioSink {
+    /// Opens the default output device, or falls back to a silent wall-clock
+    /// pacemaker so playback proceeds without a sound card.
+    pub(crate) fn new(start_secs: f64) -> Self {
+        let state = Arc::new(OutputState::new(start_secs));
+        if let Some((stream, sample_rate, channels)) = try_open_cpal(Arc::clone(&state)) {
+            let (stop_tx, stop_rx) = bounded(0);
+            let wd_state = Arc::clone(&state);
+            let watchdog = thread::Builder::new()
+                .name("tplay-audio-watchdog".into())
+                .spawn(move || run_watchdog(wd_state, stop_rx, sample_rate, channels))
+                .ok();
+            Self {
+                state,
+                sample_rate,
+                channels,
+                backend: SinkBackend::Cpal {
+                    _stream: stream,
+                    stop_tx: Some(stop_tx),
+                    watchdog,
+                },
+            }
+        } else {
+            let thread_state = Arc::clone(&state);
+            let handle =
+                thread::spawn(move || run_null_sink(thread_state, NULL_SAMPLE_RATE, NULL_CHANNELS));
+            Self {
+                state,
+                sample_rate: NULL_SAMPLE_RATE,
+                channels: NULL_CHANNELS,
+                backend: SinkBackend::Null(Some(handle)),
+            }
+        }
+    }
+
+    pub(crate) fn state(&self) -> Arc<OutputState> {
+        Arc::clone(&self.state)
+    }
+
+    pub(crate) fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub(crate) fn channels(&self) -> usize {
+        self.channels
+    }
+}
+
+impl Drop for AudioSink {
+    fn drop(&mut self) {
+        self.state.set_stopped();
+        match &mut self.backend {
+            SinkBackend::Cpal {
+                stop_tx, watchdog, ..
+            } => {
+                // Dropping `stop_tx` wakes `run_watchdog` immediately instead of waiting for timeout.
+                stop_tx.take();
+                if let Some(handle) = watchdog.take() {
+                    let _ = handle.join();
+                }
+            }
+            SinkBackend::Null(handle) => {
+                if let Some(handle) = handle.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+    }
+}
+
+/// Switches to the silent pacemaker if the live audio device dies mid-playback.
+fn run_watchdog(state: Arc<OutputState>, stop_rx: Receiver<()>, sample_rate: u32, channels: usize) {
+    let mut last_seen = state.callbacks_seen.load(Ordering::Relaxed);
+    let mut stalled_since: Option<Instant> = None;
+    while !state.is_stopped() {
+        match stop_rx.recv_timeout(WATCHDOG_POLL) {
+            Ok(()) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+        }
+        if state.is_stopped() {
+            return;
+        }
+        let seen = state.callbacks_seen.load(Ordering::Relaxed);
+        let failed = state.stream_failed.load(Ordering::Acquire);
+        let stalled = if failed {
+            true
+        } else if seen != last_seen || state.is_paused() || state.buffered_frames() == 0 {
+            last_seen = seen;
+            stalled_since = None;
+            false
+        } else {
+            let since = *stalled_since.get_or_insert_with(Instant::now);
+            since.elapsed() >= Duration::from_millis(WATCHDOG_TIMEOUT_MS)
+        };
+        if stalled {
+            state.fallback_active.store(true, Ordering::Release);
+            run_null_sink(state, sample_rate, channels);
+            return;
+        }
+    }
+}
+
+/// Silent pacemaker used when no audio device exists or after device loss.
+fn run_null_sink(state: Arc<OutputState>, sample_rate: u32, channels: usize) {
+    let sample_rate = sample_rate.max(1);
+    let channels = channels.max(1);
+    let mut last = Instant::now();
+    let mut frac_frames = 0.0_f64;
+    let mut scratch = Vec::new();
+    while !state.is_stopped() {
+        thread::sleep(Duration::from_millis(10));
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(last).as_secs_f64();
+        last = now;
+        if state.is_paused() || state.is_stopped() {
+            frac_frames = 0.0;
+            continue;
+        }
+        frac_frames += elapsed * sample_rate as f64;
+        let frames = (frac_frames.floor() as usize).min(sample_rate as usize / 5);
+        if frames == 0 {
+            continue;
+        }
+        frac_frames = (frac_frames - frames as f64).min(sample_rate as f64 / 5.0);
+        scratch.resize(frames * channels, 0.0);
+        state.fill_output(&mut scratch, channels);
+    }
+}
+
+/// Attempts to open the system's default output stream without printing to stderr.
+fn try_open_cpal(state: Arc<OutputState>) -> Option<(cpal::Stream, u32, usize)> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let _alsa_guard = AlsaErrorGuard::silence();
+
+    let host = cpal::default_host();
+    let device = host.default_output_device()?;
+    let default_config = device.default_output_config().ok()?;
+    let sample_rate = default_config.sample_rate().0;
+    let sample_format = default_config.sample_format();
+
+    // Prefer stereo when the default device reports >2 channels (e.g., 5.1/7.1)
+    // and natively supports stereo at the same rate.
+    let channels = if default_config.channels() > 2 {
+        let supports_stereo = device
+            .supported_output_configs()
+            .ok()
+            .is_some_and(|mut configs| {
+                configs.any(|c| {
+                    c.channels() == 2
+                        && c.sample_format() == sample_format
+                        && c.min_sample_rate().0 <= sample_rate
+                        && c.max_sample_rate().0 >= sample_rate
+                })
+            });
+        if supports_stereo {
+            2
+        } else {
+            default_config.channels()
+        }
+    } else {
+        default_config.channels()
+    };
+
+    let config = StreamConfig {
+        channels,
+        sample_rate: cpal::SampleRate(sample_rate),
+        buffer_size: cpal::BufferSize::Default,
+    };
+
+    let stream = match sample_format {
+        SampleFormat::F32 => build_stream::<f32>(&device, &config, state)?,
+        SampleFormat::I16 => build_stream::<i16>(&device, &config, state)?,
+        SampleFormat::U16 => build_stream::<u16>(&device, &config, state)?,
+        SampleFormat::I32 => build_stream::<i32>(&device, &config, state)?,
+        SampleFormat::F64 => build_stream::<f64>(&device, &config, state)?,
+        SampleFormat::U8 => build_stream::<u8>(&device, &config, state)?,
+        SampleFormat::I8 => build_stream::<i8>(&device, &config, state)?,
+        SampleFormat::I64 => build_stream::<i64>(&device, &config, state)?,
+        SampleFormat::U32 => build_stream::<u32>(&device, &config, state)?,
+        SampleFormat::U64 => build_stream::<u64>(&device, &config, state)?,
+        _ => return None,
+    };
+
+    stream.play().ok()?;
+    Some((stream, sample_rate, channels as usize))
+}
+
+fn build_stream<T>(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    state: Arc<OutputState>,
+) -> Option<cpal::Stream>
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let channels = config.channels as usize;
+    let mut scratch = Vec::<f32>::new();
+    let error_state = Arc::clone(&state);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let mut alsa_silenced = false;
+
+    device
+        .build_output_stream(
+            config,
+            move |data: &mut [T], _| {
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                if !alsa_silenced {
+                    alsa_silenced = true;
+                    set_alsa_local_handler(Some(ignore_alsa_error));
+                }
+                if state.fallback_active.load(Ordering::Acquire) {
+                    data.fill(T::from_sample(0.0));
+                    return;
+                }
+                if scratch.len() != data.len() {
+                    scratch.resize(data.len(), 0.0);
+                }
+                state.fill_output(&mut scratch, channels);
+                for (dst, &src) in data.iter_mut().zip(&scratch) {
+                    *dst = T::from_sample(src);
+                }
+            },
+            // Never print audio errors to stderr while the terminal is in raw mode;
+            // signal the watchdog so playback seamlessly falls back to the null sink.
+            move |_| {
+                error_state.stream_failed.store(true, Ordering::Release);
+            },
+            None,
+        )
+        .ok()
+}
+
+/// Suppresses ALSA's thread-local error messages on x86_64 Linux (where
+/// `va_list` is `*mut __va_list_tag` matching libasound's ABI). The probing
+/// guard restores the prior handler on drop; the cpal worker thread keeps its
+/// thread-local handler silenced for the thread's lifetime.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+struct AlsaErrorGuard(AlsaLocalErrorHandler);
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[repr(C)]
+struct VaListTag {
+    _opaque: [u8; 0],
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+type AlsaLocalErrorHandler = Option<
+    unsafe extern "C" fn(
+        file: *const std::os::raw::c_char,
+        line: std::os::raw::c_int,
+        func: *const std::os::raw::c_char,
+        err: std::os::raw::c_int,
+        fmt: *const std::os::raw::c_char,
+        arg: *mut VaListTag,
+    ),
+>;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[link(name = "asound")]
+unsafe extern "C" {
+    fn snd_lib_error_set_local(func: AlsaLocalErrorHandler) -> AlsaLocalErrorHandler;
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+unsafe extern "C" fn ignore_alsa_error(
+    _file: *const std::os::raw::c_char,
+    _line: std::os::raw::c_int,
+    _func: *const std::os::raw::c_char,
+    _err: std::os::raw::c_int,
+    _fmt: *const std::os::raw::c_char,
+    _arg: *mut VaListTag,
+) {
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn set_alsa_local_handler(handler: AlsaLocalErrorHandler) -> AlsaLocalErrorHandler {
+    // SAFETY: on x86_64 Linux, libasound's `snd_local_error_handler_t` takes
+    // `va_list` (`struct __va_list_tag[1]`, passed as `*mut __va_list_tag`).
+    unsafe { snd_lib_error_set_local(handler) }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl AlsaErrorGuard {
+    fn silence() -> Self {
+        Self(set_alsa_local_handler(Some(ignore_alsa_error)))
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl Drop for AlsaErrorGuard {
+    fn drop(&mut self) {
+        set_alsa_local_handler(self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_output_state_pause_volume_mute_and_seek() {
+        let state = OutputState::new(0.0);
+        // 4 stereo frames at 0.25 s/frame
+        state.push_segment(
+            vec![0.5, 0.5, 1.0, 1.0, 0.4, -0.4, 0.2, 0.2],
+            1.0,
+            0.25,
+            1.0,
+            2,
+            0,
+        );
+
+        let mut buf = [9.0_f32; 4];
+        state.fill_output(&mut buf, 2);
+        assert_eq!(buf, [0.0; 4]);
+        assert_eq!(state.media_pos_secs(), 0.0);
+
+        state.set_paused(false);
+        state.set_volume(1.5);
+        state.fill_output(&mut buf, 2);
+        // Frame 0: 0.5 * 1.5 = 0.75 (linear); Frame 1: 1.0 * 1.5 soft-limited < 1.0.
+        assert_eq!(buf[0], 0.75);
+        assert_eq!(buf[1], 0.75);
+        assert!(buf[2] > 0.9 && buf[2] < 1.0);
+        assert!(buf[3] > 0.9 && buf[3] < 1.0);
+        assert!((state.media_pos_secs() - 1.5).abs() < 1e-6);
+
+        state.set_muted(true);
+        state.fill_output(&mut buf, 2);
+        assert_eq!(buf, [0.0; 4]);
+        assert!((state.media_pos_secs() - 2.0).abs() < 1e-6);
+        assert_eq!(state.buffered_frames(), 0);
+
+        // Underrun fills silence without advancing the media clock.
+        let pos_before = state.media_pos_secs();
+        buf = [1.0; 4];
+        state.fill_output(&mut buf, 2);
+        assert_eq!(buf, [0.0; 4]);
+        assert_eq!(state.media_pos_secs(), pos_before);
+
+        // Stale seek generation cannot inject old audio after clear_and_seek.
+        state.clear_and_seek(42.0, 2);
+        state.push_segment(vec![0.5, 0.5], 0.0, 0.25, 1.0, 2, 1);
+        assert_eq!(state.media_pos_secs(), 42.0);
+        assert_eq!(state.buffered_frames(), 0);
+
+        // Sub-frame output slice leaves queued frames intact.
+        state.push_segment(vec![0.3, -0.3], 42.0, 0.25, 1.0, 2, 2);
+        let mut tiny = [1.0_f32; 1];
+        state.fill_output(&mut tiny, 2);
+        assert_eq!(tiny, [0.0]);
+        assert_eq!(state.buffered_frames(), 1);
+    }
+
+    #[test]
+    fn test_null_sink_advances_when_unpaused_and_holds_when_paused() {
+        let state = Arc::new(OutputState::new(0.0));
+        let samples = vec![0.1_f32; NULL_SAMPLE_RATE as usize * NULL_CHANNELS];
+        state.push_segment(
+            samples,
+            0.0,
+            1.0 / NULL_SAMPLE_RATE as f64,
+            1.0,
+            NULL_CHANNELS,
+            0,
+        );
+        let thread_state = Arc::clone(&state);
+        let handle =
+            thread::spawn(move || run_null_sink(thread_state, NULL_SAMPLE_RATE, NULL_CHANNELS));
+
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(state.media_pos_secs(), 0.0);
+
+        state.set_paused(false);
+        thread::sleep(Duration::from_millis(80));
+        let pos = state.media_pos_secs();
+        assert!(pos > 0.04, "expected clock to advance, got {pos}");
+
+        state.set_paused(true);
+        thread::sleep(Duration::from_millis(20));
+        let held = state.media_pos_secs();
+        thread::sleep(Duration::from_millis(40));
+        assert_eq!(state.media_pos_secs(), held);
+
+        state.set_stopped();
+        handle.join().unwrap();
+    }
+}

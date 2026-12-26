@@ -44,10 +44,6 @@ pub enum Control {
     /// Sent by the pipeline when the video can't be placed exactly where the
     /// audio is — seeking a slow network stream can stop short of the target.
     ResyncAudio(f64),
-    /// Command to cycle through available subtitle tracks.
-    CycleSubtitle,
-    /// Command to toggle subtitle visibility on/off.
-    ToggleSubtitle,
     /// Command to adjust playback speed by a relative amount (e.g., +0.1, -0.25).
     AdjustSpeed(f64),
     /// Command to reset playback speed to 1.0x.
@@ -195,16 +191,6 @@ impl MessageBroker {
                             // Audio only: the video is already there.
                             if let Some(tx) = &self.tx_channel_audio {
                                 let _ = tx.send(AudioControl::SeekAbsolute(seconds));
-                            }
-                        }
-                        Ok(BrokerControl::CycleSubtitle) => {
-                            if let Some(tx) = &self.tx_channel_audio {
-                                let _ = tx.send(AudioControl::CycleSubtitle);
-                            }
-                        }
-                        Ok(BrokerControl::ToggleSubtitle) => {
-                            if let Some(tx) = &self.tx_channel_audio {
-                                let _ = tx.send(AudioControl::ToggleSubtitle);
                             }
                         }
                         Ok(BrokerControl::AdjustSpeed(delta)) => {
