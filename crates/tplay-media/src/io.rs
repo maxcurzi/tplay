@@ -48,12 +48,21 @@ fn sleep_unless_stopped(duration: Duration, stop: &StopFn) -> io::Result<()> {
 const GOOGLEVIDEO_CHUNK_BYTES: u64 = 10 * 1024 * 1024;
 /// Chunk size for general seekable HTTP streams.
 const HTTP_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
-/// Backoff delays between transient HTTP read reconnect attempts.
-const RECONNECT_DELAYS: [Duration; 3] = [
+/// How long to wait before each new attempt to go on reading over HTTP: enough for
+/// half a minute without a connection.
+const RECONNECT_DELAYS: [Duration; 7] = [
     Duration::ZERO,
-    Duration::from_millis(if cfg!(test) { 10 } else { 1000 }),
-    Duration::from_millis(if cfg!(test) { 30 } else { 3000 }),
+    retry_after(1),
+    retry_after(2),
+    retry_after(4),
+    retry_after(6),
+    retry_after(8),
+    retry_after(10),
 ];
+
+const fn retry_after(secs: u64) -> Duration {
+    Duration::from_millis(if cfg!(test) { 10 * secs } else { 1000 * secs })
+}
 /// How far ahead a seek reads on in the response it has: closer than a new request.
 const MAX_READ_AHEAD: u64 = 64 * 1024;
 /// Timeout per HTTP request.
@@ -277,7 +286,9 @@ impl HttpRangeReader {
                         return Ok((resp, resp_end));
                     }
                     last_err = Some(io::Error::other(format!("HTTP {status}")));
-                    if status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND {
+                    // Asking again helps only if the server is busy or broken.
+                    let busy = [StatusCode::REQUEST_TIMEOUT, StatusCode::TOO_MANY_REQUESTS];
+                    if status.is_client_error() && !busy.contains(&status) {
                         break;
                     }
                 }

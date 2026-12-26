@@ -21,6 +21,7 @@ use crossbeam_channel::{Receiver, SendTimeoutError, Sender};
 use crossterm::terminal;
 use image::DynamicImage;
 use std::{sync::Arc, thread, time::Duration};
+use tplay_media::duration_from_secs;
 
 /// Represents the playback state of the Runner.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -58,6 +59,10 @@ pub struct Runner {
     runner_options: RunnerOptions,
     playback_clock: Option<Arc<PlaybackClock>>,
     last_synced_frame: i64,
+    /// The picture was far ahead of the sound, and has been taken back.
+    sought_back: bool,
+    /// The last picture has been shown.
+    ended: bool,
     /// Source media dimensions for aspect ratio preservation
     source_dimensions: Option<(u32, u32)>,
     /// Whether the source is a network stream (affects sync behavior)
@@ -166,6 +171,8 @@ impl Runner {
             runner_options,
             playback_clock,
             last_synced_frame: -1,
+            sought_back: false,
+            ended: false,
             source_dimensions,
             is_streaming,
             last_audio_resync: None,
@@ -233,6 +240,12 @@ impl Runner {
                     self.media.skip_frames(frames_to_skip);
                 }
                 let frame = self.get_current_frame();
+                if let Some(error) = frame.is_none().then(|| self.media.take_error()).flatten() {
+                    return Err(error);
+                }
+                if self.state == State::Running {
+                    self.ended = frame.is_none();
+                }
                 if let Some(status) = self
                     .status
                     .as_ref()
@@ -694,6 +707,12 @@ impl Runner {
             return (false, 0);
         }
 
+        // The sound can go on. There is nothing to look for further on.
+        if self.ended && self.media.is_at_end() {
+            thread::sleep(Duration::from_millis(5));
+            return (true, 0);
+        }
+
         let audio_pos = clock.get_position();
         let target_frame = (audio_pos.as_secs_f64() * self.runner_options.fps) as i64;
 
@@ -713,7 +732,8 @@ impl Runner {
         // Video is AHEAD of Audio (frame_diff < 0)
         if frame_diff < 0 {
             let max_lead_frames = (2.0 * self.runner_options.fps) as i64;
-            if frame_diff < -max_lead_frames {
+            // Once: it may be that there is no picture that early.
+            if frame_diff < -max_lead_frames && !std::mem::replace(&mut self.sought_back, true) {
                 self.media.seek_to_seconds(
                     target_frame.max(0) as f64 / self.runner_options.fps,
                     self.runner_options.fps,
@@ -723,6 +743,8 @@ impl Runner {
             // Just wait for audio to catch up, if there is more to come.
             return (self.media.ends_before_next(), 0);
         }
+
+        self.sought_back = false;
 
         // Video is BEHIND Audio (frame_diff > 0)
         if frame_diff == 0 {
@@ -796,7 +818,7 @@ impl Runner {
         };
         let position = match &self.playback_clock {
             Some(clock) => clock.get_position(),
-            None => Duration::from_secs_f64(self.media.position_secs(self.runner_options.fps)),
+            None => duration_from_secs(self.media.position_secs(self.runner_options.fps)),
         };
         status.set_position(position);
         status.set_paused(self.state == State::Paused);
@@ -869,13 +891,6 @@ impl Runner {
         self.last_synced_frame = -1;
     }
 
-    /// Seeks the media forward or backward by the specified number of seconds.
-    /// If the media has ended (no more frames), seeking backwards will reset the video
-    /// to the beginning first, then seek to the appropriate position.
-    ///
-    /// # Arguments
-    ///
-    /// * `seconds` - The number of seconds to seek. Positive seeks forward, negative seeks backward.
     /// Seeks the media to an absolute position in seconds.
     fn seek_media_absolute(&mut self, seconds: f64) {
         self.media.seek_to_seconds(seconds, self.runner_options.fps);
@@ -886,18 +901,14 @@ impl Runner {
         }
     }
 
+    /// Seeks the media forward or backward by the specified number of seconds.
     fn seek_media(&mut self, seconds: f64) {
         let at_end = self.media.is_at_end();
-
-        if at_end && seconds < 0.0 {
-            self.media.reset();
-            self.last_synced_frame = -1;
-        } else {
-            self.media.seek_seconds(seconds, self.runner_options.fps);
-            self.last_synced_frame = -1;
-        }
+        self.media.seek_seconds(seconds, self.runner_options.fps);
+        self.last_synced_frame = -1;
         self.show_seek_target_if_paused();
-        if self.is_streaming {
+        // At the end, the sound has gone on without a picture.
+        if self.is_streaming || at_end {
             self.resync_audio_to_video(Duration::ZERO);
         }
     }

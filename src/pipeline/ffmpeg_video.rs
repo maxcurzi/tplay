@@ -8,7 +8,7 @@ use crate::common::{errors::*, sync::Cancel};
 pub(crate) use crate::pipeline::video_decoder::OpenError;
 use crate::subtitle::{SubtitleEntry, SubtitleStore, parse_ass_dialogue, strip_formatting};
 use image::{DynamicImage, ImageBuffer, Rgb};
-use tplay_media::is_loopback;
+use tplay_media::{duration_from_secs, is_loopback};
 
 use ffmpeg_next as ffmpeg;
 use ffmpeg_next::Dictionary;
@@ -200,8 +200,8 @@ pub(crate) fn decode_subtitle_packet(
         store.push_entry(
             track.track_idx,
             SubtitleEntry {
-                start: Duration::from_secs_f64(start_secs),
-                end: Duration::from_secs_f64(end_secs),
+                start: duration_from_secs(start_secs),
+                end: duration_from_secs(end_secs),
                 text: lines.join(" "),
             },
         );

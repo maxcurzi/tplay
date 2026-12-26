@@ -2,7 +2,8 @@
 //! H.264 (`rusty_h264-decoder`), HEVC (`rust_h265`), VP9 (`rusty_vp9`),
 //! AV1 (`rusty_av1d`), and MJPEG (`image`).
 
-use crate::container::{VideoCodec, VideoTrackInfo};
+use crate::color::{h264_color, usual_matrix, vp9_color};
+use crate::container::{ColorInfo, VideoCodec, VideoTrackInfo};
 use crate::convert::{ChromaLayout, DecodedPicture, PlaneSamples, RawVideoFrame};
 use crate::{ERROR_OPENING_VIDEO, MediaError};
 use rust_h265::{
@@ -47,9 +48,13 @@ pub trait VideoCodecDecoder: Send {
 pub fn create_decoder(info: &VideoTrackInfo) -> Result<Box<dyn VideoCodecDecoder>, MediaError> {
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4));
     match info.codec {
-        VideoCodec::H264 => Ok(Box::new(H264Decoder::new(&info.extra_data)?)),
-        VideoCodec::Hevc => Ok(Box::new(HevcDecoder::new(&info.extra_data, threads)?)),
-        VideoCodec::Vp9 => Ok(Box::new(Vp9CodecDecoder::new())),
+        VideoCodec::H264 => Ok(Box::new(H264Decoder::new(&info.extra_data, info.color)?)),
+        VideoCodec::Hevc => Ok(Box::new(HevcDecoder::new(
+            &info.extra_data,
+            info.color,
+            threads,
+        )?)),
+        VideoCodec::Vp9 => Ok(Box::new(Vp9CodecDecoder::new(info.color))),
         VideoCodec::Av1 => Ok(Box::new(Av1Decoder::new(threads as u32)?)),
         VideoCodec::Mjpeg => Ok(Box::new(MjpegDecoder)),
     }
@@ -129,10 +134,11 @@ struct H264Decoder {
     reorder_depth: usize,
     reorder_buf: Vec<(i32, DecodedPicture)>,
     au_buf: Vec<u8>,
+    color: ColorInfo,
 }
 
 impl H264Decoder {
-    fn new(avcc_extra: &[u8]) -> Result<Self, MediaError> {
+    fn new(avcc_extra: &[u8], color: ColorInfo) -> Result<Self, MediaError> {
         let is_avcc = avcc_extra.len() >= 7 && avcc_extra[0] == 1;
         let (nal_length_size, param_sets_annex_b, profile_idc) = parse_avcc_extra(avcc_extra);
         // Constrained Baseline (66) has no B-frames, so emit immediately.
@@ -140,6 +146,7 @@ impl H264Decoder {
         let inner = H264Samples::for_stream(&param_sets_annex_b)
             .map_err(|error| decode_error("H.264", error))?;
         Ok(Self {
+            color: h264_color(&param_sets_annex_b).or(color),
             inner,
             nal_length_size,
             is_avcc,
@@ -158,9 +165,10 @@ impl H264Decoder {
 
     fn push_decoded(
         &mut self,
-        (poc, picture): (i32, DecodedPicture),
+        (poc, mut picture): (i32, DecodedPicture),
         out: &mut Vec<DecodedPicture>,
     ) {
+        self.color.apply(&mut picture);
         if self.reorder_depth == 0 {
             out.push(picture);
             return;
@@ -253,11 +261,7 @@ fn h264_picture(
         layout: ChromaLayout::Yuv420,
         samples,
         range: YuvRange::Limited,
-        matrix: if height >= 720 {
-            YuvStandardMatrix::Bt709
-        } else {
-            YuvStandardMatrix::Bt601
-        },
+        matrix: usual_matrix(height as u32),
         pts_secs,
     })
 }
@@ -445,10 +449,11 @@ struct HevcDecoder {
     pending_pts: BinaryHeap<MinPts>,
     skipped: SkippedPictures,
     last_pts: Option<f64>,
+    color: ColorInfo,
 }
 
 impl HevcDecoder {
-    fn new(hvcc_extra: &[u8], threads: usize) -> Result<Self, MediaError> {
+    fn new(hvcc_extra: &[u8], color: ColorInfo, threads: usize) -> Result<Self, MediaError> {
         let is_hvcc = hvcc_extra.len() >= 23;
         let (length_size, param_sets) = parse_hvcc_extra(hvcc_extra);
         // The parameter sets name the bit depth and chroma format, among others.
@@ -468,6 +473,7 @@ impl HevcDecoder {
             pending_pts: BinaryHeap::new(),
             skipped: SkippedPictures::default(),
             last_pts: None,
+            color,
         })
     }
 
@@ -487,7 +493,9 @@ impl HevcDecoder {
         while let Some(frame) = self.inner.next_output() {
             let pts = self.pending_pts.pop().map(|p| p.0).or(self.last_pts);
             self.last_pts = pts;
-            out.push(hevc_frame_to_pic(frame, pts));
+            let mut picture = hevc_frame_to_pic(frame, pts);
+            self.color.apply(&mut picture);
+            out.push(picture);
         }
     }
 }
@@ -531,7 +539,9 @@ impl VideoCodecDecoder for HevcDecoder {
         while let Some(frame) = self.inner.flush() {
             let pts = self.pending_pts.pop().map(|p| p.0).or(self.last_pts);
             self.last_pts = pts;
-            out.push(hevc_frame_to_pic(frame, pts));
+            let mut picture = hevc_frame_to_pic(frame, pts);
+            self.color.apply(&mut picture);
+            out.push(picture);
         }
         // From pictures that were decoded on their own threads.
         match self.inner.next_error() {
@@ -619,11 +629,7 @@ fn hevc_frame_to_pic(frame: rust_h265::Frame, pts_secs: Option<f64>) -> DecodedP
         layout,
         samples,
         range: YuvRange::Limited,
-        matrix: if h >= 720 {
-            YuvStandardMatrix::Bt709
-        } else {
-            YuvStandardMatrix::Bt601
-        },
+        matrix: usual_matrix(h),
         pts_secs,
     })
 }
@@ -640,19 +646,25 @@ fn hevc_to_u16(data: HevcPixelData, target_bit_depth: u8) -> Vec<u16> {
 
 struct Vp9CodecDecoder {
     inner: Vp9Decoder,
+    color: ColorInfo,
 }
 
 impl Vp9CodecDecoder {
-    fn new() -> Self {
+    fn new(color: ColorInfo) -> Self {
         Self {
             inner: Vp9Decoder::new(),
+            color,
         }
     }
 
     fn drain(&mut self, out: &mut Vec<DecodedPicture>) -> Result<(), MediaError> {
         loop {
             match self.inner.next_frame() {
-                Ok(frame) => out.push(vp9_frame_to_pic(frame)),
+                Ok(frame) => {
+                    let mut picture = vp9_frame_to_pic(frame);
+                    self.color.apply(&mut picture);
+                    out.push(picture);
+                }
                 Err(Vp9Error::Again | Vp9Error::Eof) => return Ok(()),
                 Err(error) => return Err(decode_error("VP9", error)),
             }
@@ -667,6 +679,9 @@ impl VideoCodecDecoder for Vp9CodecDecoder {
         pts_secs: Option<f64>,
         out: &mut Vec<DecodedPicture>,
     ) -> Result<(), MediaError> {
+        if let Some(color) = vp9_color(data) {
+            self.color = color.or(self.color);
+        }
         let pts_us = pts_secs.map(|s| (s * 1_000_000.0).round() as i64);
         self.inner
             .push(data, pts_us)
@@ -734,11 +749,7 @@ fn vp9_frame_to_pic(frame: Vp9Frame) -> DecodedPicture {
         layout,
         samples,
         range: YuvRange::Limited,
-        matrix: if frame.height >= 720 {
-            YuvStandardMatrix::Bt709
-        } else {
-            YuvStandardMatrix::Bt601
-        },
+        matrix: usual_matrix(frame.height),
         pts_secs,
     })
 }
@@ -845,15 +856,12 @@ fn av1_picture_to_pic(pic: &Av1Picture) -> Option<DecodedPicture> {
     };
     let matrix = match pic.matrix_coefficients() {
         av1_pixel::MatrixCoefficients::BT709 => YuvStandardMatrix::Bt709,
+        av1_pixel::MatrixCoefficients::BT470BG | av1_pixel::MatrixCoefficients::ST170M => {
+            YuvStandardMatrix::Bt601
+        }
         av1_pixel::MatrixCoefficients::BT2020NonConstantLuminance
         | av1_pixel::MatrixCoefficients::BT2020ConstantLuminance => YuvStandardMatrix::Bt2020,
-        _ => {
-            if h >= 720 {
-                YuvStandardMatrix::Bt709
-            } else {
-                YuvStandardMatrix::Bt601
-            }
-        }
+        _ => usual_matrix(h),
     };
     let pts_secs = pic.timestamp().map(|us| us as f64 / 1_000_000.0);
     let y_bytes = pic.plane(PlanarImageComponent::Y);

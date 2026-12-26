@@ -6,8 +6,8 @@
 //! text subtitles (`S_TEXT/UTF8`, `S_TEXT/ASS`, `S_TEXT/SSA`, `S_TEXT/WEBVTT`).
 
 use crate::container::{
-    DemuxPacket, PacketStream, SubtitleFormat, SubtitleTrackInfo, VideoCodec, VideoDemuxer,
-    VideoTrackInfo,
+    ColorInfo, DemuxPacket, PacketStream, SubtitleFormat, SubtitleTrackInfo, VideoCodec,
+    VideoDemuxer, VideoTrackInfo,
 };
 use crate::io::MediaInput;
 use crate::{ERROR_OPENING_VIDEO, MediaError};
@@ -37,6 +37,15 @@ const ID_LANGUAGE_BCP47: u32 = 0x22B5_9D;
 const ID_VIDEO: u32 = 0xE0;
 const ID_PIXEL_WIDTH: u32 = 0xB0;
 const ID_PIXEL_HEIGHT: u32 = 0xBA;
+const ID_COLOUR: u32 = 0x55B0;
+const ID_MATRIX_COEFFICIENTS: u32 = 0x55B1;
+const ID_RANGE: u32 = 0x55B9;
+const ID_CONTENT_ENCODINGS: u32 = 0x6D80;
+const ID_CONTENT_ENCODING: u32 = 0x6240;
+const ID_CONTENT_ENCODING_SCOPE: u32 = 0x5032;
+const ID_CONTENT_COMPRESSION: u32 = 0x5034;
+const ID_CONTENT_COMP_ALGO: u32 = 0x4254;
+const ID_CONTENT_COMP_SETTINGS: u32 = 0x4255;
 const ID_CUES: u32 = 0x1C53_BB6B;
 const ID_CUE_POINT: u32 = 0xBB;
 const ID_CUE_TIME: u32 = 0xB3;
@@ -56,6 +65,7 @@ const TRACK_TYPE_AUDIO: u64 = 2;
 const TRACK_TYPE_SUBTITLE: u64 = 0x11;
 
 const MAX_HEADER_ELEMENT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_SMALL_ELEMENT_BYTES: u64 = 64 * 1024;
 const MAX_BLOCK_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -68,6 +78,10 @@ struct MkvTrack {
     language: Option<String>,
     pixel_width: u32,
     pixel_height: u32,
+    color: ColorInfo,
+    /// Whether its frames are stored as they are, or only without `stripped`.
+    readable: bool,
+    stripped: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -81,7 +95,9 @@ struct CueEntry {
 pub struct MkvProbe {
     pub has_video: bool,
     pub has_audio: bool,
-    pub has_supported_audio: bool,
+    /// For each sound track, by its number, the time in the file that is 0 for the
+    /// viewer: see [`VideoTrackInfo::start_secs`].
+    pub sound_start_secs: HashMap<u32, f64>,
     pub demuxer: Option<MkvDemuxer>,
 }
 
@@ -91,11 +107,15 @@ pub struct MkvDemuxer {
     pos: u64,
     segment_end: Option<u64>,
     first_cluster_pos: u64,
+    /// The time of the first cluster.
+    first_cluster_ticks: Option<u64>,
     timestamp_scale_ns: u64,
     video_default_duration_ns: Option<u64>,
     video_info: VideoTrackInfo,
     subtitle_tracks: Vec<SubtitleTrackInfo>,
     subtitle_map: HashMap<u64, (usize, SubtitleFormat)>,
+    /// What every frame of a track begins with, left out to save space.
+    stripped: HashMap<u64, Vec<u8>>,
     cues: Vec<CueEntry>,
     cluster_end: Option<u64>,
     cluster_ts_ticks: u64,
@@ -277,19 +297,16 @@ impl MkvDemuxer {
         }
 
         let has_audio = tracks.iter().any(|t| t.track_type == TRACK_TYPE_AUDIO);
-        let has_supported_audio = tracks
-            .iter()
-            .any(|t| t.track_type == TRACK_TYPE_AUDIO && is_supported_mkv_audio(&t.codec_id));
-        let video_track = tracks
-            .iter()
-            .find(|t| t.track_type == TRACK_TYPE_VIDEO && map_video_codec(&t.codec_id).is_some());
+        let video_track = tracks.iter().find(|t| {
+            t.track_type == TRACK_TYPE_VIDEO && t.readable && map_video_codec(&t.codec_id).is_some()
+        });
         let has_video = tracks.iter().any(|t| t.track_type == TRACK_TYPE_VIDEO);
 
         let Some(vt) = video_track.cloned() else {
             return Ok(MkvProbe {
                 has_video,
                 has_audio,
-                has_supported_audio,
+                sound_start_secs: HashMap::new(),
                 demuxer: None,
             });
         };
@@ -321,7 +338,7 @@ impl MkvDemuxer {
         let mut subtitle_tracks = Vec::new();
         let mut subtitle_map = HashMap::new();
         for t in &tracks {
-            if t.track_type != TRACK_TYPE_SUBTITLE {
+            if t.track_type != TRACK_TYPE_SUBTITLE || !t.readable {
                 continue;
             }
             let Some(format) = map_subtitle_format(&t.codec_id) else {
@@ -339,11 +356,16 @@ impl MkvDemuxer {
 
         cues.sort_by_key(|c| c.time_ticks);
 
-        let demuxer = MkvDemuxer {
+        let stripped = (tracks.iter())
+            .filter(|t| !t.stripped.is_empty())
+            .map(|t| (t.number, t.stripped.clone()))
+            .collect();
+        let mut demuxer = MkvDemuxer {
             reader,
             pos,
             segment_end,
             first_cluster_pos: first_cluster,
+            first_cluster_ticks: None,
             timestamp_scale_ns,
             video_default_duration_ns: vt.default_duration_ns.filter(|&ns| ns > 0),
             video_info: VideoTrackInfo {
@@ -353,10 +375,13 @@ impl MkvDemuxer {
                 height,
                 fps,
                 duration_secs,
+                start_secs: 0.0,
+                color: vt.color,
                 extra_data: vt.codec_private,
             },
             subtitle_tracks,
             subtitle_map,
+            stripped,
             cues,
             cluster_end,
             cluster_ts_ticks: 0,
@@ -364,10 +389,26 @@ impl MkvDemuxer {
             eof: false,
         };
 
+        // Clusters begin with the time of their first picture or sound, or earlier.
+        // (An error here comes up again, or costs a packet, when it is played.)
+        while demuxer.first_cluster_ticks.is_none() && demuxer.pending.is_empty() {
+            match demuxer.read_element() {
+                Ok(true) => {}
+                Ok(false) | Err(_) => break,
+            }
+        }
+        let start_ticks = demuxer.first_cluster_ticks.unwrap_or(0);
+        let start_secs = demuxer.ticks_to_secs(start_ticks.into());
+        demuxer.video_info.start_secs = start_secs;
+        let sound_start_secs = (tracks.iter())
+            .filter(|t| t.track_type == TRACK_TYPE_AUDIO)
+            .map(|t| (t.number as u32, start_secs))
+            .collect();
+
         Ok(MkvProbe {
             has_video: true,
             has_audio,
-            has_supported_audio,
+            sound_start_secs,
             demuxer: Some(demuxer),
         })
     }
@@ -430,7 +471,10 @@ impl MkvDemuxer {
                 format,
             }
         };
-        for (idx, frame_data) in frames.into_iter().enumerate() {
+        for (idx, mut frame_data) in frames.into_iter().enumerate() {
+            if let Some(start) = self.stripped.get(&track_num) {
+                frame_data.splice(..0, start.iter().copied());
+            }
             self.pending.push_back(DemuxPacket {
                 stream,
                 pts_secs: Some(pts_secs + idx as f64 * step_secs),
@@ -578,6 +622,118 @@ impl MkvDemuxer {
         };
         Ok((track == self.video_info.track_id).then_some(keyframe))
     }
+
+    /// Reads the next element, and queues what is in it. False at the end.
+    fn read_element(&mut self) -> Result<bool, MediaError> {
+        if self.eof {
+            return Ok(false);
+        }
+        if let Some(end) = self.cluster_end {
+            if self.pos >= end {
+                self.cluster_end = None;
+            }
+        }
+        if self.segment_end.is_some_and(|end| self.pos >= end) {
+            self.eof = true;
+            return Ok(false);
+        }
+
+        let Some(hdr) = read_element_header(&mut self.reader, &mut self.pos)? else {
+            self.eof = true;
+            return Ok(false);
+        };
+        match hdr.id {
+            ID_CLUSTER => {
+                self.cluster_end = hdr.size.map(|s| self.pos.saturating_add(s));
+                self.cluster_ts_ticks = 0;
+            }
+            ID_CLUSTER_TIMESTAMP => {
+                if let Some(s) = hdr.size.filter(|&s| s <= 8) {
+                    self.cluster_ts_ticks = read_uint(&mut self.reader, &mut self.pos, s)?;
+                    self.first_cluster_ticks
+                        .get_or_insert(self.cluster_ts_ticks);
+                } else if let Some(s) = hdr.size {
+                    skip_bytes(&mut self.reader, &mut self.pos, s)?;
+                }
+            }
+            ID_SIMPLE_BLOCK => {
+                if let Some(s) = hdr.size.filter(|&s| s <= MAX_BLOCK_BYTES) {
+                    let block = read_exact_vec(&mut self.reader, &mut self.pos, s as usize)?;
+                    let is_key = read_vint_slice(&block)
+                        .and_then(|(_, len)| block.get(len + 2))
+                        .is_some_and(|flags| flags & 0x80 != 0);
+                    self.queue_block(&block, None, is_key);
+                } else if let Some(s) = hdr.size {
+                    skip_bytes(&mut self.reader, &mut self.pos, s)?;
+                }
+            }
+            ID_BLOCK_GROUP => {
+                if let Some(s) = hdr.size.filter(|&s| s <= MAX_BLOCK_BYTES) {
+                    let end = self.pos.saturating_add(s);
+                    let mut block_data: Option<Vec<u8>> = None;
+                    let mut duration: Option<u64> = None;
+                    let mut has_ref = false;
+                    while self.pos < end {
+                        let Some(ch) = read_element_header(&mut self.reader, &mut self.pos)? else {
+                            break;
+                        };
+                        match ch.id {
+                            ID_BLOCK => {
+                                if let Some(bs) = ch.size.filter(|&bs| bs <= MAX_BLOCK_BYTES) {
+                                    block_data = Some(read_exact_vec(
+                                        &mut self.reader,
+                                        &mut self.pos,
+                                        bs as usize,
+                                    )?);
+                                } else if let Some(bs) = ch.size {
+                                    skip_bytes(&mut self.reader, &mut self.pos, bs)?;
+                                }
+                            }
+                            ID_BLOCK_DURATION => {
+                                if let Some(ds) = ch.size.filter(|&ds| ds <= 8) {
+                                    duration =
+                                        Some(read_uint(&mut self.reader, &mut self.pos, ds)?);
+                                } else if let Some(ds) = ch.size {
+                                    skip_bytes(&mut self.reader, &mut self.pos, ds)?;
+                                }
+                            }
+                            ID_REFERENCE_BLOCK => {
+                                has_ref = true;
+                                if let Some(rs) = ch.size {
+                                    skip_bytes(&mut self.reader, &mut self.pos, rs)?;
+                                }
+                            }
+                            _ => {
+                                if let Some(os) = ch.size {
+                                    skip_bytes(&mut self.reader, &mut self.pos, os)?;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if self.pos < end {
+                        let rem = end - self.pos;
+                        skip_bytes(&mut self.reader, &mut self.pos, rem)?;
+                    }
+                    if let Some(block) = block_data {
+                        self.queue_block(&block, duration, !has_ref);
+                    }
+                } else if let Some(s) = hdr.size {
+                    skip_bytes(&mut self.reader, &mut self.pos, s)?;
+                }
+            }
+            _ => {
+                if let Some(s) = hdr.size {
+                    skip_bytes(&mut self.reader, &mut self.pos, s)?;
+                } else {
+                    self.eof = true;
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
 }
 
 impl VideoDemuxer for MkvDemuxer {
@@ -594,111 +750,8 @@ impl VideoDemuxer for MkvDemuxer {
             if let Some(pkt) = self.pending.pop_front() {
                 return Ok(Some(pkt));
             }
-            if self.eof {
+            if !self.read_element()? {
                 return Ok(None);
-            }
-            if let Some(end) = self.cluster_end {
-                if self.pos >= end {
-                    self.cluster_end = None;
-                }
-            }
-            if self.segment_end.is_some_and(|end| self.pos >= end) {
-                self.eof = true;
-                return Ok(None);
-            }
-
-            let Some(hdr) = read_element_header(&mut self.reader, &mut self.pos)? else {
-                self.eof = true;
-                return Ok(None);
-            };
-            match hdr.id {
-                ID_CLUSTER => {
-                    self.cluster_end = hdr.size.map(|s| self.pos.saturating_add(s));
-                    self.cluster_ts_ticks = 0;
-                }
-                ID_CLUSTER_TIMESTAMP => {
-                    if let Some(s) = hdr.size.filter(|&s| s <= 8) {
-                        self.cluster_ts_ticks = read_uint(&mut self.reader, &mut self.pos, s)?;
-                    } else if let Some(s) = hdr.size {
-                        skip_bytes(&mut self.reader, &mut self.pos, s)?;
-                    }
-                }
-                ID_SIMPLE_BLOCK => {
-                    if let Some(s) = hdr.size.filter(|&s| s <= MAX_BLOCK_BYTES) {
-                        let block = read_exact_vec(&mut self.reader, &mut self.pos, s as usize)?;
-                        let is_key = read_vint_slice(&block)
-                            .and_then(|(_, len)| block.get(len + 2))
-                            .is_some_and(|flags| flags & 0x80 != 0);
-                        self.queue_block(&block, None, is_key);
-                    } else if let Some(s) = hdr.size {
-                        skip_bytes(&mut self.reader, &mut self.pos, s)?;
-                    }
-                }
-                ID_BLOCK_GROUP => {
-                    if let Some(s) = hdr.size.filter(|&s| s <= MAX_BLOCK_BYTES) {
-                        let end = self.pos.saturating_add(s);
-                        let mut block_data: Option<Vec<u8>> = None;
-                        let mut duration: Option<u64> = None;
-                        let mut has_ref = false;
-                        while self.pos < end {
-                            let Some(ch) = read_element_header(&mut self.reader, &mut self.pos)?
-                            else {
-                                break;
-                            };
-                            match ch.id {
-                                ID_BLOCK => {
-                                    if let Some(bs) = ch.size.filter(|&bs| bs <= MAX_BLOCK_BYTES) {
-                                        block_data = Some(read_exact_vec(
-                                            &mut self.reader,
-                                            &mut self.pos,
-                                            bs as usize,
-                                        )?);
-                                    } else if let Some(bs) = ch.size {
-                                        skip_bytes(&mut self.reader, &mut self.pos, bs)?;
-                                    }
-                                }
-                                ID_BLOCK_DURATION => {
-                                    if let Some(ds) = ch.size.filter(|&ds| ds <= 8) {
-                                        duration =
-                                            Some(read_uint(&mut self.reader, &mut self.pos, ds)?);
-                                    } else if let Some(ds) = ch.size {
-                                        skip_bytes(&mut self.reader, &mut self.pos, ds)?;
-                                    }
-                                }
-                                ID_REFERENCE_BLOCK => {
-                                    has_ref = true;
-                                    if let Some(rs) = ch.size {
-                                        skip_bytes(&mut self.reader, &mut self.pos, rs)?;
-                                    }
-                                }
-                                _ => {
-                                    if let Some(os) = ch.size {
-                                        skip_bytes(&mut self.reader, &mut self.pos, os)?;
-                                    } else {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if self.pos < end {
-                            let rem = end - self.pos;
-                            skip_bytes(&mut self.reader, &mut self.pos, rem)?;
-                        }
-                        if let Some(block) = block_data {
-                            self.queue_block(&block, duration, !has_ref);
-                        }
-                    } else if let Some(s) = hdr.size {
-                        skip_bytes(&mut self.reader, &mut self.pos, s)?;
-                    }
-                }
-                _ => {
-                    if let Some(s) = hdr.size {
-                        skip_bytes(&mut self.reader, &mut self.pos, s)?;
-                    } else {
-                        self.eof = true;
-                        return Ok(None);
-                    }
-                }
             }
         }
     }
@@ -732,7 +785,7 @@ impl VideoDemuxer for MkvDemuxer {
 
 fn map_video_codec(codec_id: &str) -> Option<VideoCodec> {
     match codec_id {
-        "V_MPEG4/ISO/AVC" | "V_MPEG4/ISO/AP" => Some(VideoCodec::H264),
+        "V_MPEG4/ISO/AVC" => Some(VideoCodec::H264),
         "V_MPEGH/ISO/HEVC" => Some(VideoCodec::Hevc),
         "V_VP9" => Some(VideoCodec::Vp9),
         "V_AV1" => Some(VideoCodec::Av1),
@@ -747,16 +800,6 @@ fn map_subtitle_format(codec_id: &str) -> Option<SubtitleFormat> {
         "S_TEXT/ASS" | "S_TEXT/SSA" => Some(SubtitleFormat::MkvAss),
         _ => None,
     }
-}
-
-fn is_supported_mkv_audio(codec_id: &str) -> bool {
-    codec_id == "A_AAC"
-        || codec_id.starts_with("A_AAC/")
-        || matches!(
-            codec_id,
-            "A_MPEG/L1" | "A_MPEG/L2" | "A_MPEG/L3" | "A_FLAC" | "A_VORBIS" | "A_OPUS" | "A_ALAC"
-        )
-        || codec_id.starts_with("A_PCM/")
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1113,6 +1156,66 @@ fn parse_info<R: Read + Seek>(
     Ok((scale, duration))
 }
 
+/// The elements in the data of an element.
+fn elements(mut data: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
+    std::iter::from_fn(move || {
+        let header = read_element_header(&mut data, &mut 0).ok()??;
+        let (element, rest) = data.split_at_checked(usize::try_from(header.size?).ok()?)?;
+        data = rest;
+        Some((header.id, element))
+    })
+}
+
+fn uint(data: &[u8]) -> u64 {
+    data.iter().fold(0, |n, byte| (n << 8) | u64::from(*byte))
+}
+
+/// What the frames of a track with these encodings begin with, if leaving that out
+/// is all that has been done to them.
+fn parse_stripped_start(encodings: &[u8]) -> Option<Vec<u8>> {
+    const HEADER_STRIPPING: u64 = 3;
+    let mut stripped = Vec::new();
+    for (i, (_, encoding)) in elements(encodings)
+        .filter(|(id, _)| *id == ID_CONTENT_ENCODING)
+        .enumerate()
+    {
+        let mut algorithm = 0;
+        for (id, data) in elements(encoding) {
+            match id {
+                // Of the frames alone, not of the codec's private data.
+                ID_CONTENT_ENCODING_SCOPE if uint(data) != 1 => return None,
+                ID_CONTENT_COMPRESSION => {
+                    for (id, data) in elements(data) {
+                        match id {
+                            ID_CONTENT_COMP_ALGO => algorithm = uint(data),
+                            ID_CONTENT_COMP_SETTINGS => stripped = data.to_vec(),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if i > 0 || algorithm != HEADER_STRIPPING {
+            return None;
+        }
+    }
+    Some(stripped)
+}
+
+fn parse_colour(colour: &[u8]) -> ColorInfo {
+    let mut color = ColorInfo::default();
+    for (id, data) in elements(colour) {
+        match (id, uint(data)) {
+            (ID_MATRIX_COEFFICIENTS, matrix) => color.matrix = u16::try_from(matrix).ok(),
+            (ID_RANGE, 1) => color.full_range = Some(false),
+            (ID_RANGE, 2) => color.full_range = Some(true),
+            _ => {}
+        }
+    }
+    color
+}
+
 fn parse_tracks<R: Read + Seek>(
     r: &mut R,
     pos: &mut u64,
@@ -1135,6 +1238,9 @@ fn parse_tracks<R: Read + Seek>(
                 language: None,
                 pixel_width: 0,
                 pixel_height: 0,
+                color: ColorInfo::default(),
+                readable: true,
+                stripped: Vec::new(),
             };
             while *pos < sub_end {
                 let Some(ch) = read_element_header(r, pos)? else {
@@ -1186,6 +1292,19 @@ fn parse_tracks<R: Read + Seek>(
                             skip_bytes(r, pos, cs)?;
                         }
                     }
+                    ID_CONTENT_ENCODINGS => {
+                        let Some(cs) = ch.size else { break };
+                        if cs <= MAX_SMALL_ELEMENT_BYTES {
+                            let encodings = read_exact_vec(r, pos, cs as usize)?;
+                            t.stripped = parse_stripped_start(&encodings).unwrap_or_else(|| {
+                                t.readable = false;
+                                Vec::new()
+                            });
+                        } else {
+                            t.readable = false;
+                            skip_bytes(r, pos, cs)?;
+                        }
+                    }
                     ID_VIDEO => {
                         if let Some(cs) = ch.size {
                             let vid_end = pos.saturating_add(cs);
@@ -1197,6 +1316,15 @@ fn parse_tracks<R: Read + Seek>(
                                     ID_PIXEL_WIDTH => {
                                         if let Some(vs) = vh.size.filter(|&vs| vs <= 8) {
                                             t.pixel_width = read_uint(r, pos, vs)? as u32;
+                                        } else if let Some(vs) = vh.size {
+                                            skip_bytes(r, pos, vs)?;
+                                        }
+                                    }
+                                    ID_COLOUR => {
+                                        let small = |vs: &u64| *vs <= MAX_SMALL_ELEMENT_BYTES;
+                                        if let Some(vs) = vh.size.filter(small) {
+                                            let colour = read_exact_vec(r, pos, vs as usize)?;
+                                            t.color = parse_colour(&colour);
                                         } else if let Some(vs) = vh.size {
                                             skip_bytes(r, pos, vs)?;
                                         }
@@ -1409,6 +1537,33 @@ pub(crate) mod tests {
 
     fn never() -> crate::StopFn {
         std::sync::Arc::new(|| false)
+    }
+
+    #[test]
+    fn test_stripped_frames_and_other_encodings() {
+        // ContentEncoding > ContentCompression > algorithm, settings.
+        let encoding = |algorithm, start: &[u8]| {
+            let mut compression = vec![0x42, 0x54, 0x81, algorithm, 0x42, 0x55];
+            compression.push(0x80 | start.len() as u8);
+            compression.extend(start);
+            let mut out = vec![0x62, 0x40, 0x80 | (compression.len() + 3) as u8, 0x50, 0x34];
+            out.push(0x80 | compression.len() as u8);
+            out.extend(compression);
+            out
+        };
+        let start = encoding(3, &[1, 2]);
+        assert_eq!(parse_stripped_start(&start), Some(vec![1, 2]));
+        assert_eq!(parse_stripped_start(&encoding(0, &[])), None);
+        // Twice, or a damaged one.
+        assert_eq!(parse_stripped_start(&[&start[..], &start].concat()), None);
+        assert_eq!(parse_stripped_start(&[0x62, 0x40, 0x80]), None);
+        assert_eq!(
+            parse_colour(&[0x55, 0xB1, 0x81, 9, 0x55, 0xB9, 0x81, 2]),
+            ColorInfo {
+                full_range: Some(true),
+                matrix: Some(9)
+            }
+        );
     }
 
     #[test]

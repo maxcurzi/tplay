@@ -51,6 +51,14 @@ pub enum SubtitleFormat {
     MovText,
 }
 
+/// How to turn the samples of a video into colors, as far as it is known.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ColorInfo {
+    pub full_range: Option<bool>,
+    /// The matrix coefficients, by their number in ITU-T H.273.
+    pub matrix: Option<u16>,
+}
+
 /// Metadata for the selected video stream in a container.
 #[derive(Debug, Clone)]
 pub struct VideoTrackInfo {
@@ -61,6 +69,10 @@ pub struct VideoTrackInfo {
     /// Pictures per second, or 0 if the container doesn't say.
     pub fps: f64,
     pub duration_secs: Option<f64>,
+    /// When the first picture or sound starts, by the times in the file: 0 seconds
+    /// for the viewer.
+    pub start_secs: f64,
+    pub color: ColorInfo,
     /// Container codec private data (`avcC`, `hvcC`, `vpcC`, `av1C`, etc.).
     pub extra_data: Vec<u8>,
 }

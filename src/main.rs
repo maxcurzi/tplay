@@ -210,8 +210,10 @@ struct Controls {
     mode: u32,
     /// The mode to go back to from real pixels.
     text_mode: u32,
-    /// Say that there are no real pixels.
-    notice_due: bool,
+    /// What to tell the viewer next.
+    notice_due: Option<String>,
+    /// The player's own notice has been shown.
+    told: bool,
     /// The notice is on the screen until then.
     notice_until: Option<Instant>,
 }
@@ -229,7 +231,8 @@ impl Controls {
             gray,
             mode: text_mode,
             text_mode,
-            notice_due: false,
+            notice_due: None,
+            told: false,
             notice_until: None,
         };
         if wanted == modes::PIXELS {
@@ -245,19 +248,25 @@ impl Controls {
         } else if tplay::pixels_supported() {
             self.mode = modes::PIXELS;
         } else {
-            self.notice_due = true;
+            self.notice_due = Some(NO_PIXELS.to_string());
         }
     }
 
     /// Shows the notice on the first line, and takes it away when its time is up.
     fn update_notice(&mut self, player: &Player) -> Result<(), MyError> {
-        if std::mem::take(&mut self.notice_due) {
+        if !self.told
+            && let Some(notice) = player.status().notice
+        {
+            self.told = true;
+            self.notice_due = Some(format!(" {notice} "));
+        }
+        if let Some(notice) = self.notice_due.take() {
             let (width, _) = terminal::size()?;
-            let text: String = NO_PIXELS.chars().take(width as usize).collect();
+            let text: String = notice.chars().take(width as usize).collect();
             player.set_overlays(&[Rect {
                 x: 0,
                 y: 0,
-                width: text.len() as u16,
+                width: text.chars().count() as u16,
                 height: 1,
             }]);
             let _lock = player.output_lock();

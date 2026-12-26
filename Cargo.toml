@@ -75,7 +75,8 @@ required-features = ["cli"]
 
 [package.metadata.deb]
 maintainer = "Max Curzi <massimiliano.curzi@gmail.com>"
-depends = "libasound2"
+# The C library, OpenSSL and ALSA, by the names they have where it is built.
+depends = "$auto"
 
 [features]
 # `cli` builds the `tplay` command; a program using the library can leave

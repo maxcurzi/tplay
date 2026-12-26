@@ -65,7 +65,7 @@ View images, videos (files or YouTube links), webcam, etc directly in the termin
 # Features
 This crate is still in early development, but it already has a lot of features. Here's a list of what it can or can't do:
 - [x] Converts and shows any media to ASCII art in the terminal
-- [x] Supports images/gifs/videos/webcam, music, **YouTube** links, and **streaming protocols** (RTSP, RTMP, SRT, UDP, TCP, RTP, MMS, HLS)
+- [x] Supports images/gifs/videos/webcam, music, **YouTube** links, and **streaming protocols** (RTSP, RTMP, SRT, UDP, TCP, RTP, MMS, HLS; these need [`--features ffmpeg`](#feature-flags))
 - [x] Any resolution, aspect ratio, and framerate
 - [x] Use any character set as supported by your terminal
 - [x] Color blocks with up to six pixels per character ([picture modes](#picture-modes))
@@ -307,6 +307,7 @@ tplay https://www.youtube.com/watch?v=FtutLA63Cp8 --char-map "🌑🌒🌓🌔�
 # Example: webcam on Linux (YMMV on other OSes)
 tplay /dev/video0
 
+# The streams below need a tplay built with --features ffmpeg.
 # Example: RTSP stream (e.g. IP camera)
 tplay rtsp://192.168.1.100:554/live
 

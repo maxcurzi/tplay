@@ -29,18 +29,18 @@ const IOC_DIRSHIFT: u32 = IOC_SIZESHIFT + IOC_SIZEBITS;
 const IOC_WRITE: u32 = 1;
 const IOC_READ: u32 = 2;
 
-const fn ioc(dir: u32, ty: u8, nr: u8, size: usize) -> libc::c_ulong {
+const fn ioc(dir: u32, ty: u8, nr: u8, size: usize) -> libc::Ioctl {
     ((dir << IOC_DIRSHIFT)
         | ((ty as u32) << IOC_TYPESHIFT)
         | ((nr as u32) << IOC_NRSHIFT)
-        | ((size as u32) << IOC_SIZESHIFT)) as libc::c_ulong
+        | ((size as u32) << IOC_SIZESHIFT)) as libc::Ioctl
 }
 
-const fn iow<T>(ty: u8, nr: u8) -> libc::c_ulong {
+const fn iow<T>(ty: u8, nr: u8) -> libc::Ioctl {
     ioc(IOC_WRITE, ty, nr, std::mem::size_of::<T>())
 }
 
-const fn iowr<T>(ty: u8, nr: u8) -> libc::c_ulong {
+const fn iowr<T>(ty: u8, nr: u8) -> libc::Ioctl {
     ioc(IOC_READ | IOC_WRITE, ty, nr, std::mem::size_of::<T>())
 }
 
@@ -129,13 +129,13 @@ struct V4l2Buffer {
     request_fd: i32,
 }
 
-const VIDIOC_S_FMT: libc::c_ulong = iowr::<V4l2Format>(b'V', 5);
-const VIDIOC_REQBUFS: libc::c_ulong = iowr::<V4l2RequestBuffers>(b'V', 8);
-const VIDIOC_QUERYBUF: libc::c_ulong = iowr::<V4l2Buffer>(b'V', 9);
-const VIDIOC_QBUF: libc::c_ulong = iowr::<V4l2Buffer>(b'V', 15);
-const VIDIOC_DQBUF: libc::c_ulong = iowr::<V4l2Buffer>(b'V', 17);
-const VIDIOC_STREAMON: libc::c_ulong = iow::<i32>(b'V', 18);
-const VIDIOC_STREAMOFF: libc::c_ulong = iow::<i32>(b'V', 19);
+const VIDIOC_S_FMT: libc::Ioctl = iowr::<V4l2Format>(b'V', 5);
+const VIDIOC_REQBUFS: libc::Ioctl = iowr::<V4l2RequestBuffers>(b'V', 8);
+const VIDIOC_QUERYBUF: libc::Ioctl = iowr::<V4l2Buffer>(b'V', 9);
+const VIDIOC_QBUF: libc::Ioctl = iowr::<V4l2Buffer>(b'V', 15);
+const VIDIOC_DQBUF: libc::Ioctl = iowr::<V4l2Buffer>(b'V', 17);
+const VIDIOC_STREAMON: libc::Ioctl = iow::<i32>(b'V', 18);
+const VIDIOC_STREAMOFF: libc::Ioctl = iow::<i32>(b'V', 19);
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 const _: () = {
@@ -471,7 +471,10 @@ mod tests {
         let mut ends = [0; 2];
         // SAFETY: `ends` has room for both ends. A pipe in which nothing is written
         // stands in for a camera; `capture` closes the end it reads.
-        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+        assert_eq!(
+            unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
         let mut capture = V4l2Capture {
             fd: ends[0],
             buffers: Vec::new(),

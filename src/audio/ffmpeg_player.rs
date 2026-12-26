@@ -303,7 +303,7 @@ impl AudioPlayerControls for FfmpegAudioPlayer {
     }
 
     fn get_position(&self) -> Duration {
-        Duration::from_secs_f64(self.state.media_pos_secs().max(0.0))
+        tplay_media::duration_from_secs(self.state.media_pos_secs())
     }
 
     fn get_active_speed(&self) -> f64 {
@@ -428,7 +428,13 @@ impl DecodeWorker {
         while let Ok(cmd) = self.cmd_rx.try_recv() {
             match cmd {
                 DecodeCmd::Seek(target, seek_id) => pending_seek = Some((target, seek_id)),
-                DecodeCmd::SetSpeed(speed) => self.stretcher.set_speed(speed),
+                DecodeCmd::SetSpeed(speed) => {
+                    self.stretcher.set_speed(speed);
+                    if self.eof {
+                        let (speed, rate) = (self.stretcher.speed(), self.out_rate);
+                        self.state.go_on_after_end(speed, rate, self.seen_gen);
+                    }
+                }
                 DecodeCmd::Stop => return false,
             }
         }
@@ -803,7 +809,8 @@ impl DecodeWorker {
         }
 
         if !self.is_seek_stale() {
-            self.state.set_eof(true, self.seen_gen);
+            let (speed, rate) = (self.stretcher.speed(), self.out_rate);
+            self.state.go_on_after_end(speed, rate, self.seen_gen);
             self.eof = true;
         }
     }

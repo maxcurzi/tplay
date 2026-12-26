@@ -20,9 +20,12 @@ const MAX_FAILED_AT_START: usize = 300;
 /// How many pictures to look at for the frame rate if the container doesn't say it.
 const FRAME_RATE_PICTURES: usize = 24;
 const DEFAULT_FPS: f64 = 30.0;
+/// Frame rates that a video can have: others come from damaged files.
+pub const FRAME_RATES: std::ops::RangeInclusive<f64> = 0.01..=1000.0;
 
-/// A compressed picture and when to show it, in seconds.
-type VideoPacket = (Vec<u8>, Option<f64>);
+/// How many pictures to leave out after a jump: some videos have no keyframes, or
+/// don't mark them.
+const MAX_LEFT_OUT: usize = 1000;
 
 /// Pure-Rust video decoder supporting MKV/WebM and MP4/fMP4 containers.
 pub struct PureVideoDecoder {
@@ -44,11 +47,13 @@ pub struct PureVideoDecoder {
     eof: bool,
     draining: bool,
     is_streaming: bool,
-    /// Time of the first picture in the file: 0 seconds for the viewer. Known once
-    /// that picture is decoded.
-    origin_secs: Option<f64>,
-    /// Subtitles that came before the origin was known.
-    early_subtitles: Vec<DemuxPacket>,
+    /// The time in the file that is 0 seconds for the viewer.
+    start_secs: f64,
+    /// After a jump, pictures that build on earlier ones can't be decoded: how many
+    /// more to leave out while looking for one that doesn't.
+    look_for_keyframe: usize,
+    /// Why there is no more to read, if it isn't the end.
+    error: Option<MediaError>,
 }
 
 impl PureVideoDecoder {
@@ -82,10 +87,11 @@ impl PureVideoDecoder {
             eof: false,
             draining: false,
             is_streaming,
-            origin_secs: None,
-            early_subtitles: Vec::new(),
+            start_secs: info.start_secs,
+            look_for_keyframe: 0,
+            error: None,
         };
-        if !(decoder.fps.is_finite() && decoder.fps > 0.0) {
+        if !FRAME_RATES.contains(&decoder.fps) {
             decoder.fps = decoder.measure_fps().unwrap_or(DEFAULT_FPS);
         }
         decoder.decode_first_picture()?;
@@ -133,33 +139,22 @@ impl PureVideoDecoder {
                 MediaError::Decode("there is no picture in this video".into())
             }));
         }
-        if self.origin_secs.is_none() {
-            let first = self.ready.iter().find_map(|pic| pic.pts_secs());
-            self.origin_secs = Some(first.unwrap_or(0.0));
-            for packet in std::mem::take(&mut self.early_subtitles) {
-                self.pass_on_subtitle(packet);
-            }
-        }
         Ok(())
     }
 
-    /// Hands a subtitle packet to the sink, or keeps it until its time can be told.
-    fn pass_on_subtitle(&mut self, packet: DemuxPacket) {
-        let PacketStream::Subtitle {
-            store_track_idx,
-            format,
-        } = packet.stream
+    /// Hands a subtitle packet to the sink.
+    fn pass_on_subtitle(&self, packet: &DemuxPacket) {
+        let (
+            Some(sink),
+            PacketStream::Subtitle {
+                store_track_idx,
+                format,
+            },
+        ) = (&self.subtitles, packet.stream)
         else {
             return;
         };
-        let Some(sink) = &self.subtitles else {
-            return;
-        };
-        let Some(origin) = self.origin_secs else {
-            self.early_subtitles.push(packet);
-            return;
-        };
-        let start = packet.pts_secs.map(|secs| secs - origin);
+        let start = packet.pts_secs.map(|secs| secs - self.start_secs);
         sink.push_packet(
             store_track_idx,
             format,
@@ -167,10 +162,6 @@ impl PureVideoDecoder {
             start.unwrap_or(self.current_secs),
             packet.duration_secs,
         );
-    }
-
-    fn origin(&self) -> f64 {
-        self.origin_secs.unwrap_or(0.0)
     }
 
     pub fn fps(&self) -> f64 {
@@ -236,15 +227,41 @@ impl PureVideoDecoder {
     fn decode_more(&mut self) -> Result<(), MediaError> {
         let mut out = Vec::new();
         let result = match self.next_video_packet() {
-            Ok(Some((data, pts_secs))) => self.codec.decode_packet(&data, pts_secs, &mut out),
+            Ok(Some(packet)) => self.decode_packet(&packet, &mut out),
             end => {
                 self.draining = true;
+                self.error = match &end {
+                    Err(error @ MediaError::Read(_)) => Some(error.clone()),
+                    // Damaged or cut off: what there is has been played.
+                    _ => None,
+                };
                 let flushed = self.codec.flush(&mut out);
                 end.and(flushed)
             }
         };
         self.ready.extend(out);
         result
+    }
+
+    fn decode_packet(
+        &mut self,
+        packet: &DemuxPacket,
+        out: &mut Vec<DecodedPicture>,
+    ) -> Result<(), MediaError> {
+        let result = (self.codec).decode_packet(&packet.data, packet.pts_secs, out);
+        if result.is_ok() || !packet.is_keyframe {
+            return result;
+        }
+        // A keyframe needs nothing before it: what is left of a damaged picture must
+        // be in its way.
+        let _ = self.codec.flush(out);
+        self.codec.reset();
+        (self.codec).decode_packet(&packet.data, packet.pts_secs, out)
+    }
+
+    /// Why there are no more pictures, if it isn't the end.
+    pub fn take_error(&mut self) -> Option<MediaError> {
+        self.eof.then(|| self.error.take()).flatten()
     }
 
     fn pop_ready(&mut self) -> Option<DecodedPicture> {
@@ -254,7 +271,7 @@ impl PureVideoDecoder {
             self.dimensions = (w, h);
         }
         if let Some(secs) = pic.pts_secs() {
-            self.current_secs = (secs - self.origin()).max(0.0);
+            self.current_secs = (secs - self.start_secs).max(0.0);
             self.current_frame = (self.current_secs * self.fps).round() as i64;
         } else {
             self.current_frame += 1;
@@ -263,12 +280,17 @@ impl PureVideoDecoder {
         Some(pic)
     }
 
-    fn next_video_packet(&mut self) -> Result<Option<VideoPacket>, MediaError> {
+    fn next_video_packet(&mut self) -> Result<Option<DemuxPacket>, MediaError> {
         while let Some(pkt) = self.next_packet()? {
             if pkt.stream == PacketStream::Video {
-                return Ok(Some((pkt.data, pkt.pts_secs)));
+                if self.look_for_keyframe > 0 && !pkt.is_keyframe {
+                    self.look_for_keyframe -= 1;
+                    continue;
+                }
+                self.look_for_keyframe = 0;
+                return Ok(Some(pkt));
             }
-            self.pass_on_subtitle(pkt);
+            self.pass_on_subtitle(&pkt);
         }
         Ok(None)
     }
@@ -297,6 +319,8 @@ impl PureVideoDecoder {
         self.current_frame = 0;
         self.current_secs = 0.0;
         self.draining = false;
+        self.error = None;
+        self.look_for_keyframe = 0;
         self.eof = self.decode_first_picture().is_err();
         !self.eof
     }
@@ -315,7 +339,7 @@ impl PureVideoDecoder {
     }
 
     fn seek_to_seconds(&mut self, target_secs: f64) -> bool {
-        let abs_secs = target_secs + self.origin();
+        let abs_secs = target_secs + self.start_secs;
         let ok = self.demuxer.seek_keyframe(abs_secs).unwrap_or(false);
         if ok {
             self.peeked.clear();
@@ -324,6 +348,8 @@ impl PureVideoDecoder {
             self.last_decoded = None;
             self.eof = false;
             self.draining = false;
+            self.error = None;
+            self.look_for_keyframe = MAX_LEFT_OUT;
             let budget = self.is_streaming.then_some(STREAM_SEEK_BUDGET);
             self.decode_forward_to(abs_secs, budget);
         }
@@ -361,7 +387,7 @@ impl PureVideoDecoder {
             while let Some(pic) = self.ready.front() {
                 let pts = pic.pts_secs().unwrap_or(0.0);
                 span = Some((span.map_or(pts, |(f, _)| f), pts));
-                self.current_secs = (pts - self.origin()).max(0.0);
+                self.current_secs = (pts - self.start_secs).max(0.0);
                 self.current_frame = (self.current_secs * self.fps).round() as i64;
                 if pts >= target_abs_secs {
                     // Leave the target frame at the front so the next `next_frame()` shows it.
@@ -393,7 +419,7 @@ fn gaps(mut times: Vec<f64>) -> Vec<f64> {
 
 fn average_fps(durations: &[f64]) -> Option<f64> {
     let fps = durations.len() as f64 / durations.iter().sum::<f64>();
-    (0.01..=1000.0).contains(&fps).then_some(fps)
+    FRAME_RATES.contains(&fps).then_some(fps)
 }
 
 fn worth_decoding_on(
@@ -416,24 +442,39 @@ mod tests {
     use super::*;
     use crate::{MediaInput, MkvDemuxer, Mp4Demuxer};
 
-    /// Opens what FFmpeg makes of a test picture with these options.
-    fn open(suffix: &str, source: &str, options: &[&str]) -> Result<PureVideoDecoder, MediaError> {
+    /// What FFmpeg makes of a test picture with these options.
+    fn make(suffix: &str, source: &str, options: &[&str]) -> tempfile::NamedTempFile {
         let file = tempfile::Builder::new().suffix(suffix).tempfile().unwrap();
-        let path = file.path().to_str().unwrap();
         let status = std::process::Command::new("ffmpeg")
             .args(["-v", "error", "-y", "-f", "lavfi", "-i", source])
             .args(options)
-            .arg(path)
+            .arg(file.path())
             .status()
             .expect("failed to run ffmpeg");
         assert!(status.success(), "ffmpeg failed to make a test video");
+        file
+    }
+
+    /// Opens it, also with the start of the first sound track.
+    fn open_file(path: &str) -> Result<(PureVideoDecoder, Arc<Cues>, Option<f64>), MediaError> {
         let (input, _) = MediaInput::open_path(path, Arc::new(|| false)).unwrap();
-        let demuxer: Box<dyn VideoDemuxer> = if suffix == ".mkv" {
-            Box::new(MkvDemuxer::probe(input)?.demuxer.unwrap())
+        let demuxer: Box<dyn VideoDemuxer>;
+        let sound;
+        if path.ends_with(".mkv") {
+            let probe = MkvDemuxer::probe(input)?;
+            (demuxer, sound) = (Box::new(probe.demuxer.unwrap()), probe.sound_start_secs);
         } else {
-            Box::new(Mp4Demuxer::probe(input)?.demuxer.unwrap())
-        };
-        PureVideoDecoder::new(demuxer, false, Some(Arc::new(Cues::default())))
+            let probe = Mp4Demuxer::probe(input)?;
+            (demuxer, sound) = (Box::new(probe.demuxer.unwrap()), probe.sound_start_secs);
+        }
+        let cues = Arc::new(Cues::default());
+        let decoder = PureVideoDecoder::new(demuxer, false, Some(cues.clone()))?;
+        Ok((decoder, cues, sound.values().next().copied()))
+    }
+
+    fn open(suffix: &str, source: &str, options: &[&str]) -> Result<PureVideoDecoder, MediaError> {
+        let file = make(suffix, source, options);
+        open_file(file.path().to_str().unwrap()).map(|(decoder, ..)| decoder)
     }
 
     /// Notes when subtitles start.
@@ -466,11 +507,8 @@ mod tests {
             &["-i", srt.path().to_str().unwrap()][..],
             &["-c:v", "libx264", "-g", "10", "-output_ts_offset", "5"],
         ];
-        let mut decoder = open(".mkv", "testsrc2=s=64x64:r=10:d=3", &options.concat()).unwrap();
-        // Open it again with a sink to look into.
-        let cues = Arc::new(Cues::default());
-        assert!(decoder.demuxer.reset().is_ok());
-        let decoder = PureVideoDecoder::new(decoder.demuxer, false, Some(cues.clone())).unwrap();
+        let file = make(".mkv", "testsrc2=s=64x64:r=10:d=3", &options.concat());
+        let (decoder, cues, _) = open_file(file.path().to_str().unwrap()).unwrap();
         (decoder, cues)
     }
 
@@ -493,6 +531,176 @@ mod tests {
         assert!(decoder.next_frame().is_some());
         let at = decoder.position_secs();
         assert!((at - 1.0).abs() < 0.01, "at {at} s");
+    }
+
+    #[test]
+    fn test_sound_and_pictures_start_together() {
+        let sound = ["-f", "lavfi", "-i", "sine=d=2"];
+        let codecs = ["-c:v", "libx264", "-c:a", "aac"];
+        let close = |a: f64, b: f64| (a - b).abs() < 0.03;
+        let open = |suffix: &str, delay: &str, options: &[&str]| {
+            // `-itsoffset` is for the sound, which comes second.
+            let options = [&["-itsoffset", delay], &sound[..], &codecs, options].concat();
+            let file = make(suffix, "testsrc2=s=64x64:r=10:d=2", &options);
+            let (mut decoder, _, sound) = open_file(file.path().to_str().unwrap()).unwrap();
+            assert!(decoder.next_frame().is_some());
+            (
+                decoder.position_secs(),
+                sound.unwrap(),
+                decoder.duration_secs(),
+            )
+        };
+        // All of it is later in the file than 0.
+        let (first, sound_start, _) = open(".mkv", "0", &["-output_ts_offset", "3.5"]);
+        assert!(
+            close(first, 0.0) && close(sound_start, 3.5),
+            "{first} {sound_start}"
+        );
+
+        // The sound comes a second later, or the pictures do. Only an edit list
+        // says so in an MP4, and its sound is known to start at 0 without that.
+        let (first, sound_start, _) = open(".mp4", "1", &[]);
+        assert!(
+            close(first, 0.0) && close(sound_start, -1.0),
+            "{first} {sound_start}"
+        );
+        let later = ["-vf", "setpts=PTS+1/TB"];
+        let (first, sound_start, _) = open(".mp4", "0", &later);
+        assert!(
+            close(first, 1.0) && close(sound_start, 0.0),
+            "{first} {sound_start}"
+        );
+        // An edit list can also leave out the first second of the sound.
+        let (first, sound_start, _) = open(".mp4", "-1", &[]);
+        assert!(
+            close(first, 0.0) && close(sound_start, 1.0),
+            "{first} {sound_start}"
+        );
+        let (first, sound_start, _) = open(".mkv", "-1", &[]);
+        assert!(
+            close(first, 1.0) && close(sound_start, 0.0),
+            "{first} {sound_start}"
+        );
+
+        // Fragments, which nothing says the length of.
+        let fragments = ["-movflags", "empty_moov+frag_keyframe", "-bf", "0"];
+        let (first, _, duration) = open(".mp4", "0", &fragments);
+        let duration = duration.unwrap();
+        assert!(
+            close(first, 0.0) && (duration - 2.0).abs() < 0.2,
+            "{first} {duration}"
+        );
+    }
+
+    #[test]
+    fn test_seek_into_a_cluster_that_starts_before_the_keyframe() {
+        let source = "nullsrc=s=320x240:r=10,geq=lum='16+N':cb=128:cr=128";
+        let options = ["-t", "20", "-g", "25", "-c:v", "libx264", "-bf", "3"];
+        let options = [&options[..], &["-pix_fmt", "yuv420p", "-crf", "18"]].concat();
+        let mut decoder = open(".mkv", source, &options).unwrap();
+        for target in [9.0, 12.0, 17.0, 3.0] {
+            assert!(decoder.seek_to_seconds_abs(target));
+            let picture = decoder.next_frame();
+            let at = decoder.position_secs();
+            assert!(
+                picture.is_some() && (at - target).abs() < 0.11,
+                "{target}: {at}"
+            );
+        }
+        assert_eq!(std::iter::from_fn(|| decoder.next_frame()).count(), 169);
+    }
+
+    #[test]
+    fn test_subtitle_that_is_on_the_screen_after_a_seek() {
+        let mut srt = tempfile::Builder::new().suffix(".srt").tempfile().unwrap();
+        let cue = "1\n00:00:01,000 --> 00:00:05,000\nHello\n";
+        std::io::Write::write_all(&mut srt, cue.as_bytes()).unwrap();
+        let options = ["-i", srt.path().to_str().unwrap(), "-c:s", "mov_text"];
+        let options = [&options[..], &["-c:v", "libx264", "-g", "10"]].concat();
+        let file = make(".mp4", "testsrc2=s=64x64:r=10:d=6", &options);
+        let (mut decoder, cues, _) = open_file(file.path().to_str().unwrap()).unwrap();
+        cues.clear();
+        assert!(decoder.seek_to_seconds_abs(4.0) && decoder.next_frame().is_some());
+        let starts = cues.0.lock().unwrap().clone();
+        assert!(
+            starts.iter().any(|at| (at - 1.0).abs() < 0.01),
+            "{starts:?}"
+        );
+    }
+
+    #[test]
+    fn test_damaged_frame_rate() {
+        let file = make(".mp4", "testsrc2=s=64x64:r=10:d=1", &["-c:v", "libx264"]);
+        let mut bytes = std::fs::read(file.path()).unwrap();
+        for (kind, at, value) in [(b"mdhd", 16, u32::MAX), (b"stts", 16, 1)] {
+            let found = bytes.windows(4).position(|window| window == kind);
+            let at = found.unwrap() + at;
+            bytes[at..at + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        std::fs::write(file.path(), bytes).unwrap();
+        let (decoder, ..) = open_file(file.path().to_str().unwrap()).unwrap();
+        assert!(FRAME_RATES.contains(&decoder.fps()), "{}", decoder.fps());
+    }
+
+    /// Serves a file with a server that is out of order for the requests in `broken`.
+    fn serve(file: Vec<u8>, broken: std::ops::Range<usize>) -> String {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v.mkv", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for (request, mut stream) in listener.incoming().flatten().enumerate() {
+                let lines = BufReader::new(&stream).lines().map_while(Result::ok);
+                let headers: Vec<String> = lines
+                    .take_while(|line| !line.is_empty())
+                    .map(|line| line.to_lowercase())
+                    .collect();
+                if broken.contains(&request) {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    continue;
+                }
+                let range = headers.iter().find_map(|h| h.strip_prefix("range: bytes="));
+                let from: usize = range.unwrap().split('-').next().unwrap().parse().unwrap();
+                let to = (from + 20_000).min(file.len());
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{}/{}\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    to - 1,
+                    file.len(),
+                    to - from
+                );
+                let _ = stream.write_all(&file[from..to]);
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn test_outage_in_the_middle_of_a_video() {
+        let file = make(".mkv", "testsrc2=s=320x240:r=10:d=6", &["-c:v", "libx264"]);
+        let bytes = std::fs::read(file.path()).unwrap();
+        assert!(bytes.len() > 110_000, "{}", bytes.len());
+
+        // A short one goes by unnoticed.
+        let (mut decoder, ..) = open_file(&serve(bytes.clone(), 5..9)).unwrap();
+        assert_eq!(std::iter::from_fn(|| decoder.next_frame()).count(), 60);
+        assert!(decoder.take_error().is_none());
+
+        // Of one that doesn't end, the viewer hears.
+        let (mut decoder, ..) = open_file(&serve(bytes.clone(), 5..usize::MAX)).unwrap();
+        assert!(std::iter::from_fn(|| decoder.next_frame()).count() < 60);
+        let error = decoder.take_error().unwrap().to_string();
+        assert!(error.contains("503"), "{error}");
+
+        // A file that ends too early just ends.
+        std::fs::write(file.path(), &bytes[..bytes.len() / 2]).unwrap();
+        let (mut decoder, ..) = open_file(file.path().to_str().unwrap()).unwrap();
+        assert!(std::iter::from_fn(|| decoder.next_frame()).count() > 5);
+        assert!(decoder.take_error().is_none());
     }
 
     #[test]

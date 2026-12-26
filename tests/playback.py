@@ -29,7 +29,7 @@ import unicodedata
 
 WINDOWS = os.name == "nt"
 WIDTH, HEIGHT = 80, 24
-RIGHT = b"\x1b[C"
+RIGHT, LEFT = b"\x1b[C", b"\x1b[D"
 EMOJI = "\U0001f311\U0001f312\U0001f313\U0001f314\U0001f315"
 
 
@@ -452,6 +452,18 @@ def ends_by_itself():
 
 
 @check
+def goes_on_when_the_sound_ends():
+    run = Run(["-x", SOUND_ENDS], seconds=15)
+    moving(run, 3, 5, "after the sound")
+    assert run.exit == 0 and 5 < run.ended < 9, f"6 s of video ended after {run.ended} s with {run.exit}"
+    # Past the end of the sound, and back from the end of the video.
+    for media in (SOUND_ENDS, SOUND_ENDS.with_suffix(".mkv")):
+        run = Run([media], [(0.5, RIGHT), (4, LEFT)], seconds=8)
+        assert run.updates(2, 4) == 0, f"{media.name}: the end of the video isn't reached"
+        moving(run, 4.5, 6, f"{media.name}: back from the end")
+
+
+@check
 def loops():
     run = Run(["-s", "-l", SHORT], seconds=7)
     moving(run, 5, 7, "after the end of the clip")
@@ -593,6 +605,8 @@ def make_clips():
     maps = ["-map", "0", "-map", "1", "-map", "2", "-map", "3"]
     ffmpeg(*picture, *sound, *tracks, *maps, "-t", 30, *h264, "-c:a", "aac", "-c:s", "srt", CLIP)
     ffmpeg(*picture, "-t", 3, *h264, SHORT)
+    ffmpeg(*picture, *sound, "-t", 6, "-af", "atrim=end=2", *h264, "-c:a", "aac", SOUND_ENDS)
+    ffmpeg("-i", SOUND_ENDS, "-c", "copy", SOUND_ENDS.with_suffix(".mkv"))
     ffmpeg(*picture, "-t", 3, *h264[:-1], "yuv444p", FULL_CHROMA)
     ffmpeg(*picture, "-frames:v", 1, PICTURE)
     ffmpeg(*picture, "-t", 1, "-vf", "fps=10,scale=160:-1", GIF)
@@ -646,6 +660,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         FOLDER = pathlib.Path(folder)
         CLIP, SHORT = FOLDER / "clip.mkv", FOLDER / "short.mp4"
+        SOUND_ENDS = FOLDER / "sound-ends.mp4"
         FULL_CHROMA = FOLDER / "full-chroma.mp4"
         PICTURE, GIF, NOT_A_VIDEO = FOLDER / "picture.png", FOLDER / "moving.gif", FOLDER / "text.mp4"
         MUSIC, COVER, FADE = FOLDER / "music.flac", FOLDER / "cover.flac", FOLDER / "fade.mkv"

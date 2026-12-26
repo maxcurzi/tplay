@@ -35,7 +35,9 @@ struct SampleQueue {
     buffered_frames: usize,
     media_pos_secs: f64,
     seek_gen: u64,
-    eof: bool,
+    /// Once there is no more sound: the speed that the clock goes on at, and the media
+    /// seconds per output frame.
+    after_end: Option<(f32, f64)>,
 }
 
 /// Shared playback buffer and controls between the decode thread and output callback.
@@ -59,7 +61,7 @@ impl OutputState {
                 buffered_frames: 0,
                 media_pos_secs: start_secs.max(0.0),
                 seek_gen: 0,
-                eof: false,
+                after_end: None,
             }),
             paused: AtomicBool::new(true),
             muted: AtomicBool::new(false),
@@ -111,7 +113,7 @@ impl OutputState {
         queue.segments.clear();
         queue.buffered_frames = 0;
         queue.media_pos_secs = target_secs.max(0.0);
-        queue.eof = false;
+        queue.after_end = None;
     }
 
     pub fn buffered_frames(&self) -> usize {
@@ -132,10 +134,12 @@ impl OutputState {
         f32::from_bits(self.active_speed_bits.load(Ordering::Acquire))
     }
 
-    pub fn set_eof(&self, eof: bool, seek_gen: u64) {
+    /// Has the clock go on by itself after the queued sound, which is the last: the
+    /// picture that follows it can be longer.
+    pub fn go_on_after_end(&self, speed: f64, sample_rate: u32, seek_gen: u64) {
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         if queue.seek_gen == seek_gen {
-            queue.eof = eof;
+            queue.after_end = Some((speed as f32, speed / sample_rate.max(1) as f64));
         }
     }
 
@@ -177,7 +181,7 @@ impl OutputState {
     }
 
     /// Fills `out` with interleaved `f32` audio and advances the media clock
-    /// only for decoded frames actually consumed.
+    /// only for decoded frames actually consumed, or after the end of the sound.
     pub fn fill_output(&self, out: &mut [f32], channels: usize) {
         self.callbacks_seen.fetch_add(1, Ordering::Relaxed);
         if self.is_paused() || self.is_stopped() {
@@ -227,6 +231,14 @@ impl OutputState {
                 if finished {
                     queue.segments.pop_front();
                 }
+            }
+            if let (true, Some((speed, secs_per_frame))) =
+                (queue.segments.is_empty(), queue.after_end)
+            {
+                let frames = (out.len() - written) / channels;
+                queue.media_pos_secs += frames as f64 * secs_per_frame;
+                self.active_speed_bits
+                    .store(speed.to_bits(), Ordering::Release);
             }
         }
 
@@ -606,6 +618,16 @@ mod tests {
         state.fill_output(&mut buf, 2);
         assert_eq!(buf, [0.0; 4]);
         assert_eq!(state.media_pos_secs(), pos_before);
+
+        // After the end of the sound, it does advance, and not after the next seek.
+        state.go_on_after_end(2.0, 4, 0);
+        state.fill_output(&mut buf, 2);
+        assert_eq!(state.media_pos_secs(), pos_before + 1.0);
+        assert_eq!(state.active_speed(), 2.0);
+        state.clear_and_seek(0.0, 1);
+        state.go_on_after_end(1.0, 4, 0);
+        state.fill_output(&mut buf, 2);
+        assert_eq!(state.media_pos_secs(), 0.0);
 
         // Stale seek generation cannot inject old audio after clear_and_seek.
         state.clear_and_seek(42.0, 2);

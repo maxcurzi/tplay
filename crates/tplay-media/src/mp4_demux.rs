@@ -5,13 +5,13 @@
 //! including YouTube DASH streams and `moov`-at-end files.
 
 use crate::container::{
-    DemuxPacket, PacketStream, SubtitleFormat, SubtitleTrackInfo, VideoCodec, VideoDemuxer,
-    VideoTrackInfo,
+    ColorInfo, DemuxPacket, PacketStream, SubtitleFormat, SubtitleTrackInfo, VideoCodec,
+    VideoDemuxer, VideoTrackInfo,
 };
 use crate::io::MediaInput;
 use crate::{ERROR_OPENING_VIDEO, MediaError};
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
 
 const MAX_BOX_READ: u64 = 32 * 1024 * 1024;
@@ -20,8 +20,9 @@ const MAX_MP4_TABLE_ENTRIES: usize = 1_000_000;
 /// Samples in all tracks of a `moov` together. A few bytes can declare a million of
 /// one size, so a small file could otherwise take all the memory.
 const MAX_MOOV_SAMPLES: usize = 4 * MAX_MP4_TABLE_ENTRIES;
-/// Bytes of one fragment to hold at a time.
-const MAX_FRAGMENT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Samples to look at for the first time of a track: they are out of order.
+const FIRST_SAMPLES: usize = 32;
 
 fn bounded_table_count(declared: usize, len: usize, header: usize, entry_size: usize) -> usize {
     let max_in_buf = len.saturating_sub(header) / entry_size.max(1);
@@ -38,10 +39,18 @@ struct SampleEntry {
     is_keyframe: bool,
 }
 
+impl SampleEntry {
+    /// When it is taken off the screen.
+    fn end_pts(&self) -> i64 {
+        self.pts.saturating_add(self.duration.into())
+    }
+}
+
 #[derive(Debug, Clone)]
 struct SidxEntry {
     offset: u64,
     start_secs: f64,
+    duration_secs: f64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -57,40 +66,71 @@ struct TrackMeta {
     handler: [u8; 4],
     timescale: u32,
     duration_ticks: u64,
-    edit_media_time_ticks: i64,
+    edit: Edit,
     language: Option<String>,
     codec_fourcc: [u8; 4],
     width: u32,
     height: u32,
+    color: ColorInfo,
     extra_data: Vec<u8>,
     samples: Vec<SampleEntry>,
 }
 
-struct QueuedPacket {
-    pts_secs: f64,
-    seq: u64,
-    packet: DemuxPacket,
+/// What `stsd` says about the samples of a track.
+#[derive(Default)]
+struct SampleDescription {
+    fourcc: [u8; 4],
+    width: u32,
+    height: u32,
+    color: ColorInfo,
+    extra_data: Vec<u8>,
 }
 
-impl PartialEq for QueuedPacket {
-    fn eq(&self, other: &Self) -> bool {
-        self.pts_secs.total_cmp(&other.pts_secs) == Ordering::Equal && self.seq == other.seq
+/// What an edit list does to a track.
+#[derive(Debug, Clone, Copy, Default)]
+struct Edit {
+    /// The track starts this much later, in ticks of the movie.
+    delay_ticks: u64,
+    /// The first time of the track that is played, in its own ticks.
+    media_time_ticks: i64,
+}
+
+impl TrackMeta {
+    /// What to take off the times of the track to get those of the movie.
+    fn edit_offset_secs(&self, movie_timescale: u32) -> f64 {
+        self.edit.media_time_ticks as f64 / self.timescale.max(1) as f64
+            - self.edit.delay_ticks as f64 / movie_timescale.max(1) as f64
     }
 }
 
-impl Eq for QueuedPacket {}
+/// A sample of the current fragment.
+struct QueuedSample {
+    dts_secs: f64,
+    seq: u64,
+    track_id: u32,
+    stream: PacketStream,
+    sample: SampleEntry,
+}
 
-impl PartialOrd for QueuedPacket {
+impl PartialEq for QueuedSample {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for QueuedSample {}
+
+impl PartialOrd for QueuedSample {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for QueuedPacket {
+impl Ord for QueuedSample {
     fn cmp(&self, other: &Self) -> Ordering {
         other
-            .pts_secs
-            .total_cmp(&self.pts_secs)
+            .dts_secs
+            .total_cmp(&self.dts_secs)
             .then_with(|| other.seq.cmp(&self.seq))
     }
 }
@@ -99,7 +139,9 @@ impl Ord for QueuedPacket {
 pub struct Mp4Probe {
     pub has_video: bool,
     pub has_audio: bool,
-    pub has_supported_audio: bool,
+    /// For each sound track, by its ID, the time in the file that is 0 for the
+    /// viewer: see [`VideoTrackInfo::start_secs`].
+    pub sound_start_secs: HashMap<u32, f64>,
     pub demuxer: Option<Mp4Demuxer>,
 }
 
@@ -126,7 +168,7 @@ pub struct Mp4Demuxer {
     total_len: Option<u64>,
     frag_timescale: HashMap<u32, u32>,
     frag_edit_offset: HashMap<u32, f64>,
-    frag_pending: BinaryHeap<QueuedPacket>,
+    frag_pending: BinaryHeap<QueuedSample>,
     frag_seq: u64,
     eof: bool,
 }
@@ -242,9 +284,6 @@ impl Mp4Demuxer {
         })?;
         let (movie_timescale, movie_duration, trex, tracks) = parse_moov(&moov);
         let has_audio = tracks.iter().any(|t| &t.handler == b"soun");
-        let has_supported_audio = tracks
-            .iter()
-            .any(|t| &t.handler == b"soun" && is_supported_mp4_audio(&t.codec_fourcc));
         let has_video = tracks.iter().any(|t| &t.handler == b"vide");
 
         let video_track = tracks
@@ -254,7 +293,7 @@ impl Mp4Demuxer {
             return Ok(Mp4Probe {
                 has_video,
                 has_audio,
-                has_supported_audio,
+                sound_start_secs: HashMap::new(),
                 demuxer: None,
             });
         };
@@ -267,7 +306,10 @@ impl Mp4Demuxer {
         } else if movie_timescale > 0 && movie_duration > 0 {
             Some(movie_duration as f64 / movie_timescale as f64)
         } else {
-            None
+            let segments = sidx_by_track.get(&vt.id);
+            segments
+                .map(|segments| segments.iter().map(|s| s.duration_secs).sum())
+                .filter(|secs| *secs > 0.0)
         };
 
         let mut subtitle_tracks = Vec::new();
@@ -276,11 +318,7 @@ impl Mp4Demuxer {
         let mut frag_timescale = HashMap::new();
         let mut frag_edit_offset = HashMap::new();
 
-        let vt_edit = if vt.timescale > 0 {
-            vt.edit_media_time_ticks as f64 / vt.timescale as f64
-        } else {
-            0.0
-        };
+        let vt_edit = vt.edit_offset_secs(movie_timescale);
         frag_timescale.insert(vt.id, vt.timescale.max(1));
         frag_edit_offset.insert(vt.id, vt_edit);
 
@@ -310,11 +348,7 @@ impl Mp4Demuxer {
                 format,
             });
             subtitle_map.insert(t.id, (idx, format));
-            let edit = if t.timescale > 0 {
-                t.edit_media_time_ticks as f64 / t.timescale as f64
-            } else {
-                0.0
-            };
+            let edit = t.edit_offset_secs(movie_timescale);
             frag_timescale.insert(t.id, t.timescale.max(1));
             frag_edit_offset.insert(t.id, edit);
             if !fragmented {
@@ -336,7 +370,7 @@ impl Mp4Demuxer {
         sidx_entries.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
         let first_moof = first_moof_pos.unwrap_or(0);
 
-        let demuxer = Mp4Demuxer {
+        let mut demuxer = Mp4Demuxer {
             reader,
             video_info: VideoTrackInfo {
                 track_id: vt.id as u64,
@@ -345,7 +379,9 @@ impl Mp4Demuxer {
                 height: vt.height,
                 fps,
                 duration_secs,
-                extra_data: vt.extra_data,
+                start_secs: 0.0,
+                color: vt.color,
+                extra_data: vt.extra_data.clone(),
             },
             subtitle_tracks,
             subtitle_map,
@@ -363,10 +399,42 @@ impl Mp4Demuxer {
             eof: false,
         };
 
+        // The movie starts with whichever track does.
+        let sound = || tracks.iter().filter(|t| &t.handler == b"soun");
+        let first_pts = if fragmented {
+            demuxer.first_fragment_times()
+        } else {
+            let first = |t: &TrackMeta| t.samples.iter().take(FIRST_SAMPLES).map(|s| s.pts).min();
+            // The samples of sound tracks aren't listed: they start at 0.
+            let sound = sound().map(|t| (t.id, 0));
+            let video = first(&vt).map(|pts| (vt.id, pts));
+            sound.chain(video).collect()
+        };
+        let edit_offset = |t: &TrackMeta| t.edit_offset_secs(movie_timescale);
+        let start_secs = (sound().chain([&vt]))
+            .filter_map(|t| {
+                let pts = *first_pts.get(&t.id)? as f64 / t.timescale.max(1) as f64;
+                // An edit list can leave out the beginning.
+                let begin = pts.max(t.edit.media_time_ticks as f64 / t.timescale.max(1) as f64);
+                Some(begin - edit_offset(t))
+            })
+            .min_by(f64::total_cmp)
+            .unwrap_or(0.0);
+        demuxer.video_info.start_secs = start_secs;
+        let sound_start_secs = sound()
+            .map(|t| (t.id, start_secs + edit_offset(t)))
+            .collect();
+        if demuxer.video_info.duration_secs.is_none() && fragmented {
+            demuxer.video_info.duration_secs = demuxer
+                .end_of_last_fragment()
+                .map(|end| end - start_secs)
+                .filter(|secs| *secs > 0.0);
+        }
+
         Ok(Mp4Probe {
             has_video: true,
             has_audio,
-            has_supported_audio,
+            sound_start_secs,
             demuxer: Some(demuxer),
         })
     }
@@ -388,22 +456,108 @@ impl Mp4Demuxer {
         let cursor = &mut self.cursors[cursor_idx];
         let sample = cursor.samples[cursor.index].clone();
         cursor.index += 1;
-        if sample.size as u64 > MAX_SAMPLE_BYTES {
-            return Err(MediaError::Open("MP4 sample too large".to_string()));
-        }
-        let mut data = vec![0u8; sample.size as usize];
+        let (stream, edit) = (cursor.stream, cursor.edit_offset_secs);
+        let timescale = cursor.timescale as f64;
+        self.read_sample(&sample, stream, timescale, edit).map(Some)
+    }
+
+    fn read_sample(
+        &mut self,
+        sample: &SampleEntry,
+        stream: PacketStream,
+        timescale: f64,
+        edit_offset_secs: f64,
+    ) -> Result<DemuxPacket, MediaError> {
+        // One this large is damaged, and an empty one costs no more than its picture.
+        let size = Some(sample.size).filter(|size| u64::from(*size) <= MAX_SAMPLE_BYTES);
+        let mut data = vec![0u8; size.unwrap_or(0) as usize];
         self.reader.seek(SeekFrom::Start(sample.offset))?;
         self.reader.read_exact(&mut data)?;
-        let pts_secs = sample.pts as f64 / cursor.timescale as f64 - cursor.edit_offset_secs;
-        let duration_secs =
-            (sample.duration > 0).then(|| sample.duration as f64 / cursor.timescale as f64);
-        Ok(Some(DemuxPacket {
-            stream: cursor.stream,
-            pts_secs: Some(pts_secs),
-            duration_secs,
+        Ok(DemuxPacket {
+            stream,
+            pts_secs: Some(sample.pts as f64 / timescale - edit_offset_secs),
+            duration_secs: (sample.duration > 0).then(|| sample.duration as f64 / timescale),
             is_keyframe: sample.is_keyframe,
             data,
-        }))
+        })
+    }
+
+    /// Reads a fragment's header, whose body is `body_len` long.
+    fn read_moof(
+        &mut self,
+        moof_pos: u64,
+        header_len: u64,
+        body_len: u64,
+    ) -> Result<Vec<(u32, Vec<SampleEntry>)>, MediaError> {
+        let mut moof = vec![0u8; body_len as usize];
+        self.reader.seek(SeekFrom::Start(moof_pos + header_len))?;
+        self.reader.read_exact(&mut moof)?;
+        Ok(parse_moof(&moof, moof_pos, &self.trex))
+    }
+
+    /// When the tracks in the first fragment start, in their own ticks.
+    fn first_fragment_times(&mut self) -> HashMap<u32, i64> {
+        let pos = self.first_moof_pos;
+        let Ok(Some((kind, header_len, Some(size)))) =
+            read_box_header(&mut self.reader, pos, self.total_len)
+        else {
+            return HashMap::new();
+        };
+        let body_len = size.saturating_sub(header_len);
+        if &kind != b"moof" || body_len > MAX_BOX_READ {
+            return HashMap::new();
+        }
+        let trafs = self.read_moof(pos, header_len, body_len);
+        (trafs.unwrap_or_default().iter())
+            .filter_map(|(id, samples)| {
+                let first = samples.iter().take(FIRST_SAMPLES).map(|s| s.pts).min()?;
+                Some((*id, first))
+            })
+            .collect()
+    }
+
+    /// When the video in the last fragment ends, for a file that doesn't say how long
+    /// it is. Only for one on this computer: it takes a jump for every fragment.
+    fn end_of_last_fragment(&mut self) -> Option<f64> {
+        if !matches!(self.reader, MediaInput::File { .. }) {
+            return None;
+        }
+        let video_id = self.video_info.track_id as u32;
+        // Each track can have fragments of its own.
+        const LAST: usize = 64;
+        let mut fragments = VecDeque::new();
+        let mut pos = self.first_moof_pos;
+        while let Ok(Some((kind, header_len, Some(size)))) =
+            read_box_header(&mut self.reader, pos, self.total_len)
+        {
+            if size < header_len {
+                break;
+            }
+            if &kind == b"moof" && size - header_len <= MAX_BOX_READ {
+                fragments.push_back((pos, header_len, size - header_len));
+                if fragments.len() > LAST {
+                    fragments.pop_front();
+                }
+            }
+            pos = pos.checked_add(size)?;
+        }
+        for (pos, header_len, body_len) in fragments.into_iter().rev() {
+            let trafs = self.read_moof(pos, header_len, body_len).ok()?;
+            let video = trafs.iter().filter(|(id, _)| *id == video_id);
+            let ends = video.flat_map(|(_, samples)| samples);
+            if let Some(end) = ends.map(SampleEntry::end_pts).max() {
+                let timescale = *self.frag_timescale.get(&video_id)? as f64;
+                return Some(end as f64 / timescale - self.frag_edit_offset.get(&video_id)?);
+            }
+        }
+        None
+    }
+
+    /// The ticks per second of a track in fragments, and what to take off its times.
+    fn frag_times(&self, track_id: u32) -> (f64, f64) {
+        let timescale = self.frag_timescale.get(&track_id).copied();
+        let edit = self.frag_edit_offset.get(&track_id).copied();
+        (timescale.unwrap_or(1000) as f64, edit.unwrap_or(0.0))
     }
 
     fn load_next_fragment(&mut self) -> Result<bool, MediaError> {
@@ -425,12 +579,8 @@ impl Mp4Demuxer {
             if body_len > MAX_BOX_READ {
                 continue;
             }
-            let mut moof_buf = vec![0u8; body_len as usize];
-            self.reader.seek(SeekFrom::Start(box_start + header_len))?;
-            self.reader.read_exact(&mut moof_buf)?;
-            let trafs = parse_moof(&moof_buf, box_start, &self.trex);
+            let trafs = self.read_moof(box_start, header_len, body_len)?;
             let video_id = self.video_info.track_id as u32;
-            let mut room = MAX_FRAGMENT_BYTES;
             for (track_id, samples) in trafs {
                 let stream = if track_id == video_id {
                     PacketStream::Video
@@ -442,36 +592,16 @@ impl Mp4Demuxer {
                 } else {
                     continue;
                 };
-                let timescale = self.frag_timescale.get(&track_id).copied().unwrap_or(1000) as f64;
-                let edit = self.frag_edit_offset.get(&track_id).copied().unwrap_or(0.0);
-                for s in samples {
-                    if s.size as u64 > MAX_SAMPLE_BYTES.min(room) {
-                        continue;
-                    }
-                    room -= s.size as u64;
-                    let mut data = vec![0u8; s.size as usize];
-                    self.reader
-                        .seek(SeekFrom::Start(s.offset))
-                        .map_err(MediaError::from)?;
-                    self.reader
-                        .read_exact(&mut data)
-                        .map_err(MediaError::from)?;
-                    let dts_secs = s.dts as f64 / timescale - edit;
-                    let pts_secs = s.pts as f64 / timescale - edit;
-                    let duration_secs = (s.duration > 0).then(|| s.duration as f64 / timescale);
-                    let seq = self.frag_seq;
-                    self.frag_seq += 1;
-                    self.frag_pending.push(QueuedPacket {
-                        pts_secs: dts_secs,
-                        seq,
-                        packet: DemuxPacket {
-                            stream,
-                            pts_secs: Some(pts_secs),
-                            duration_secs,
-                            is_keyframe: s.is_keyframe,
-                            data,
-                        },
+                let (timescale, edit) = self.frag_times(track_id);
+                for sample in samples {
+                    self.frag_pending.push(QueuedSample {
+                        dts_secs: sample.dts as f64 / timescale - edit,
+                        seq: self.frag_seq,
+                        track_id,
+                        stream,
+                        sample,
                     });
+                    self.frag_seq += 1;
                 }
             }
             if !self.frag_pending.is_empty() {
@@ -500,7 +630,9 @@ impl VideoDemuxer for Mp4Demuxer {
         }
         loop {
             if let Some(q) = self.frag_pending.pop() {
-                return Ok(Some(q.packet));
+                let (timescale, edit) = self.frag_times(q.track_id);
+                let packet = self.read_sample(&q.sample, q.stream, timescale, edit);
+                return packet.map(Some);
             }
             if !self.load_next_fragment()? {
                 self.eof = true;
@@ -597,8 +729,9 @@ impl VideoDemuxer for Mp4Demuxer {
             if matches!(c.stream, PacketStream::Video) {
                 c.index = key_idx;
             } else {
+                // From the subtitle that is on the screen at that time.
                 let ts = ((key_secs + c.edit_offset_secs) * c.timescale as f64).round() as i64;
-                c.index = c.samples.partition_point(|s| s.dts < ts);
+                c.index = (c.samples).partition_point(|s| s.end_pts() <= ts);
             }
         }
         self.eof = false;
@@ -949,6 +1082,15 @@ fn parse_moov(data: &[u8]) -> (u32, u64, HashMap<u32, TrexDefaults>, Vec<TrackMe
             }
             b"mvex" => {
                 for (mk, mb) in iter_boxes(body) {
+                    if &mk == b"mehd" {
+                        let wide = mb.first() == Some(&1);
+                        let total = if wide {
+                            u64_be(mb, 4)
+                        } else {
+                            u32_be(mb, 4).map(u64::from)
+                        };
+                        duration = total.filter(|total| *total > 0).unwrap_or(duration);
+                    }
                     if &mk == b"trex" && mb.len() >= 24 {
                         let id = u32_be(mb, 4).unwrap_or(0);
                         trex.insert(
@@ -979,12 +1121,13 @@ fn parse_trak(data: &[u8], room: &mut usize) -> Option<TrackMeta> {
     let mut handler = [0u8; 4];
     let mut timescale = 1000u32;
     let mut duration_ticks = 0u64;
-    let mut edit_media_time_ticks = 0i64;
+    let mut edit = Edit::default();
     let mut language = None;
     let mut codec_fourcc = [0u8; 4];
     let mut width = 0u32;
     let mut height = 0u32;
     let mut extra_data = Vec::new();
+    let mut color = ColorInfo::default();
     let mut samples = Vec::new();
 
     for (kind, body) in iter_boxes(data) {
@@ -1003,19 +1146,8 @@ fn parse_trak(data: &[u8], room: &mut usize) -> Option<TrackMeta> {
             }
             b"edts" => {
                 for (ek, eb) in iter_boxes(body) {
-                    if &ek == b"elst" && eb.len() >= 8 {
-                        let version = eb[0];
-                        let count = u32_be(eb, 4).unwrap_or(0);
-                        if count > 0 {
-                            let mt = if version == 1 {
-                                i64_be(eb, 16).unwrap_or(0)
-                            } else {
-                                i32_be(eb, 12).unwrap_or(0) as i64
-                            };
-                            if mt > 0 {
-                                edit_media_time_ticks = mt;
-                            }
-                        }
+                    if &ek == b"elst" {
+                        edit = parse_elst(eb);
                     }
                 }
             }
@@ -1052,16 +1184,17 @@ fn parse_trak(data: &[u8], room: &mut usize) -> Option<TrackMeta> {
                         b"minf" => {
                             for (ik, ib) in iter_boxes(mb) {
                                 if &ik == b"stbl" {
-                                    let (fcc, w, h, ed, s) = parse_stbl(ib, room);
-                                    codec_fourcc = fcc;
-                                    if w > 0 {
-                                        width = w;
+                                    let (description, listed) = parse_stbl(ib, room);
+                                    codec_fourcc = description.fourcc;
+                                    if description.width > 0 {
+                                        width = description.width;
                                     }
-                                    if h > 0 {
-                                        height = h;
+                                    if description.height > 0 {
+                                        height = description.height;
                                     }
-                                    extra_data = ed;
-                                    samples = s;
+                                    color = description.color;
+                                    extra_data = description.extra_data;
+                                    samples = listed;
                                 }
                             }
                         }
@@ -1078,14 +1211,42 @@ fn parse_trak(data: &[u8], room: &mut usize) -> Option<TrackMeta> {
         handler,
         timescale,
         duration_ticks,
-        edit_media_time_ticks,
+        edit,
         language,
         codec_fourcc,
         width,
         height,
+        color,
         extra_data,
         samples,
     })
+}
+
+/// Reads the empty edits at the start of the list, which delay the track, and the
+/// one after them.
+fn parse_elst(data: &[u8]) -> Edit {
+    let mut edit = Edit::default();
+    let wide = data.first() == Some(&1);
+    let entry_size = if wide { 20 } else { 12 };
+    let declared = u32_be(data, 4).unwrap_or(0) as usize;
+    for i in 0..bounded_table_count(declared, data.len(), 8, entry_size) {
+        let at = 8 + i * entry_size;
+        let (duration, media_time) = if wide {
+            (u64_be(data, at), i64_be(data, at + 8))
+        } else {
+            let media_time = i32_be(data, at + 4).map(i64::from);
+            (u32_be(data, at).map(u64::from), media_time)
+        };
+        let (Some(duration), Some(media_time)) = (duration, media_time) else {
+            break;
+        };
+        if media_time >= 0 {
+            edit.media_time_ticks = media_time;
+            break;
+        }
+        edit.delay_ticks = edit.delay_ticks.saturating_add(duration);
+    }
+    edit
 }
 
 fn decode_iso639_2(code: u16) -> Option<String> {
@@ -1105,11 +1266,8 @@ fn decode_iso639_2(code: u16) -> Option<String> {
     }
 }
 
-fn parse_stbl(data: &[u8], room: &mut usize) -> ([u8; 4], u32, u32, Vec<u8>, Vec<SampleEntry>) {
-    let mut fourcc = [0u8; 4];
-    let mut width = 0u32;
-    let mut height = 0u32;
-    let mut extra_data = Vec::new();
+fn parse_stbl(data: &[u8], room: &mut usize) -> (SampleDescription, Vec<SampleEntry>) {
+    let mut description = SampleDescription::default();
     let mut stts: Vec<(u32, u32)> = Vec::new();
     let mut ctts: Vec<(u32, i64)> = Vec::new();
     let mut stss: Vec<u32> = Vec::new();
@@ -1122,12 +1280,7 @@ fn parse_stbl(data: &[u8], room: &mut usize) -> ([u8; 4], u32, u32, Vec<u8>, Vec
     for (kind, body) in iter_boxes(data) {
         match &kind {
             b"stsd" => {
-                if let Some((fcc, w, h, ed)) = parse_stsd(body) {
-                    fourcc = fcc;
-                    width = w;
-                    height = h;
-                    extra_data = ed;
-                }
+                description = parse_stsd(body).unwrap_or_default();
             }
             b"stts" => {
                 let count =
@@ -1294,30 +1447,46 @@ fn parse_stbl(data: &[u8], room: &mut usize) -> ([u8; 4], u32, u32, Vec<u8>, Vec
         dts = dts.saturating_add(dur as i64);
     }
 
-    (fourcc, width, height, extra_data, samples)
+    (description, samples)
 }
 
-fn parse_stsd(data: &[u8]) -> Option<([u8; 4], u32, u32, Vec<u8>)> {
+fn parse_stsd(data: &[u8]) -> Option<SampleDescription> {
     let entry_count = u32_be(data, 4)?;
     if entry_count == 0 {
         return None;
     }
     let (fourcc, entry_body) = iter_boxes(data.get(8..)?).next()?;
-    let (w, h, extra) = if map_video_codec(&fourcc).is_some() && entry_body.len() >= 78 {
-        let w = u16_be(entry_body, 24).unwrap_or(0) as u32;
-        let h = u16_be(entry_body, 26).unwrap_or(0) as u32;
-        let mut extra = Vec::new();
-        for (sub_kind, sub_body) in iter_boxes(&entry_body[78..]) {
-            if matches!(&sub_kind, b"avcC" | b"hvcC" | b"vpcC" | b"av1C") {
-                extra = sub_body.to_vec();
-                break;
+    let mut description = SampleDescription {
+        fourcc,
+        ..Default::default()
+    };
+    if map_video_codec(&fourcc).is_some() && entry_body.len() >= 78 {
+        description.width = u16_be(entry_body, 24).unwrap_or(0) as u32;
+        description.height = u16_be(entry_body, 26).unwrap_or(0) as u32;
+        for (kind, body) in iter_boxes(&entry_body[78..]) {
+            match &kind {
+                b"avcC" | b"hvcC" | b"vpcC" | b"av1C" if description.extra_data.is_empty() => {
+                    description.extra_data = body.to_vec();
+                }
+                b"colr" => description.color = parse_colr(body),
+                _ => {}
             }
         }
-        (w, h, extra)
-    } else {
-        (0, 0, Vec::new())
-    };
-    Some((fourcc, w, h, extra))
+    }
+    Some(description)
+}
+
+/// Primaries, transfer and matrix, and in `nclx` also the range.
+fn parse_colr(data: &[u8]) -> ColorInfo {
+    let kind = data.get(..4).unwrap_or_default();
+    if kind != b"nclx" && kind != b"nclc" {
+        return ColorInfo::default();
+    }
+    let range = data.get(10).filter(|_| kind == b"nclx");
+    ColorInfo {
+        full_range: range.map(|flags| flags & 0x80 != 0),
+        matrix: u16_be(data, 8),
+    }
 }
 
 fn parse_sidx(data: &[u8], first_subsegment_offset: u64) -> (u32, Vec<SidxEntry>) {
@@ -1369,6 +1538,7 @@ fn parse_sidx(data: &[u8], first_subsegment_offset: u64) -> (u32, Vec<SidxEntry>
             entries.push(SidxEntry {
                 offset: off,
                 start_secs: pts as f64 / timescale,
+                duration_secs: dur as f64 / timescale,
             });
         }
         off = off.saturating_add(ref_size);
@@ -1568,7 +1738,10 @@ mod tests {
         assert_eq!(id, 1);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].offset, 116);
-        assert!((entries[0].start_secs - 0.0).abs() < 1e-6);
+        assert_eq!(
+            (entries[0].start_secs, entries[0].duration_secs),
+            (0.0, 2.0)
+        );
     }
 
     #[test]
@@ -1705,7 +1878,7 @@ mod tests {
         stbl.extend_from_slice(&((8 + stsz_body.len()) as u32).to_be_bytes());
         stbl.extend_from_slice(b"stsz");
         stbl.extend_from_slice(&stsz_body);
-        let (_, _, _, _, samples) = parse_stbl(&stbl, &mut 1000);
+        let (_, samples) = parse_stbl(&stbl, &mut 1000);
         assert!(samples.is_empty());
 
         let mut trun_body = vec![0u8; 8];
@@ -1725,29 +1898,4 @@ mod tests {
         let trafs = parse_moof(&moof, 0, &HashMap::new());
         assert!(trafs.is_empty());
     }
-}
-
-fn is_supported_mp4_audio(fourcc: &[u8; 4]) -> bool {
-    matches!(
-        fourcc,
-        b"mp4a"
-            | b"alac"
-            | b"fLaC"
-            | b"Opus"
-            | b".mp3"
-            | b"mp3 "
-            | b"sowt"
-            | b"twos"
-            | b"raw "
-            | b"in24"
-            | b"in32"
-            | b"fl32"
-            | b"fl64"
-            | b"ulaw"
-            | b"alaw"
-            | b"ipcm"
-            | b"fpcm"
-            | b"lpcm"
-            | b"ima4"
-    )
 }

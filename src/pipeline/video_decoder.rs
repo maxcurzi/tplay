@@ -140,11 +140,11 @@ pub(crate) fn push_subtitle_packet(
 /// Builds the pure-Rust decoder for the video in `demuxer`, and the store its
 /// subtitles go to.
 pub(crate) fn open_pure_decoder(
-    demuxer: impl VideoDemuxer + 'static,
+    demuxer: Box<dyn VideoDemuxer>,
     is_streaming: bool,
 ) -> Result<(PureVideoDecoder, Option<Arc<SubtitleStore>>), MyError> {
     let (store, sink) = make_subtitle_store_and_sink(demuxer.subtitle_tracks());
-    match PureVideoDecoder::new(Box::new(demuxer), is_streaming, sink) {
+    match PureVideoDecoder::new(demuxer, is_streaming, sink) {
         Ok(decoder) => Ok((decoder, store)),
         Err(e @ MediaError::Decode(_)) => Err(MyError::Application(format!(
             "{ERROR_OPENING_VIDEO}: {e} (tplay built with --features ffmpeg may play it)"
@@ -179,7 +179,7 @@ pub(crate) fn try_open_pure_video(
                     "no supported video stream".to_string(),
                 ))
             })?;
-            open_pure_decoder(demuxer, is_streaming).map_err(OpenError::Other)
+            open_pure_decoder(Box::new(demuxer), is_streaming).map_err(OpenError::Other)
         }
         ContainerKind::Mp4 => {
             let probe = Mp4Demuxer::probe(input).map_err(|e| OpenError::Other(MyError::from(e)))?;
@@ -188,7 +188,7 @@ pub(crate) fn try_open_pure_video(
                     "no supported video stream".to_string(),
                 ))
             })?;
-            open_pure_decoder(demuxer, is_streaming).map_err(OpenError::Other)
+            open_pure_decoder(Box::new(demuxer), is_streaming).map_err(OpenError::Other)
         }
         ContainerKind::Unknown => Err(OpenError::Other(MyError::Application(
             "unsupported container format (build with --features ffmpeg for more formats)"
@@ -364,6 +364,17 @@ impl VideoDecoder {
             VideoBackend::V4l2(_) => true,
             #[cfg(feature = "ffmpeg")]
             VideoBackend::Ffmpeg(d) => d.reset(),
+        }
+    }
+
+    /// Why there are no more pictures, if it isn't the end.
+    pub fn take_error(&mut self) -> Option<MyError> {
+        match &mut self.0 {
+            VideoBackend::Pure(d, _) => d.take_error().map(MyError::from),
+            #[cfg(target_os = "linux")]
+            VideoBackend::V4l2(_) => None,
+            #[cfg(feature = "ffmpeg")]
+            VideoBackend::Ffmpeg(_) => None,
         }
     }
 

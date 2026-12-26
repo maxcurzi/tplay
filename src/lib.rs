@@ -307,6 +307,7 @@ impl MediaProcessor {
         status: Arc<PlaybackStatus>,
     ) -> Result<(), MyError> {
         let (barrier, cancel) = (Arc::clone(&self.barrier), self.cancel.clone());
+        let ended = cancel.clone();
         let mut use_fps = DEFAULT_FPS;
         if let Some(fps) = fps {
             use_fps = fps;
@@ -342,7 +343,11 @@ impl MediaProcessor {
                 playback_clock,
             );
             runner.set_status(status);
-            runner.run(barrier, allow_frame_skip)
+            match runner.run(barrier, allow_frame_skip) {
+                // Ending playback interrupts reading.
+                Err(_) if ended.is_cancelled() => Ok(()),
+                result => result,
+            }
         });
         self.handles.push(handle);
         Ok(())
@@ -430,7 +435,7 @@ fn run_playback(source: Source, options: &Options, wiring: Wiring) -> Result<(),
         status,
         cancel,
     } = wiring;
-    let valid = |fps: &f64| fps.is_finite() && *fps > 0.0;
+    let valid = |fps: &f64| tplay_media::FRAME_RATES.contains(fps);
     if let Some(fps) = options.fps.filter(|fps| !valid(fps)) {
         return Err(MyError::Application(format!("invalid frame rate: {fps}")));
     }
@@ -462,6 +467,9 @@ fn run_playback(source: Source, options: &Options, wiring: Wiring) -> Result<(),
         media_data.downloaded,
         media_data.downloaded_file,
     );
+    if let Some(notice) = media_data.notice {
+        status.set_notice(notice);
+    }
     let mut media = media_data.frame_iter;
     let fps = media_data.fps.filter(valid);
     let start_at = options.start_at.filter(|s| s.is_finite() && *s > 0.0);
@@ -556,6 +564,9 @@ pub struct Status {
     pub position: Duration,
     /// `None` when not known (live streams).
     pub duration: Option<Duration>,
+    /// Something that the viewer should know, such as why a video plays without
+    /// its sound.
+    pub notice: Option<String>,
 }
 
 /// Lifecycle shared with the thread that runs playback.
@@ -835,6 +846,7 @@ impl Player {
             state,
             position: duration.map_or(position, |end| position.min(end)),
             duration,
+            notice: self.status.notice().map(str::to_string),
         }
     }
 
