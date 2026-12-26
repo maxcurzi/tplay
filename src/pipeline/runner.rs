@@ -202,13 +202,14 @@ impl Runner {
         // make sure the first frame is shown immediately
         time_count -= self.target_frame_duration();
 
-        // A paused picture still has to be redrawn (for a new size or mode).
-        let mut paused_refresh = false;
+        // The picture has to be redrawn (for a new size or mode), also when it
+        // stands still: paused, ended, or an image.
+        let mut refresh_pending = false;
 
         while self.state != State::Stopped {
             let frame_needs_refresh = self.process_control_commands();
-            paused_refresh |= frame_needs_refresh;
-            paused_refresh &= self.state == State::Paused && self.last_frame.is_some();
+            refresh_pending |= frame_needs_refresh;
+            refresh_pending &= self.last_frame.is_some();
             self.publish_status();
 
             // While paused, draw only when asked to (a resize, a mode change, a
@@ -227,7 +228,7 @@ impl Runner {
 
             // Paused, the picture can be a frame ahead of the audio for good, so
             // don't leave the redraw to the clock.
-            if should_process_frame || paused_refresh {
+            if should_process_frame || (refresh_pending && self.state == State::Paused) {
                 if frames_to_skip > 0 && allow_frame_skip {
                     self.media.skip_frames(frames_to_skip);
                 }
@@ -259,7 +260,7 @@ impl Runner {
                 // judder.) Wait at most two frames, so a terminal that can't
                 // keep up doesn't hold up pause, seek or quit for long.
                 if let Some(string_info) =
-                    self.process_current_frame(frame.as_ref(), frame_needs_refresh)
+                    self.process_current_frame(frame.as_ref(), refresh_pending)
                 {
                     let due = self.frame_due();
                     // Behind the audio: don't wait for a busy terminal, drop the
@@ -271,9 +272,9 @@ impl Runner {
                     };
                     let sent = self.tx_frames.send_timeout(Some((string_info, due)), wait);
                     // The terminal was busy: try again. (Not if it is gone.)
-                    paused_refresh &= matches!(sent, Err(SendTimeoutError::Timeout(_)));
+                    refresh_pending &= matches!(sent, Err(SendTimeoutError::Timeout(_)));
                 } else {
-                    paused_refresh = false;
+                    refresh_pending = false;
                 }
             } else {
                 thread::yield_now();
@@ -480,7 +481,9 @@ impl Runner {
 
         // If we have control events, process them
         while let Ok(control) = self.rx_controls.recv_timeout(Duration::from_millis(1)) {
-            needs_refresh = true;
+            // Starting over brings new frames by itself. (An image that loops does
+            // so all the time, and would be drawn again each time.)
+            needs_refresh |= !matches!(control, Control::Replay);
             match control {
                 Control::PauseContinue => self.set_paused(self.state == State::Running),
                 Control::SetPaused(paused) => self.set_paused(paused),
@@ -1223,6 +1226,43 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(rx_frames.try_iter().count(), 0);
 
+        tx_controls.send(PipelineControl::Exit).unwrap();
+        thread.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn test_an_image_follows_the_mode() {
+        let (tx_frames, rx_frames) = bounded::<Option<TimedFrame>>(4);
+        let (tx_controls, rx_controls) = unbounded::<PipelineControl>();
+        let (tx_media, _rx_media) = unbounded::<MediaControl>();
+        let mut runner = Runner::new(
+            ImagePipeline::new((23, 80), CHARS1.chars().collect(), false),
+            FrameIterator::Image(Some(DynamicImage::new_rgb8(64, 48))),
+            tx_frames,
+            rx_controls,
+            tx_media,
+            RunnerOptions {
+                fps: 30.0,
+                w_mod: 1,
+                loop_playback: false,
+                auto_exit: false,
+                preserve_aspect_ratio: true,
+            },
+            None,
+        );
+        let barrier = Arc::new(std::sync::Barrier::new(1));
+        let thread = std::thread::spawn(move || runner.run(barrier, false));
+        let next = || rx_frames.recv_timeout(Duration::from_secs(2));
+        assert!(matches!(next(), Ok(Some((Frame::Cells(_), _)))));
+        for _ in 0..3 {
+            let mode = PipelineControl::SetCharMap(crate::modes::PIXELS);
+            tx_controls.send(mode).unwrap();
+            assert!(matches!(next(), Ok(Some((Frame::Pixels(_), _)))));
+            tx_controls.send(PipelineControl::SetCharMap(5)).unwrap();
+            assert!(matches!(next(), Ok(Some((Frame::Cells(_), _)))));
+        }
+        // Once each: it doesn't change by itself.
+        assert!(rx_frames.recv_timeout(Duration::from_millis(200)).is_err());
         tx_controls.send(PipelineControl::Exit).unwrap();
         thread.join().unwrap().unwrap();
     }

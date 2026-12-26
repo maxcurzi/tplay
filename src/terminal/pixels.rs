@@ -7,10 +7,12 @@
 //! 30 fps for under 1 ms a frame), `file` (default elsewhere; a temporary
 //! file the terminal reads and deletes; same smoothness, but 80 MB/s of
 //! disk writes at 720p) or `direct` (zlib + base64 through the terminal's
-//! input: works over ssh, but too slow for 720p video).
+//! input: works over ssh, but slow at 720p). Without it, [`supported`] finds out
+//! which one works, if the host asks.
 
 use std::collections::VecDeque;
 use std::io::Write;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -39,16 +41,27 @@ pub enum Medium {
 }
 
 impl Medium {
-    pub fn from_env() -> Self {
+    /// The one that `TPLAY_PIXELS_VIA` names, if any.
+    fn from_env() -> Option<Self> {
         match std::env::var("TPLAY_PIXELS_VIA").as_deref() {
-            Ok("direct") => Medium::Direct,
-            Ok("file") => Medium::TempFile,
+            Ok("direct") => Some(Medium::Direct),
+            Ok("file") => Some(Medium::TempFile),
             #[cfg(unix)]
-            _ => Medium::SharedMemory,
-            // No POSIX shared memory: a temp file instead.
-            #[cfg(not(unix))]
-            _ => Medium::TempFile,
+            Ok("shm") => Some(Medium::SharedMemory),
+            _ => None,
         }
+    }
+
+    /// The one to use: as asked for, else the one found to work, else the
+    /// platform's default.
+    fn choose() -> Self {
+        #[cfg(unix)]
+        let default = Medium::SharedMemory;
+        // No POSIX shared memory: a temp file instead.
+        #[cfg(not(unix))]
+        let default = Medium::TempFile;
+        let found = SUPPORT.get().copied().flatten();
+        Self::from_env().or(found).unwrap_or(default)
     }
 
     fn label(self) -> &'static str {
@@ -61,6 +74,98 @@ impl Medium {
     }
 }
 
+/// What [`supported`] found out: how pictures can reach the terminal.
+static SUPPORT: OnceLock<Option<Medium>> = OnceLock::new();
+
+/// Whether the terminal shows pictures. Asks it once, and remembers how they
+/// reach it. (Windows can't be asked: assumes that it does.)
+pub fn supported() -> bool {
+    SUPPORT.get_or_init(ask_terminal).is_some()
+}
+
+#[cfg(not(unix))]
+fn ask_terminal() -> Option<Medium> {
+    Some(Medium::choose())
+}
+
+/// How long the terminal may take to answer (over ssh, that takes a while).
+#[cfg(unix)]
+const ANSWER_WITHIN: Duration = Duration::from_secs(1);
+
+/// Sends a tiny picture by each medium, only to be checked, and then a request
+/// that every terminal answers: after that, nothing more is coming.
+#[cfg(unix)]
+fn ask_terminal() -> Option<Medium> {
+    let candidates = match Medium::from_env() {
+        Some(medium) => vec![medium],
+        None => vec![Medium::SharedMemory, Medium::Direct],
+    };
+    let pixel = [0; 3];
+    let mut query = Vec::new();
+    let mut sent = Vec::new();
+    for (i, &medium) in candidates.iter().enumerate() {
+        let name = format!("probe-{i}");
+        let keys = format!("a=q,f=24,s=1,v=1,i={}", i + 1);
+        // (One that can't be sent gets no answer, so it isn't used.)
+        if let Ok(leftover) = transmit(medium, &name, &keys, &pixel, &mut query) {
+            sent.extend(leftover);
+        }
+    }
+    query.extend_from_slice(b"\x1b[c");
+    let asked = {
+        let mut out = std::io::stdout().lock();
+        out.write_all(&query).and_then(|()| out.flush())
+    };
+    let answer = asked.map(|()| read_answer()).unwrap_or_default();
+    sent.into_iter().for_each(remove);
+    accepted(&answer).and_then(|i| candidates.get(i).copied())
+}
+
+/// Reads what the terminal answers, up to the end of its last answer.
+#[cfg(unix)]
+fn read_answer() -> Vec<u8> {
+    let deadline = std::time::Instant::now() + ANSWER_WITHIN;
+    let mut answer = Vec::new();
+    while !is_complete(&answer) {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let mut chunk = [0u8; 256];
+        // SAFETY: `select` gets a valid set with an open descriptor, and `read` a
+        // buffer of the given length. (Not `poll`: macOS can't use it on terminals.)
+        let read = unsafe {
+            let mut set: libc::fd_set = std::mem::zeroed();
+            libc::FD_SET(libc::STDIN_FILENO, &mut set);
+            let mut timeout = libc::timeval {
+                tv_sec: left.as_secs() as libc::time_t,
+                tv_usec: left.subsec_micros() as libc::suseconds_t,
+            };
+            let none = std::ptr::null_mut();
+            if libc::select(libc::STDIN_FILENO + 1, &mut set, none, none, &mut timeout) <= 0 {
+                break;
+            }
+            libc::read(libc::STDIN_FILENO, chunk.as_mut_ptr().cast(), chunk.len())
+        };
+        if read <= 0 {
+            break;
+        }
+        answer.extend_from_slice(&chunk[..read as usize]);
+    }
+    answer
+}
+
+/// Whether the answer to the last request is there: `ESC [ ? numbers c`.
+#[cfg(unix)]
+fn is_complete(answer: &[u8]) -> bool {
+    let start = answer.windows(3).position(|w| w == b"\x1b[?");
+    start.is_some_and(|start| answer[start..].contains(&b'c'))
+}
+
+/// The first picture (from 0) that the terminal accepted.
+#[cfg(unix)]
+fn accepted(answer: &[u8]) -> Option<usize> {
+    let answer = String::from_utf8_lossy(answer);
+    (0..2).find(|i| answer.contains(&format!("\x1b_Gi={};OK", i + 1)))
+}
+
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 static RAW_BYTES: AtomicU64 = AtomicU64::new(0);
 static SENT_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -70,7 +175,6 @@ static LAST_US: AtomicU64 = AtomicU64::new(0);
 static MEDIUM: AtomicU64 = AtomicU64::new(0);
 
 fn now_us() -> u64 {
-    use std::sync::OnceLock;
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     START
         .get_or_init(std::time::Instant::now)
@@ -132,65 +236,34 @@ enum Leftover {
 impl Encoder {
     pub fn new() -> Self {
         Self {
-            medium: Medium::from_env(),
+            medium: Medium::choose(),
             seq: 0,
             leftovers: VecDeque::new(),
         }
     }
 
+    /// Settles how pictures reach the terminal, when pixel mode starts: the host
+    /// may have asked the terminal since.
+    pub fn choose_medium(&mut self) {
+        self.medium = Medium::choose();
+    }
+
     /// Appends the escape sequences that show `picture` over its cells,
-    /// starting at the cursor (which doesn't move).
-    pub fn encode(&mut self, picture: &Picture, buf: &mut Vec<u8>) -> std::io::Result<()> {
+    /// starting at the cursor (which doesn't move), in the colors of `rgb`.
+    pub fn encode(
+        &mut self,
+        picture: &Picture,
+        rgb: &[u8],
+        buf: &mut Vec<u8>,
+    ) -> std::io::Result<()> {
         self.seq += 1;
         let keys = format!(
             "a=T,f=24,s={},v={},i={IMAGE_ID},p=1,c={},r={},C=1,q=2,z={Z_INDEX}",
             picture.width, picture.height, picture.cols, picture.rows
         );
-        match self.medium {
-            Medium::Direct => {
-                let mut z = flate2::write::ZlibEncoder::new(
-                    Vec::with_capacity(picture.rgb.len() / 2),
-                    flate2::Compression::fast(),
-                );
-                z.write_all(&picture.rgb)?;
-                let payload = BASE64.encode(z.finish()?);
-                let chunks: Vec<&[u8]> = payload.as_bytes().chunks(CHUNK).collect();
-                for (i, chunk) in chunks.iter().enumerate() {
-                    let more = u8::from(i + 1 < chunks.len());
-                    if i == 0 {
-                        write!(buf, "\x1b_G{keys},o=z,m={more};")?;
-                    } else {
-                        write!(buf, "\x1b_Gm={more};")?;
-                    }
-                    buf.extend_from_slice(chunk);
-                    buf.extend_from_slice(b"\x1b\\");
-                }
-            }
-            Medium::TempFile => {
-                // kitty reads only temp files whose name says what they are.
-                let path = std::env::temp_dir().join(format!(
-                    "tty-graphics-protocol-tplay-{}-{}.rgb",
-                    std::process::id(),
-                    self.seq
-                ));
-                std::fs::write(&path, &picture.rgb)?;
-                let payload = BASE64.encode(path.to_string_lossy().as_bytes());
-                write!(buf, "\x1b_G{keys},t=t;{payload}\x1b\\")?;
-                self.remember(Leftover::File(path));
-            }
-            #[cfg(unix)]
-            Medium::SharedMemory => {
-                let name = format!("/tplay-{}-{}", std::process::id(), self.seq);
-                let cname = std::ffi::CString::new(name.clone()).map_err(std::io::Error::other)?;
-                write_shared_memory(&cname, &picture.rgb)?;
-                let payload = BASE64.encode(name.as_bytes());
-                write!(
-                    buf,
-                    "\x1b_G{keys},t=s,S={};{payload}\x1b\\",
-                    picture.rgb.len()
-                )?;
-                self.remember(Leftover::Shm(cname));
-            }
+        let name = self.seq.to_string();
+        if let Some(leftover) = transmit(self.medium, &name, &keys, rgb, buf)? {
+            self.remember(leftover);
         }
         Ok(())
     }
@@ -203,6 +276,59 @@ impl Encoder {
             if let Some(old) = self.leftovers.pop_front() {
                 remove(old);
             }
+        }
+    }
+}
+
+/// Appends the escape sequences that hand `rgb` over by `medium`. Returns what the
+/// terminal should remove once it has read it.
+fn transmit(
+    medium: Medium,
+    name: &str,
+    keys: &str,
+    rgb: &[u8],
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<Leftover>> {
+    match medium {
+        Medium::Direct => {
+            let mut z = flate2::write::ZlibEncoder::new(
+                Vec::with_capacity(rgb.len() / 2),
+                flate2::Compression::fast(),
+            );
+            z.write_all(rgb)?;
+            let payload = BASE64.encode(z.finish()?);
+            let chunks: Vec<&[u8]> = payload.as_bytes().chunks(CHUNK).collect();
+            for (i, chunk) in chunks.iter().enumerate() {
+                let more = u8::from(i + 1 < chunks.len());
+                if i == 0 {
+                    write!(buf, "\x1b_G{keys},o=z,m={more};")?;
+                } else {
+                    write!(buf, "\x1b_Gm={more};")?;
+                }
+                buf.extend_from_slice(chunk);
+                buf.extend_from_slice(b"\x1b\\");
+            }
+            Ok(None)
+        }
+        Medium::TempFile => {
+            // kitty reads only temp files whose name says what they are.
+            let path = std::env::temp_dir().join(format!(
+                "tty-graphics-protocol-tplay-{}-{name}.rgb",
+                std::process::id()
+            ));
+            std::fs::write(&path, rgb)?;
+            let payload = BASE64.encode(path.to_string_lossy().as_bytes());
+            write!(buf, "\x1b_G{keys},t=t;{payload}\x1b\\")?;
+            Ok(Some(Leftover::File(path)))
+        }
+        #[cfg(unix)]
+        Medium::SharedMemory => {
+            let name = format!("/tplay-{}-{name}", std::process::id());
+            let cname = std::ffi::CString::new(name.clone()).map_err(std::io::Error::other)?;
+            write_shared_memory(&cname, rgb)?;
+            let payload = BASE64.encode(name.as_bytes());
+            write!(buf, "\x1b_G{keys},t=s,S={};{payload}\x1b\\", rgb.len())?;
+            Ok(Some(Leftover::Shm(cname)))
         }
     }
 }
@@ -271,5 +397,29 @@ fn write_shared_memory(name: &std::ffi::CStr, data: &[u8]) -> std::io::Result<()
             libc::shm_unlink(name.as_ptr());
         }
         result
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_understands_what_the_terminal_answers() {
+        // On this computer, over ssh (no shared memory), and no pictures at all.
+        let both = b"\x1b_Gi=1;OK\x1b\\\x1b_Gi=2;OK\x1b\\\x1b[?62;c";
+        let remote = b"\x1b_Gi=1;EBADF:no\x1b\\\x1b_Gi=2;OK\x1b\\\x1b[?62;c";
+        let neither = b"\x1b[?1;2c";
+        for (answer, expected) in [
+            (&both[..], Some(0)),
+            (&remote[..], Some(1)),
+            (&neither[..], None),
+            (b"", None),
+        ] {
+            assert_eq!(accepted(answer), expected);
+            assert_eq!(is_complete(answer), !answer.is_empty());
+        }
+        // Not yet: the last answer is still on its way.
+        assert!(!is_complete(&both[..both.len() - 1]));
     }
 }

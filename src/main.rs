@@ -1,14 +1,14 @@
 //! The `tplay` command: parses the command line and plays with the library.
 use clap::{CommandFactory, Parser, error::ErrorKind};
 use crossterm::{
-    cursor::{Hide, Show},
+    cursor::{Hide, MoveTo, Show},
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
-    style::ResetColor,
+    style::{Print, ResetColor},
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, SetTitle},
 };
 use std::io::{IsTerminal, Read, stdin, stdout};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tplay::{DEFAULT_CHAR_MAP, MyError, Options, Player, Rect, modes};
 
 /// Seek steps: arrow keys, and j/l (as on YouTube).
@@ -56,8 +56,8 @@ struct Args {
     /// Custom characters to draw with, from darkest to brightest
     #[arg(short, long, default_value = DEFAULT_CHAR_MAP)]
     char_map: String,
-    /// Picture mode to start in, as the keys 0-9 (5: sharpest) [default: 0, ASCII]
-    #[arg(short, long, value_name = "0-9", value_parser = clap::value_parser!(u32).range(0..=9))]
+    /// Picture mode to start in, as the keys 0-9 (5: sharpest), or 10: real pixels, as the key v [default: 0, ASCII]
+    #[arg(short, long, value_name = "0-10", value_parser = clap::value_parser!(u32).range(0..=10))]
     mode: Option<u32>,
     /// Grayscale mode
     #[arg(short, long, default_value = "false")]
@@ -115,7 +115,7 @@ fn main() -> Result<(), MyError> {
                 .map_err(|err| MyError::Application(format!("invalid --fps {fps:?}: {err}")))
         })
         .transpose()?;
-    let options = Options {
+    let mut options = Options {
         browser: (args.browser != "none").then(|| args.browser.clone()),
         fps,
         loop_playback: args.loop_playback,
@@ -142,13 +142,14 @@ fn main() -> Result<(), MyError> {
         Clear(ClearType::All)
     )?;
     terminal::enable_raw_mode()?;
+    let mut controls = Controls::new(options.gray, options.start_mode);
+    options.start_mode = Some(controls.mode);
     let result = play_fullscreen(
         |screen| match piped {
             Some(piped) => Player::start_reader(piped, &options, screen),
             None => Player::start(input.unwrap_or_default(), &options, screen),
         },
-        options.gray,
-        options.start_mode,
+        &mut controls,
     );
     let _ = terminal::disable_raw_mode();
     let _ = execute!(
@@ -199,11 +200,84 @@ fn take_piped_input() -> std::io::Result<Box<dyn Read + Send>> {
     Ok(Box::new(stdin()))
 }
 
+/// Said when the terminal can't show real pixels, and for how long.
+const NO_PIXELS: &str = " No real pixels in this terminal: they need kitty, Ghostty or WezTerm ";
+const NOTICE_TIME: Duration = Duration::from_secs(4);
+
+/// What the keys have set, as far as the player doesn't keep track of it.
+struct Controls {
+    gray: bool,
+    mode: u32,
+    /// The mode to go back to from real pixels.
+    text_mode: u32,
+    /// Say that there are no real pixels.
+    notice_due: bool,
+    /// The notice is on the screen until then.
+    notice_until: Option<Instant>,
+}
+
+impl Controls {
+    /// Needs raw mode: starting with real pixels asks the terminal about them.
+    fn new(gray: bool, start_mode: Option<u32>) -> Self {
+        let wanted = start_mode.unwrap_or(modes::CUSTOM);
+        let text_mode = if wanted == modes::PIXELS {
+            modes::SEXTANT
+        } else {
+            wanted
+        };
+        let mut controls = Self {
+            gray,
+            mode: text_mode,
+            text_mode,
+            notice_due: false,
+            notice_until: None,
+        };
+        if wanted == modes::PIXELS {
+            controls.toggle_pixels();
+        }
+        controls
+    }
+
+    /// Real pixels and back, if the terminal can show them.
+    fn toggle_pixels(&mut self) {
+        if self.mode == modes::PIXELS {
+            self.mode = self.text_mode;
+        } else if tplay::pixels_supported() {
+            self.mode = modes::PIXELS;
+        } else {
+            self.notice_due = true;
+        }
+    }
+
+    /// Shows the notice on the first line, and takes it away when its time is up.
+    fn update_notice(&mut self, player: &Player) -> Result<(), MyError> {
+        if std::mem::take(&mut self.notice_due) {
+            let (width, _) = terminal::size()?;
+            let text: String = NO_PIXELS.chars().take(width as usize).collect();
+            player.set_overlays(&[Rect {
+                x: 0,
+                y: 0,
+                width: text.len() as u16,
+                height: 1,
+            }]);
+            let _lock = player.output_lock();
+            execute!(stdout(), MoveTo(0, 0), ResetColor, Print(text))?;
+            self.notice_until = Some(Instant::now() + NOTICE_TIME);
+        } else if self
+            .notice_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.notice_until = None;
+            player.set_overlays(&[]);
+        }
+        Ok(())
+    }
+}
+
 /// Plays into the whole screen until the viewer quits or playback ends.
 fn play_fullscreen(
     start: impl FnOnce(Rect) -> Player,
-    mut gray: bool,
-    start_mode: Option<u32>,
+    controls: &mut Controls,
 ) -> Result<(), MyError> {
     let (width, height) = terminal::size()?;
     let player = start(Rect {
@@ -212,17 +286,14 @@ fn play_fullscreen(
         width,
         height,
     });
-    // The display mode, and the text mode to go back to from pixels.
-    let mut mode = start_mode.unwrap_or(0);
-    let mut text_mode = mode;
     while !player.is_finished() {
+        controls.update_notice(&player)?;
         if !event::poll(Duration::from_millis(50))? {
             continue;
         }
         match event::read()? {
             Event::Key(key)
-                if key.kind == KeyEventKind::Press
-                    && !handle_key(&player, key, &mut gray, &mut mode, &mut text_mode) =>
+                if key.kind == KeyEventKind::Press && !handle_key(&player, key, controls) =>
             {
                 player.stop();
                 break;
@@ -242,35 +313,25 @@ fn play_fullscreen(
 }
 
 /// Applies a key to the player; returns false to quit.
-fn handle_key(
-    player: &Player,
-    key: KeyEvent,
-    gray: &mut bool,
-    mode: &mut u32,
-    text_mode: &mut u32,
-) -> bool {
+fn handle_key(player: &Player, key: KeyEvent, controls: &mut Controls) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
         KeyCode::Char('q' | 'Q') | KeyCode::Esc => return false,
         KeyCode::Char('c') if ctrl => return false,
         KeyCode::Char(' ') => player.toggle_pause(),
         KeyCode::Char(digit @ '0'..='9') => {
-            *mode = digit as u32 - '0' as u32;
-            *text_mode = *mode;
-            player.set_mode(*mode);
+            controls.mode = digit as u32 - '0' as u32;
+            controls.text_mode = controls.mode;
+            player.set_mode(controls.mode);
         }
         // Real pixels (kitty graphics protocol) and back.
         KeyCode::Char('v') => {
-            *mode = if *mode == modes::PIXELS {
-                *text_mode
-            } else {
-                modes::PIXELS
-            };
-            player.set_mode(*mode);
+            controls.toggle_pixels();
+            player.set_mode(controls.mode);
         }
         KeyCode::Char('g' | 'G') => {
-            *gray = !*gray;
-            player.set_gray(*gray);
+            controls.gray = !controls.gray;
+            player.set_gray(controls.gray);
         }
         KeyCode::Char('m' | 'M') => player.toggle_mute(),
         KeyCode::Up => player.volume_up(),
