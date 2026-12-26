@@ -9,6 +9,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Tests](https://github.com/maxcurzi/tplay/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/maxcurzi/tplay/actions/workflows/test.yml)
 [![Aur](https://img.shields.io/aur/version/tplay-git)](https://aur.archlinux.org/packages/tplay-git)
+[![CodeRabbit Pull Request Reviews](https://img.shields.io/coderabbit/prs/github/maxcurzi/tplay?utm_source=oss&utm_medium=github&utm_campaign=maxcurzi%2Ftplay&labelColor=171717&color=FF570A&link=https%3A%2F%2Fcoderabbit.ai&label=CodeRabbit+Reviews)](https://coderabbit.ai)
 
 View images, videos (files or YouTube links), webcam, etc directly in the terminal, as ASCII art or as colored blocks that come close to real video. All images you see [below](#features) are just made by characters on the terminal command line, drawn really fast.
 
