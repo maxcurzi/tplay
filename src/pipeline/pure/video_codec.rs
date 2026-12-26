@@ -1,0 +1,831 @@
+//! Pure-Rust video codec decoders unified behind [`VideoCodecDecoder`]:
+//! H.264 (`rusty_h264-decoder`), HEVC (`rust_h265`), VP9 (`rusty_vp9`),
+//! AV1 (`rusty_av1d`), and MJPEG (`image`).
+
+use crate::common::errors::{ERROR_OPENING_VIDEO, MyError};
+use crate::pipeline::pure::container::{VideoCodec, VideoTrackInfo};
+use crate::pipeline::pure::convert::{ChromaLayout, DecodedPicture, PlaneSamples, RawVideoFrame};
+use rust_h265::{
+    Decoder as HevcInner, PixelData as HevcPixelData, parse_annex_b, parse_hvcc, parse_nal,
+};
+use rusty_av1d::rust_api::{
+    Decoder as Av1Inner, Picture as Av1Picture, PixelLayout as Av1PixelLayout,
+    PlanarImageComponent, Settings as Av1Settings, pixel as av1_pixel,
+};
+use rusty_h264_common::YuvFrame;
+use rusty_h264_decoder::Decoder as H264Inner;
+use rusty_vp9::{DecodedFrame as Vp9Frame, Error as Vp9Error, Vp9Decoder};
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+use yuv::{YuvRange, YuvStandardMatrix};
+
+/// Trait implemented by each pure-Rust compressed video decoder.
+pub(crate) trait VideoCodecDecoder: Send {
+    /// Submits one compressed packet and appends any newly available display-order frames.
+    fn decode_packet(&mut self, data: &[u8], pts_secs: Option<f64>, out: &mut Vec<DecodedPicture>);
+    /// Drains all buffered frames at end-of-stream.
+    fn flush(&mut self, out: &mut Vec<DecodedPicture>);
+    /// Clears internal decoder state for seeking or replay.
+    fn reset(&mut self);
+}
+
+/// Builds a pure-Rust decoder for `info`.
+pub(crate) fn create_decoder(info: &VideoTrackInfo) -> Result<Box<dyn VideoCodecDecoder>, MyError> {
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4));
+    match info.codec {
+        VideoCodec::H264 => Ok(Box::new(H264Decoder::new(&info.extra_data))),
+        VideoCodec::Hevc => Ok(Box::new(HevcDecoder::new(&info.extra_data, threads))),
+        VideoCodec::Vp9 => Ok(Box::new(Vp9CodecDecoder::new())),
+        VideoCodec::Av1 => Ok(Box::new(Av1Decoder::new(threads as u32)?)),
+        VideoCodec::Mjpeg => Ok(Box::new(MjpegDecoder)),
+    }
+}
+
+// --------------------------------------------------------------------------- H.264
+
+struct H264Decoder {
+    inner: H264Inner,
+    nal_length_size: usize,
+    is_avcc: bool,
+    param_sets_annex_b: Vec<u8>,
+    sent_param_sets: bool,
+    reorder_depth: usize,
+    reorder_buf: Vec<(i32, Option<f64>, YuvFrame)>,
+    au_buf: Vec<u8>,
+}
+
+impl H264Decoder {
+    fn new(avcc_extra: &[u8]) -> Self {
+        let is_avcc = avcc_extra.len() >= 7 && avcc_extra[0] == 1;
+        let (nal_length_size, param_sets_annex_b, profile_idc) = parse_avcc_extra(avcc_extra);
+        // Constrained Baseline (66) has no B-frames, so emit immediately.
+        let reorder_depth = if profile_idc == Some(66) { 0 } else { 4 };
+        Self {
+            inner: H264Inner::new(),
+            nal_length_size,
+            is_avcc,
+            param_sets_annex_b,
+            sent_param_sets: false,
+            reorder_depth,
+            reorder_buf: Vec::new(),
+            au_buf: Vec::new(),
+        }
+    }
+
+    fn flush_reorder(&mut self, out: &mut Vec<DecodedPicture>) {
+        self.reorder_buf.sort_by_key(|(poc, _, _)| *poc);
+        for (_, pts_secs, frame) in self.reorder_buf.drain(..) {
+            out.push(h264_frame_to_pic(frame, pts_secs));
+        }
+    }
+
+    fn push_decoded(
+        &mut self,
+        poc: i32,
+        pts_secs: Option<f64>,
+        frame: YuvFrame,
+        out: &mut Vec<DecodedPicture>,
+    ) {
+        if self.reorder_depth == 0 {
+            out.push(h264_frame_to_pic(frame, pts_secs));
+            return;
+        }
+        self.reorder_buf.push((poc, pts_secs, frame));
+        if self.reorder_buf.len() > self.reorder_depth {
+            self.reorder_buf.sort_by_key(|(p, _, _)| *p);
+            let (_, pts, f) = self.reorder_buf.remove(0);
+            out.push(h264_frame_to_pic(f, pts));
+        }
+    }
+}
+
+impl VideoCodecDecoder for H264Decoder {
+    fn decode_packet(&mut self, data: &[u8], pts_secs: Option<f64>, out: &mut Vec<DecodedPicture>) {
+        self.au_buf.clear();
+        if !self.sent_param_sets && !self.param_sets_annex_b.is_empty() {
+            self.au_buf.extend_from_slice(&self.param_sets_annex_b);
+            self.sent_param_sets = true;
+        }
+        let is_idr =
+            convert_avcc_to_annex_b(data, self.nal_length_size, self.is_avcc, &mut self.au_buf);
+        if is_idr && !self.reorder_buf.is_empty() {
+            self.flush_reorder(out);
+        }
+        if self.au_buf.is_empty() {
+            return;
+        }
+        if let Ok(Some(frame)) = self.inner.decode(&self.au_buf) {
+            let poc = self.inner.last_poc();
+            self.push_decoded(poc, pts_secs, frame, out);
+        }
+    }
+
+    fn flush(&mut self, out: &mut Vec<DecodedPicture>) {
+        while let Some(frame) = self.inner.flush() {
+            let poc = self.inner.last_poc();
+            self.push_decoded(poc, None, frame, out);
+        }
+        self.flush_reorder(out);
+    }
+
+    fn reset(&mut self) {
+        self.inner = H264Inner::new();
+        self.sent_param_sets = false;
+        self.reorder_buf.clear();
+    }
+}
+
+fn h264_frame_to_pic(frame: YuvFrame, pts_secs: Option<f64>) -> DecodedPicture {
+    let w = frame.width as u32;
+    let h = frame.height as u32;
+    let cw = (w as usize).div_ceil(2);
+    DecodedPicture::Yuv(RawVideoFrame {
+        width: w,
+        height: h,
+        layout: ChromaLayout::Yuv420,
+        samples: PlaneSamples::U8 {
+            y: frame.y,
+            u: frame.u,
+            v: frame.v,
+            y_stride: frame.width,
+            uv_stride: cw,
+        },
+        range: YuvRange::Limited,
+        matrix: if h >= 720 {
+            YuvStandardMatrix::Bt709
+        } else {
+            YuvStandardMatrix::Bt601
+        },
+        pts_secs,
+    })
+}
+
+/// Parses an ISO/IEC 14496-15 `AVCDecoderConfigurationRecord` into
+/// `(nal_length_size, annex_b_sps_pps, profile_idc)`.
+fn parse_avcc_extra(extra: &[u8]) -> (usize, Vec<u8>, Option<u8>) {
+    if extra.len() < 7 || extra[0] != 1 {
+        return (4, Vec::new(), None);
+    }
+    let profile_idc = Some(extra[1]);
+    let length_size = ((extra[4] & 0x03) + 1) as usize;
+    let mut annex_b = Vec::new();
+    let mut off = 6usize;
+    let sps_count = (extra[5] & 0x1F) as usize;
+    for _ in 0..sps_count {
+        if off + 2 > extra.len() {
+            break;
+        }
+        let len = u16::from_be_bytes([extra[off], extra[off + 1]]) as usize;
+        off += 2;
+        if off + len > extra.len() {
+            break;
+        }
+        annex_b.extend_from_slice(&[0, 0, 0, 1]);
+        annex_b.extend_from_slice(&extra[off..off + len]);
+        off += len;
+    }
+    if off < extra.len() {
+        let pps_count = extra[off] as usize;
+        off += 1;
+        for _ in 0..pps_count {
+            if off + 2 > extra.len() {
+                break;
+            }
+            let len = u16::from_be_bytes([extra[off], extra[off + 1]]) as usize;
+            off += 2;
+            if off + len > extra.len() {
+                break;
+            }
+            annex_b.extend_from_slice(&[0, 0, 0, 1]);
+            annex_b.extend_from_slice(&extra[off..off + len]);
+            off += len;
+        }
+    }
+    (length_size, annex_b, profile_idc)
+}
+
+/// Converts length-prefixed AVCC NALs into Annex-B (or passes through if the
+/// stream is not AVCC and starts with an Annex-B start code).
+/// Returns `true` if the access unit contains an IDR slice (NAL type 5).
+fn convert_avcc_to_annex_b(
+    data: &[u8],
+    length_size: usize,
+    force_avcc: bool,
+    out: &mut Vec<u8>,
+) -> bool {
+    if !force_avcc && (data.starts_with(&[0, 0, 0, 1]) || data.starts_with(&[0, 0, 1])) {
+        out.extend_from_slice(data);
+        return contains_annex_b_idr(data);
+    }
+    let mut off = 0usize;
+    let mut is_idr = false;
+    while off + length_size <= data.len() {
+        let mut nal_len = 0usize;
+        for &b in &data[off..off + length_size] {
+            nal_len = (nal_len << 8) | b as usize;
+        }
+        off += length_size;
+        if nal_len == 0 || off + nal_len > data.len() {
+            break;
+        }
+        let nal = &data[off..off + nal_len];
+        if (nal[0] & 0x1F) == 5 {
+            is_idr = true;
+        }
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(nal);
+        off += nal_len;
+    }
+    is_idr
+}
+
+fn contains_annex_b_idr(data: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 4 <= data.len() {
+        let hdr_off = if data[i..].starts_with(&[0, 0, 0, 1]) {
+            Some(i + 4)
+        } else if data[i..].starts_with(&[0, 0, 1]) {
+            Some(i + 3)
+        } else {
+            None
+        };
+        if let Some(pos) = hdr_off {
+            if let Some(&b) = data.get(pos) {
+                if (b & 0x1F) == 5 {
+                    return true;
+                }
+            }
+            i = pos;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+// --------------------------------------------------------------------------- HEVC
+
+#[derive(Copy, Clone)]
+struct MinPts(f64);
+
+impl PartialEq for MinPts {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.total_cmp(&other.0) == Ordering::Equal
+    }
+}
+
+impl Eq for MinPts {}
+
+impl PartialOrd for MinPts {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MinPts {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.0.total_cmp(&self.0)
+    }
+}
+
+struct HevcDecoder {
+    inner: HevcInner,
+    threads: usize,
+    length_size: u8,
+    is_hvcc: bool,
+    param_sets: Vec<Vec<u8>>,
+    sent_param_sets: bool,
+    pending_pts: BinaryHeap<MinPts>,
+    last_pts: Option<f64>,
+}
+
+impl HevcDecoder {
+    fn new(hvcc_extra: &[u8], threads: usize) -> Self {
+        let is_hvcc = hvcc_extra.len() >= 23;
+        let (length_size, param_sets) = parse_hvcc_extra(hvcc_extra);
+        Self {
+            inner: HevcInner::new().with_display_order().with_threads(threads),
+            threads,
+            length_size,
+            is_hvcc,
+            param_sets,
+            sent_param_sets: false,
+            pending_pts: BinaryHeap::new(),
+            last_pts: None,
+        }
+    }
+
+    fn feed_param_sets(&mut self) {
+        if self.sent_param_sets {
+            return;
+        }
+        self.sent_param_sets = true;
+        for nal_bytes in &self.param_sets {
+            if let Some(nal) = parse_nal(nal_bytes) {
+                let _ = self.inner.decode_nal(&nal);
+            }
+        }
+    }
+
+    fn drain_outputs(&mut self, out: &mut Vec<DecodedPicture>) {
+        while let Some(frame) = self.inner.next_output() {
+            let pts = self.pending_pts.pop().map(|p| p.0).or(self.last_pts);
+            self.last_pts = pts;
+            out.push(hevc_frame_to_pic(frame, pts));
+        }
+    }
+}
+
+impl VideoCodecDecoder for HevcDecoder {
+    fn decode_packet(&mut self, data: &[u8], pts_secs: Option<f64>, out: &mut Vec<DecodedPicture>) {
+        self.feed_param_sets();
+        if let Some(pts) = pts_secs {
+            self.pending_pts.push(MinPts(pts));
+        }
+        let nals =
+            if !self.is_hvcc && (data.starts_with(&[0, 0, 0, 1]) || data.starts_with(&[0, 0, 1])) {
+                parse_annex_b(data)
+            } else {
+                parse_hvcc(data, self.length_size)
+            };
+        for nal in &nals {
+            let _ = self.inner.decode_nal(nal);
+            self.drain_outputs(out);
+        }
+    }
+
+    fn flush(&mut self, out: &mut Vec<DecodedPicture>) {
+        self.drain_outputs(out);
+        while let Some(frame) = self.inner.flush() {
+            let pts = self.pending_pts.pop().map(|p| p.0).or(self.last_pts);
+            self.last_pts = pts;
+            out.push(hevc_frame_to_pic(frame, pts));
+        }
+    }
+
+    fn reset(&mut self) {
+        self.inner = HevcInner::new()
+            .with_display_order()
+            .with_threads(self.threads);
+        self.sent_param_sets = false;
+        self.pending_pts.clear();
+        self.last_pts = None;
+    }
+}
+
+fn parse_hvcc_extra(extra: &[u8]) -> (u8, Vec<Vec<u8>>) {
+    if extra.len() < 23 {
+        return (4, Vec::new());
+    }
+    let length_size = (extra[21] & 0x03) + 1;
+    let num_arrays = extra[22] as usize;
+    let mut off = 23usize;
+    let mut nals = Vec::new();
+    for _ in 0..num_arrays {
+        if off + 3 > extra.len() {
+            break;
+        }
+        let count = u16::from_be_bytes([extra[off + 1], extra[off + 2]]) as usize;
+        off += 3;
+        for _ in 0..count {
+            if off + 2 > extra.len() {
+                break;
+            }
+            let len = u16::from_be_bytes([extra[off], extra[off + 1]]) as usize;
+            off += 2;
+            if off + len > extra.len() {
+                break;
+            }
+            nals.push(extra[off..off + len].to_vec());
+            off += len;
+        }
+    }
+    (length_size, nals)
+}
+
+fn hevc_frame_to_pic(frame: rust_h265::Frame, pts_secs: Option<f64>) -> DecodedPicture {
+    let w = frame.width;
+    let h = frame.height;
+    let layout = match frame.chroma_format_idc {
+        0 => ChromaLayout::Gray,
+        2 => ChromaLayout::Yuv422,
+        3 => ChromaLayout::Yuv444,
+        _ => ChromaLayout::Yuv420,
+    };
+    let cw = match layout {
+        ChromaLayout::Gray => 0,
+        ChromaLayout::Yuv444 => w as usize,
+        _ => (w as usize).div_ceil(2),
+    };
+    let target_bit_depth = frame.bit_depth.clamp(8, 16);
+    let samples = match (frame.y, frame.u, frame.v) {
+        (HevcPixelData::U8(y), HevcPixelData::U8(u), HevcPixelData::U8(v)) => PlaneSamples::U8 {
+            y,
+            u,
+            v,
+            y_stride: w as usize,
+            uv_stride: cw,
+        },
+        (y, u, v) => PlaneSamples::U16 {
+            y: hevc_to_u16(y, target_bit_depth),
+            u: hevc_to_u16(u, target_bit_depth),
+            v: hevc_to_u16(v, target_bit_depth),
+            y_stride: w as usize,
+            uv_stride: cw,
+            bit_depth: target_bit_depth,
+        },
+    };
+    DecodedPicture::Yuv(RawVideoFrame {
+        width: w,
+        height: h,
+        layout,
+        samples,
+        range: YuvRange::Limited,
+        matrix: if h >= 720 {
+            YuvStandardMatrix::Bt709
+        } else {
+            YuvStandardMatrix::Bt601
+        },
+        pts_secs,
+    })
+}
+
+fn hevc_to_u16(data: HevcPixelData, target_bit_depth: u8) -> Vec<u16> {
+    let shift = target_bit_depth.saturating_sub(8);
+    match data {
+        HevcPixelData::U8(v) => v.into_iter().map(|s| u16::from(s) << shift).collect(),
+        HevcPixelData::U16(v) => v,
+    }
+}
+
+// --------------------------------------------------------------------------- VP9
+
+struct Vp9CodecDecoder {
+    inner: Vp9Decoder,
+}
+
+impl Vp9CodecDecoder {
+    fn new() -> Self {
+        Self {
+            inner: Vp9Decoder::new(),
+        }
+    }
+
+    fn drain(&mut self, out: &mut Vec<DecodedPicture>, stop_on_eof: bool) {
+        loop {
+            match self.inner.next_frame() {
+                Ok(frame) => out.push(vp9_frame_to_pic(frame)),
+                Err(Vp9Error::Again) => break,
+                Err(Vp9Error::Eof) if stop_on_eof => break,
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+impl VideoCodecDecoder for Vp9CodecDecoder {
+    fn decode_packet(&mut self, data: &[u8], pts_secs: Option<f64>, out: &mut Vec<DecodedPicture>) {
+        let pts_us = pts_secs.map(|s| (s * 1_000_000.0).round() as i64);
+        if self.inner.push(data, pts_us).is_err() {
+            return;
+        }
+        self.drain(out, false);
+    }
+
+    fn flush(&mut self, out: &mut Vec<DecodedPicture>) {
+        self.inner.flush();
+        self.drain(out, true);
+    }
+
+    fn reset(&mut self) {
+        self.inner = Vp9Decoder::new();
+    }
+}
+
+fn vp9_frame_to_pic(frame: Vp9Frame) -> DecodedPicture {
+    let layout = match (frame.subsampling_x, frame.subsampling_y) {
+        (0, 0) => ChromaLayout::Yuv444,
+        (1, 0) => ChromaLayout::Yuv422,
+        _ => ChromaLayout::Yuv420,
+    };
+    let pts_secs = frame.pts.map(|us| us as f64 / 1_000_000.0);
+    let y_stride = frame
+        .strides
+        .first()
+        .copied()
+        .unwrap_or(frame.width as usize);
+    let uv_stride = frame.strides.get(1).copied().unwrap_or(0);
+    let samples = if frame.bit_depth <= 8 && frame.planes.len() >= 3 {
+        let mut planes = frame.planes.into_iter();
+        let y = planes.next().unwrap_or_default();
+        let u = planes.next().unwrap_or_default();
+        let v = planes.next().unwrap_or_default();
+        PlaneSamples::U8 {
+            y,
+            u,
+            v,
+            y_stride,
+            uv_stride,
+        }
+    } else {
+        let to_u16 = |b: Vec<u8>| -> Vec<u16> {
+            b.chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect()
+        };
+        let mut planes = frame.planes.into_iter();
+        let y = to_u16(planes.next().unwrap_or_default());
+        let u = to_u16(planes.next().unwrap_or_default());
+        let v = to_u16(planes.next().unwrap_or_default());
+        PlaneSamples::U16 {
+            y,
+            u,
+            v,
+            y_stride: y_stride / 2,
+            uv_stride: uv_stride / 2,
+            bit_depth: frame.bit_depth.clamp(8, 16) as u8,
+        }
+    };
+    DecodedPicture::Yuv(RawVideoFrame {
+        width: frame.width,
+        height: frame.height,
+        layout,
+        samples,
+        range: YuvRange::Limited,
+        matrix: if frame.height >= 720 {
+            YuvStandardMatrix::Bt709
+        } else {
+            YuvStandardMatrix::Bt601
+        },
+        pts_secs,
+    })
+}
+
+// --------------------------------------------------------------------------- AV1
+
+struct Av1Decoder {
+    inner: Av1Inner,
+    threads: u32,
+}
+
+impl Av1Decoder {
+    fn new(threads: u32) -> Result<Self, MyError> {
+        let mut settings = Av1Settings::new();
+        settings.set_n_threads(threads);
+        let inner = Av1Inner::with_settings(&settings).map_err(|e| {
+            MyError::Application(format!("{ERROR_OPENING_VIDEO}: AV1 init failed ({e:?})"))
+        })?;
+        Ok(Self { inner, threads })
+    }
+
+    fn drain_pictures(&mut self, out: &mut Vec<DecodedPicture>) {
+        while let Ok(pic) = self.inner.get_picture() {
+            if let Some(decoded) = av1_picture_to_pic(&pic) {
+                out.push(decoded);
+            }
+        }
+    }
+}
+
+impl VideoCodecDecoder for Av1Decoder {
+    fn decode_packet(&mut self, data: &[u8], pts_secs: Option<f64>, out: &mut Vec<DecodedPicture>) {
+        // Ensure no prior pending data remains before calling send_data (which asserts None).
+        if let Err(err) = self.inner.send_pending_data() {
+            if is_try_again(&err) {
+                self.reset();
+            }
+        }
+        let pts_us = pts_secs.map(|s| (s * 1_000_000.0).round() as i64);
+        match self
+            .inner
+            .send_data(data.to_vec().into_boxed_slice(), None, pts_us, None)
+        {
+            Ok(()) => self.drain_pictures(out),
+            Err(err) if is_try_again(&err) => {
+                // Drain output queue and retry pending input until accepted or error.
+                let mut still_pending = true;
+                for _ in 0..64 {
+                    self.drain_pictures(out);
+                    match self.inner.send_pending_data() {
+                        Ok(()) => {
+                            still_pending = false;
+                            break;
+                        }
+                        Err(e) if is_try_again(&e) => continue,
+                        Err(_) => {
+                            still_pending = false;
+                            break;
+                        }
+                    }
+                }
+                self.drain_pictures(out);
+                if still_pending {
+                    self.reset();
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn flush(&mut self, out: &mut Vec<DecodedPicture>) {
+        // NOTE: Do NOT call `self.inner.flush()` here — that discards buffered frames.
+        // Drain pending input (if any) and pull remaining pictures instead.
+        let _ = self.inner.send_pending_data();
+        self.drain_pictures(out);
+    }
+
+    fn reset(&mut self) {
+        self.inner.flush();
+        if let Ok(rebuilt) = Self::new(self.threads) {
+            self.inner = rebuilt.inner;
+        }
+    }
+}
+
+fn is_try_again(err: &impl std::fmt::Debug) -> bool {
+    format!("{err:?}") == "TryAgain"
+}
+
+fn av1_picture_to_pic(pic: &Av1Picture) -> Option<DecodedPicture> {
+    let w = pic.width();
+    let h = pic.height();
+    let layout = match pic.pixel_layout() {
+        Av1PixelLayout::I400 => ChromaLayout::Gray,
+        Av1PixelLayout::I422 => ChromaLayout::Yuv422,
+        Av1PixelLayout::I444 => ChromaLayout::Yuv444,
+        Av1PixelLayout::I420 => ChromaLayout::Yuv420,
+    };
+    let range = match pic.color_range() {
+        av1_pixel::YUVRange::Full => YuvRange::Full,
+        av1_pixel::YUVRange::Limited => YuvRange::Limited,
+    };
+    let matrix = match pic.matrix_coefficients() {
+        av1_pixel::MatrixCoefficients::BT709 => YuvStandardMatrix::Bt709,
+        av1_pixel::MatrixCoefficients::BT2020NonConstantLuminance
+        | av1_pixel::MatrixCoefficients::BT2020ConstantLuminance => YuvStandardMatrix::Bt2020,
+        _ => {
+            if h >= 720 {
+                YuvStandardMatrix::Bt709
+            } else {
+                YuvStandardMatrix::Bt601
+            }
+        }
+    };
+    let pts_secs = pic.timestamp().map(|us| us as f64 / 1_000_000.0);
+    let y_bytes = pic.plane(PlanarImageComponent::Y);
+    let y_stride = pic.stride(PlanarImageComponent::Y) as usize;
+    let (u_bytes, v_bytes, uv_stride) = if layout == ChromaLayout::Gray {
+        (&[][..], &[][..], 0)
+    } else {
+        (
+            pic.plane(PlanarImageComponent::U),
+            pic.plane(PlanarImageComponent::V),
+            pic.stride(PlanarImageComponent::U) as usize,
+        )
+    };
+    let bpc = pic.bits_per_component().map_or(8, |b| b.0);
+    let samples = if pic.bit_depth() <= 8 {
+        let ch = match layout {
+            ChromaLayout::Gray => 0,
+            ChromaLayout::Yuv420 => (h as usize).div_ceil(2),
+            _ => h as usize,
+        };
+        let cw = match layout {
+            ChromaLayout::Gray => 0,
+            ChromaLayout::Yuv444 => w as usize,
+            _ => (w as usize).div_ceil(2),
+        };
+        PlaneSamples::U8 {
+            y: copy_plane_u8(y_bytes, y_stride, w as usize, h as usize),
+            u: copy_plane_u8(u_bytes, uv_stride, cw, ch),
+            v: copy_plane_u8(v_bytes, uv_stride, cw, ch),
+            y_stride: w as usize,
+            uv_stride: cw,
+        }
+    } else {
+        let ch = match layout {
+            ChromaLayout::Gray => 0,
+            ChromaLayout::Yuv420 => (h as usize).div_ceil(2),
+            _ => h as usize,
+        };
+        let cw = match layout {
+            ChromaLayout::Gray => 0,
+            ChromaLayout::Yuv444 => w as usize,
+            _ => (w as usize).div_ceil(2),
+        };
+        PlaneSamples::U16 {
+            y: copy_plane_u16_le(y_bytes, y_stride, w as usize, h as usize),
+            u: copy_plane_u16_le(u_bytes, uv_stride, cw, ch),
+            v: copy_plane_u16_le(v_bytes, uv_stride, cw, ch),
+            y_stride: w as usize,
+            uv_stride: cw,
+            bit_depth: bpc.clamp(8, 16),
+        }
+    };
+    Some(DecodedPicture::Yuv(RawVideoFrame {
+        width: w,
+        height: h,
+        layout,
+        samples,
+        range,
+        matrix,
+        pts_secs,
+    }))
+}
+
+fn copy_plane_u8(src: &[u8], stride: usize, width: usize, height: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(width * height);
+    for row in 0..height {
+        let start = row * stride;
+        if let Some(slice) = src.get(start..start + width) {
+            out.extend_from_slice(slice);
+        } else {
+            out.resize(out.len() + width, 0);
+        }
+    }
+    out
+}
+
+fn copy_plane_u16_le(src: &[u8], byte_stride: usize, width: usize, height: usize) -> Vec<u16> {
+    let mut out = Vec::with_capacity(width * height);
+    let row_bytes = width * 2;
+    for row in 0..height {
+        let start = row * byte_stride;
+        if let Some(slice) = src.get(start..start + row_bytes) {
+            out.extend(
+                slice
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]])),
+            );
+        } else {
+            out.resize(out.len() + width, 0);
+        }
+    }
+    out
+}
+
+// --------------------------------------------------------------------------- MJPEG
+
+struct MjpegDecoder;
+
+impl VideoCodecDecoder for MjpegDecoder {
+    fn decode_packet(&mut self, data: &[u8], pts_secs: Option<f64>, out: &mut Vec<DecodedPicture>) {
+        if let Ok(img) = image::load_from_memory(data) {
+            out.push(DecodedPicture::Rgb {
+                image: img.into_rgb8(),
+                pts_secs,
+            });
+        }
+    }
+
+    fn flush(&mut self, _out: &mut Vec<DecodedPicture>) {}
+
+    fn reset(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_avcc_to_annex_b_and_idr_detection() {
+        let mut avcc = Vec::new();
+        // 4-byte length + non-IDR slice (type 1)
+        avcc.extend_from_slice(&3u32.to_be_bytes());
+        avcc.extend_from_slice(&[0x41, 0xAA, 0xBB]);
+        // 4-byte length + IDR slice (type 5)
+        avcc.extend_from_slice(&2u32.to_be_bytes());
+        avcc.extend_from_slice(&[0x65, 0xCC]);
+
+        let mut out = Vec::new();
+        assert!(convert_avcc_to_annex_b(&avcc, 4, true, &mut out));
+        assert_eq!(
+            out,
+            vec![0, 0, 0, 1, 0x41, 0xAA, 0xBB, 0, 0, 0, 1, 0x65, 0xCC]
+        );
+    }
+
+    #[test]
+    fn test_parse_avcc_extra() {
+        let avcc = [
+            1, 66, 0xC0, 30, 0xFF, // version 1, Baseline 66, len_size=4
+            0xE1, 0, 3, 0x67, 66, 0xC0, // 1 SPS
+            1, 0, 2, 0x68, 0xCE, // 1 PPS
+        ];
+        let (len_sz, annex_b, profile) = parse_avcc_extra(&avcc);
+        assert_eq!(len_sz, 4);
+        assert_eq!(profile, Some(66));
+        assert_eq!(
+            annex_b,
+            vec![0, 0, 0, 1, 0x67, 66, 0xC0, 0, 0, 0, 1, 0x68, 0xCE]
+        );
+    }
+
+    #[test]
+    fn test_hevc_to_u16_scales_u8_chroma() {
+        let scaled = hevc_to_u16(HevcPixelData::U8(vec![0, 128, 255]), 10);
+        assert_eq!(scaled, vec![0, 512, 1020]);
+        let native = hevc_to_u16(HevcPixelData::U16(vec![0, 512, 1023]), 10);
+        assert_eq!(native, vec![0, 512, 1023]);
+    }
+}

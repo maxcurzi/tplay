@@ -2,11 +2,13 @@
 //! else bars that follow the sound, from the low notes on the left to the high
 //! ones on the right.
 //!
-//! [`crate::audio::ffmpeg_player::FfmpegAudioPlayer`] decodes the sound once and
-//! shares the mono PCM stream here via [`AudioTap`].
-use crate::audio::ffmpeg_player::AudioTap;
-use ffmpeg::format::{context::Input, stream::Disposition};
+//! The audio decoder decodes the sound once and shares the mono PCM stream here
+//! via [`AudioTap`].
+use crate::audio::tap::AudioTap;
+#[cfg(feature = "ffmpeg")]
 use ffmpeg_next as ffmpeg;
+#[cfg(feature = "ffmpeg")]
+use ffmpeg_next::format::{context::Input, stream::Disposition};
 use image::{DynamicImage, Rgb, RgbImage};
 use std::f32::consts::PI;
 use std::sync::{Arc, Mutex};
@@ -185,13 +187,26 @@ impl Music {
     }
 }
 
+/// Decodes and caps an embedded cover image to [`COVER_SIZE`].
+pub(crate) fn normalize_cover(data: &[u8]) -> Option<DynamicImage> {
+    let image = image::load_from_memory(data).ok()?;
+    let image = if image.width().max(image.height()) > COVER_SIZE {
+        image.thumbnail(COVER_SIZE, COVER_SIZE)
+    } else {
+        image
+    };
+    Some(DynamicImage::ImageRgb8(image.into_rgb8()))
+}
+
 /// The cover that comes with the music, if there is one that can be shown.
+#[cfg(feature = "ffmpeg")]
 pub(crate) fn cover(input: &Input) -> Option<DynamicImage> {
     (input.streams())
         .filter(|s| s.disposition().contains(Disposition::ATTACHED_PIC))
         .find_map(|s| attached_picture(&s))
 }
 
+#[cfg(feature = "ffmpeg")]
 fn attached_picture(stream: &ffmpeg::format::stream::Stream) -> Option<DynamicImage> {
     // SAFETY: a stream with this disposition holds the picture in a packet, which
     // lives as long as the stream; `data` points to `size` bytes, if to any.
@@ -202,13 +217,7 @@ fn attached_picture(stream: &ffmpeg::format::stream::Stream) -> Option<DynamicIm
         }
         std::slice::from_raw_parts(packet.data, packet.size as usize)
     };
-    let image = image::load_from_memory(data).ok()?;
-    let image = if image.width().max(image.height()) > COVER_SIZE {
-        image.thumbnail(COVER_SIZE, COVER_SIZE)
-    } else {
-        image
-    };
-    Some(DynamicImage::ImageRgb8(image.into_rgb8()))
+    normalize_cover(data)
 }
 
 /// Bars for how loud the low to the high notes are.

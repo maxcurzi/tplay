@@ -2,11 +2,11 @@
 //! [`AudioSink`] (`cpal` or silent wall-clock fallback) through [`Wsola`] for
 //! pitch-preserving speed control (`0.5x..=2.0x`).
 use crate::audio::output::{AudioSink, OutputState};
-use crate::audio::player::AudioPlayerControls;
+use crate::audio::player::{AudioPlayerControls, AudioSource};
 use crate::audio::stretch::Wsola;
+use crate::audio::tap::AudioTap;
 use crate::common::{errors::MyError, sync::Cancel};
-use crate::pipeline::piped::PipedReader;
-use crate::pipeline::video_decoder::{
+use crate::pipeline::ffmpeg_video::{
     self, OpenError, SubtitleDecoderTrack, decode_subtitle_packet,
 };
 use crate::subtitle::SubtitleStore;
@@ -29,80 +29,6 @@ const IDLE_SLEEP: Duration = Duration::from_millis(10);
 const TIMELINE_DRIFT_TOLERANCE: f64 = 0.05;
 /// Consecutive resampling failures before reporting a fatal audio error.
 const MAX_CONSECUTIVE_RESAMPLE_ERRORS: u32 = 16;
-
-/// Shared mono PCM feed written by [`FfmpegAudioPlayer`] and read by
-/// [`crate::pipeline::music::Music`] so audio files are opened and decoded once.
-#[derive(Default)]
-pub(crate) struct AudioTap {
-    pub(crate) samples: Vec<f32>,
-    /// Time of the first sample (seconds).
-    pub(crate) from: f64,
-    /// Samples per second.
-    pub(crate) rate: f64,
-    /// There is no more audio to decode.
-    pub(crate) all: bool,
-}
-
-impl AudioTap {
-    pub(crate) fn until(&self) -> f64 {
-        self.from + self.samples.len() as f64 / self.rate.max(1.0)
-    }
-
-    pub(crate) fn add(&mut self, at: Option<f64>, rate: f64, samples: impl Iterator<Item = f32>) {
-        let at = at.unwrap_or_else(|| self.until());
-        if self.samples.is_empty() || self.rate != rate || (at - self.until()).abs() > 0.1 {
-            self.samples.clear();
-            (self.from, self.rate) = (at, rate);
-        }
-        self.samples.extend(samples);
-    }
-
-    /// Returns `window` mono samples centered at `at`; silence where none exist.
-    pub(crate) fn around(&self, at: f64, window: usize) -> Vec<f32> {
-        let first = ((at - self.from) * self.rate) as i64 - window as i64 / 2;
-        (first..first + window as i64)
-            .map(|i| {
-                usize::try_from(i)
-                    .ok()
-                    .and_then(|i| self.samples.get(i))
-                    .copied()
-                    .unwrap_or(0.0)
-            })
-            .collect()
-    }
-
-    /// Drops samples well before `at` so memory stays bounded.
-    pub(crate) fn forget_before(&mut self, at: f64, window: usize) {
-        let over = ((at - self.from) * self.rate) as i64 - window as i64;
-        if over > 16 * window as i64 {
-            let over = (over as usize).min(self.samples.len());
-            self.samples.drain(..over);
-            self.from += over as f64 / self.rate;
-        }
-    }
-
-    /// Clears buffered samples and the EOF marker (used on seek/loop).
-    pub(crate) fn reset(&mut self) {
-        self.samples.clear();
-        self.from = 0.0;
-        self.rate = 0.0;
-        self.all = false;
-    }
-}
-
-/// Where [`FfmpegAudioPlayer`] reads audio from.
-pub(crate) enum AudioSource {
-    /// Reuse an already-opened demuxer (used for audio-only music playback).
-    Opened {
-        input: Input,
-        tap: Option<Arc<Mutex<AudioTap>>>,
-        subtitles: Option<(Arc<SubtitleStore>, Vec<SubtitleDecoderTrack>)>,
-    },
-    /// Open a local file or URL (separate audio stream, or video file with audio).
-    Path(String),
-    /// Read from a pipe while data is still arriving.
-    Piped(PipedReader),
-}
 
 enum DecodeCmd {
     Seek(f64, u64),
@@ -138,14 +64,14 @@ impl FfmpegAudioPlayer {
         let fatal_error = Arc::new(Mutex::new(None));
 
         let (mut input, tap, subtitles) = match source {
-            AudioSource::Opened {
+            AudioSource::FfmpegOpened {
                 input,
                 tap,
                 subtitles,
             } => (input, tap, subtitles),
             AudioSource::Path(path) => {
                 let (cancel_stop, flag_stop) = (cancel.clone(), Arc::clone(&stop_flag));
-                let (input, _) = video_decoder::open_input_with_stop(&path, move || {
+                let (input, _) = ffmpeg_video::open_input_with_stop(&path, move || {
                     cancel_stop.is_cancelled() || flag_stop.load(Ordering::Acquire)
                 })
                 .map_err(|e: OpenError| MyError::Audio(e.into_error(&path).to_string()))?;
@@ -153,11 +79,16 @@ impl FfmpegAudioPlayer {
             }
             AudioSource::Piped(reader) => {
                 let (cancel_stop, flag_stop) = (cancel.clone(), Arc::clone(&stop_flag));
-                let input = video_decoder::open_piped_input_reader(reader, move || {
+                let input = ffmpeg_video::open_piped_input_reader(reader, move || {
                     cancel_stop.is_cancelled() || flag_stop.load(Ordering::Acquire)
                 })
                 .map_err(|e| MyError::Audio(e.to_string()))?;
                 (input, None, None)
+            }
+            AudioSource::PureOpened { .. } => {
+                return Err(MyError::Audio(
+                    "PureOpened source passed to FfmpegAudioPlayer".to_string(),
+                ));
             }
         };
 
@@ -916,9 +847,9 @@ mod tests {
         let tmp = create_test_audio();
         let tap = Arc::new(Mutex::new(AudioTap::default()));
         let (input, _) =
-            video_decoder::open_input(tmp.path().to_str().unwrap(), &Cancel::default()).unwrap();
+            ffmpeg_video::open_input(tmp.path().to_str().unwrap(), &Cancel::default()).unwrap();
         let mut player = FfmpegAudioPlayer::new(
-            AudioSource::Opened {
+            AudioSource::FfmpegOpened {
                 input,
                 tap: Some(Arc::clone(&tap)),
                 subtitles: None,

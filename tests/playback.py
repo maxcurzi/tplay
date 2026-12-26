@@ -548,7 +548,7 @@ def make_clips():
     ffmpeg("-i", MUSIC, "-i", PICTURE, *cover, COVER)
     # Every pixel changes a little all the time, and stops changing before the end.
     fade = "nullsrc=s=320x180:r=30,format=rgb24,geq=r='X/2+20*sin(min(T,4)*2)':g='Y+10':b='90+10*sin(min(T,4)*3)'"
-    ffmpeg("-f", "lavfi", "-i", fade, "-t", 8, "-c:v", "libx264rgb", "-qp", 0, "-preset", "ultrafast", FADE)
+    ffmpeg("-f", "lavfi", "-i", fade, "-t", 8, *h264, "-crf", "10", FADE)
 
 
 def attempt(name):

@@ -1,7 +1,7 @@
 tplay @VERSION@ for Windows - plays videos, music, pictures and YouTube in the terminal
 
 HOW TO RUN IT
-1. Unpack the whole zip somewhere, for example C:\tplay. Keep the files together.
+1. Unpack tplay.exe somewhere, for example C:\tplay.
 2. Open Windows Terminal in that folder: right-click an empty spot in it and
    choose "Open in Terminal".
 3. Type:   .\tplay.exe C:\path\to\video.mp4

@@ -146,6 +146,19 @@ pub struct PipedReader {
     cancel: Cancel,
 }
 
+impl PipedReader {
+    /// Whether the underlying pipe has finished sending all bytes.
+    pub(crate) fn is_complete(&self) -> bool {
+        self.progress.arrived().all
+    }
+
+    /// Whether forward seeks past currently arrived bytes wait for the pipe
+    /// (true for MP4/MOV, whose `moov` table can sit at the end).
+    pub(crate) fn waits_for_the_end(&self) -> bool {
+        self.waits_for_the_end
+    }
+}
+
 impl Read for PipedReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut arrived = self.progress.arrived();

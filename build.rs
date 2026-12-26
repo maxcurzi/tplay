@@ -1,6 +1,6 @@
 fn main() {
-    // On macOS, add Homebrew's lib paths so the linker can find ffmpeg.
-    #[cfg(target_os = "macos")]
+    // On macOS, add Homebrew's lib paths so the linker can find optional ffmpeg.
+    #[cfg(all(target_os = "macos", feature = "ffmpeg"))]
     {
         let brew_prefix = |args: &[&str]| -> Option<String> {
             let output = std::process::Command::new("brew")

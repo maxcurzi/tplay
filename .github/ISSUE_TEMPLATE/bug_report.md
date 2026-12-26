@@ -26,7 +26,7 @@ If applicable, add screenshots to help explain your problem.
  - OS: [e.g. 22.04.1-Ubuntu]
 - `tplay  --version`: <paste output here>
 - `yt-dlp --version`: <paste output here>
-- `ffmpeg -version` (first line): <paste output here>
+- `ffmpeg -version` (if built with `--features ffmpeg`, first line): <paste output here>
 - `rustc --version`: <paste output here>
 
 **Additional context**

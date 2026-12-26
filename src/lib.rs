@@ -35,8 +35,9 @@
 //! ```
 //!
 //! `default-features = false` leaves out what only the `tplay` command needs
-//! (the `cli` feature). Like the command, the library needs FFmpeg installed
-//! (see the README), and yt-dlp for YouTube links.
+//! (the `cli` feature). Media decoding is pure Rust by default; enable the
+//! optional `ffmpeg` feature for RTSP/RTMP/SRT/HLS/AC-3 and legacy formats.
+//! YouTube links need `yt-dlp`.
 
 #![warn(missing_docs)]
 mod audio;
@@ -47,7 +48,7 @@ mod pipeline;
 mod subtitle;
 mod terminal;
 
-use audio::ffmpeg_player::AudioSource;
+use audio::player::AudioSource;
 use audio::runner::Control as AudioControl;
 pub use common::errors::MyError;
 use crossbeam_channel::{bounded, unbounded};

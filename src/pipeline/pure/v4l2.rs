@@ -1,0 +1,403 @@
+//! Minimal pure-Rust Linux V4L2 webcam capture via `libc::ioctl` + `mmap`.
+//! Zero `bindgen` or `libv4l` C library dependencies.
+
+use crate::common::errors::{ERROR_OPENING_VIDEO, MyError};
+use crate::pipeline::pure::convert::FrameConverter;
+use image::DynamicImage;
+use std::ffi::CString;
+use std::ptr;
+
+const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
+const V4L2_MEMORY_MMAP: u32 = 1;
+const V4L2_PIX_FMT_MJPG: u32 = u32::from_le_bytes(*b"MJPG");
+const V4L2_PIX_FMT_YUYV: u32 = u32::from_le_bytes(*b"YUYV");
+
+const IOC_NRBITS: u32 = 8;
+const IOC_TYPEBITS: u32 = 8;
+const IOC_SIZEBITS: u32 = 14;
+const IOC_NRSHIFT: u32 = 0;
+const IOC_TYPESHIFT: u32 = IOC_NRSHIFT + IOC_NRBITS;
+const IOC_SIZESHIFT: u32 = IOC_TYPESHIFT + IOC_TYPEBITS;
+const IOC_DIRSHIFT: u32 = IOC_SIZESHIFT + IOC_SIZEBITS;
+const IOC_WRITE: u32 = 1;
+const IOC_READ: u32 = 2;
+
+const fn ioc(dir: u32, ty: u8, nr: u8, size: usize) -> libc::c_ulong {
+    ((dir << IOC_DIRSHIFT)
+        | ((ty as u32) << IOC_TYPESHIFT)
+        | ((nr as u32) << IOC_NRSHIFT)
+        | ((size as u32) << IOC_SIZESHIFT)) as libc::c_ulong
+}
+
+const fn iow<T>(ty: u8, nr: u8) -> libc::c_ulong {
+    ioc(IOC_WRITE, ty, nr, std::mem::size_of::<T>())
+}
+
+const fn iowr<T>(ty: u8, nr: u8) -> libc::c_ulong {
+    ioc(IOC_READ | IOC_WRITE, ty, nr, std::mem::size_of::<T>())
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct V4l2PixFormat {
+    width: u32,
+    height: u32,
+    pixelformat: u32,
+    field: u32,
+    bytesperline: u32,
+    sizeimage: u32,
+    colorspace: u32,
+    priv_field: u32,
+    flags: u32,
+    encoding: u32,
+    quantization: u32,
+    xfer_func: u32,
+}
+
+#[repr(C)]
+union V4l2FormatFmt {
+    pix: V4l2PixFormat,
+    /// Forces pointer alignment (8 bytes on 64-bit Linux) to match C `v4l2_window`.
+    _align: *mut libc::c_void,
+    raw_data: [u8; 200],
+}
+
+#[repr(C)]
+struct V4l2Format {
+    buf_type: u32,
+    fmt: V4l2FormatFmt,
+}
+
+#[repr(C)]
+struct V4l2RequestBuffers {
+    count: u32,
+    buf_type: u32,
+    memory: u32,
+    capabilities: u32,
+    flags: u8,
+    reserved: [u8; 3],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct V4l2TimeVal {
+    tv_sec: libc::c_long,
+    tv_usec: libc::c_long,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct V4l2TimeCode {
+    tc_type: u32,
+    flags: u32,
+    frames: u8,
+    seconds: u8,
+    minutes: u8,
+    hours: u8,
+    userbits: [u8; 4],
+}
+
+#[repr(C)]
+union V4l2BufferM {
+    offset: u32,
+    userptr: libc::c_ulong,
+    planes: *mut libc::c_void,
+    fd: i32,
+}
+
+#[repr(C)]
+struct V4l2Buffer {
+    index: u32,
+    buf_type: u32,
+    bytesused: u32,
+    flags: u32,
+    field: u32,
+    timestamp: V4l2TimeVal,
+    timecode: V4l2TimeCode,
+    sequence: u32,
+    memory: u32,
+    m: V4l2BufferM,
+    length: u32,
+    reserved2: u32,
+    request_fd: i32,
+}
+
+const VIDIOC_S_FMT: libc::c_ulong = iowr::<V4l2Format>(b'V', 5);
+const VIDIOC_REQBUFS: libc::c_ulong = iowr::<V4l2RequestBuffers>(b'V', 8);
+const VIDIOC_QUERYBUF: libc::c_ulong = iowr::<V4l2Buffer>(b'V', 9);
+const VIDIOC_QBUF: libc::c_ulong = iowr::<V4l2Buffer>(b'V', 15);
+const VIDIOC_DQBUF: libc::c_ulong = iowr::<V4l2Buffer>(b'V', 17);
+const VIDIOC_STREAMON: libc::c_ulong = iow::<i32>(b'V', 18);
+const VIDIOC_STREAMOFF: libc::c_ulong = iow::<i32>(b'V', 19);
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+const _: () = {
+    assert!(std::mem::size_of::<V4l2PixFormat>() == 48);
+    assert!(std::mem::size_of::<V4l2Format>() == 208);
+    assert!(std::mem::offset_of!(V4l2Format, fmt) == 8);
+    assert!(std::mem::size_of::<V4l2Buffer>() == 88);
+    assert!(std::mem::offset_of!(V4l2Buffer, m) == 64);
+    assert!(std::mem::offset_of!(V4l2Buffer, length) == 72);
+    assert!(std::mem::size_of::<V4l2RequestBuffers>() == 20);
+};
+
+struct MmapBuffer {
+    ptr: *mut libc::c_void,
+    len: usize,
+}
+
+/// Pure-Rust V4L2 video capture device (supports `MJPG` and `YUYV`).
+pub struct V4l2Capture {
+    fd: libc::c_int,
+    buffers: Vec<MmapBuffer>,
+    width: u32,
+    height: u32,
+    bytesperline: u32,
+    pixelformat: u32,
+    converter: FrameConverter,
+    output_size: Option<(u32, u32)>,
+    smooth: bool,
+    last_frame: Option<DynamicImage>,
+    frame_index: i64,
+    fps: f64,
+}
+
+// SAFETY: `V4l2Capture` owns its fd and mmap regions uniquely and is moved into
+// a single playback thread without `Clone`.
+unsafe impl Send for V4l2Capture {}
+
+impl V4l2Capture {
+    /// Returns true if `path` looks like a Linux V4L2 capture device (`/dev/video*`).
+    pub(crate) fn is_device_path(path: &str) -> bool {
+        path.starts_with("/dev/video")
+    }
+
+    pub(crate) fn open(path: &str) -> Result<Self, MyError> {
+        let c_path = CString::new(path)
+            .map_err(|e| MyError::Application(format!("{ERROR_OPENING_VIDEO}: {path} ({e})")))?;
+        // SAFETY: `c_path` is a valid NUL-terminated string.
+        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR) };
+        if fd < 0 {
+            return Err(MyError::Application(format!(
+                "{ERROR_OPENING_VIDEO}: {path} ({})",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        let negotiate = |pixfmt: u32| -> Option<V4l2PixFormat> {
+            // SAFETY: zero-initialized C struct filled immediately before ioctl.
+            let mut fmt: V4l2Format = unsafe { std::mem::zeroed() };
+            fmt.buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            fmt.fmt.pix = V4l2PixFormat {
+                width: 640,
+                height: 480,
+                pixelformat: pixfmt,
+                field: 0,
+                bytesperline: 0,
+                sizeimage: 0,
+                colorspace: 0,
+                priv_field: 0,
+                flags: 0,
+                encoding: 0,
+                quantization: 0,
+                xfer_func: 0,
+            };
+            // SAFETY: valid fd and properly sized `V4l2Format` pointer.
+            let rc = unsafe { libc::ioctl(fd, VIDIOC_S_FMT, &mut fmt) };
+            if rc < 0 {
+                return None;
+            }
+            // SAFETY: kernel wrote the `pix` union arm for VIDEO_CAPTURE.
+            let pix = unsafe { fmt.fmt.pix };
+            (pix.pixelformat == pixfmt && pix.width > 0 && pix.height > 0).then_some(pix)
+        };
+
+        let Some(pix) = negotiate(V4L2_PIX_FMT_MJPG).or_else(|| negotiate(V4L2_PIX_FMT_YUYV))
+        else {
+            // SAFETY: `fd` is owned here and not yet wrapped in `Self`.
+            unsafe { libc::close(fd) };
+            return Err(MyError::Application(format!(
+                "{ERROR_OPENING_VIDEO}: {path} (unsupported V4L2 pixel format; build with --features ffmpeg)"
+            )));
+        };
+
+        // Request 4 mmap buffers.
+        let mut req: V4l2RequestBuffers = unsafe { std::mem::zeroed() };
+        req.count = 4;
+        req.buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        req.memory = V4L2_MEMORY_MMAP;
+        // SAFETY: valid fd and properly initialized `V4l2RequestBuffers`.
+        if unsafe { libc::ioctl(fd, VIDIOC_REQBUFS, &mut req) } < 0 || req.count == 0 {
+            unsafe { libc::close(fd) };
+            return Err(MyError::Application(format!(
+                "{ERROR_OPENING_VIDEO}: {path} (VIDIOC_REQBUFS failed)"
+            )));
+        }
+
+        let mut buffers = Vec::with_capacity(req.count as usize);
+        for i in 0..req.count {
+            let mut buf: V4l2Buffer = unsafe { std::mem::zeroed() };
+            buf.buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            buf.memory = V4L2_MEMORY_MMAP;
+            buf.index = i;
+            if unsafe { libc::ioctl(fd, VIDIOC_QUERYBUF, &mut buf) } < 0 {
+                cleanup_v4l2(fd, &buffers);
+                return Err(MyError::Application(format!(
+                    "{ERROR_OPENING_VIDEO}: {path} (VIDIOC_QUERYBUF failed)"
+                )));
+            }
+            let offset = unsafe { buf.m.offset } as libc::off_t;
+            let len = buf.length as usize;
+            let ptr = unsafe {
+                libc::mmap(
+                    ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd,
+                    offset,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                cleanup_v4l2(fd, &buffers);
+                return Err(MyError::Application(format!(
+                    "{ERROR_OPENING_VIDEO}: {path} (mmap failed)"
+                )));
+            }
+            buffers.push(MmapBuffer { ptr, len });
+            if unsafe { libc::ioctl(fd, VIDIOC_QBUF, &mut buf) } < 0 {
+                cleanup_v4l2(fd, &buffers);
+                return Err(MyError::Application(format!(
+                    "{ERROR_OPENING_VIDEO}: {path} (VIDIOC_QBUF failed)"
+                )));
+            }
+        }
+
+        let mut buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE as i32;
+        if unsafe { libc::ioctl(fd, VIDIOC_STREAMON, &mut buf_type) } < 0 {
+            cleanup_v4l2(fd, &buffers);
+            return Err(MyError::Application(format!(
+                "{ERROR_OPENING_VIDEO}: {path} (VIDIOC_STREAMON failed)"
+            )));
+        }
+
+        Ok(Self {
+            fd,
+            buffers,
+            width: pix.width,
+            height: pix.height,
+            bytesperline: pix
+                .width
+                .next_multiple_of(2)
+                .checked_mul(2)
+                .map_or(pix.bytesperline, |min_bpl| pix.bytesperline.max(min_bpl)),
+            pixelformat: pix.pixelformat,
+            converter: FrameConverter::default(),
+            output_size: None,
+            smooth: false,
+            last_frame: None,
+            frame_index: 0,
+            fps: 30.0,
+        })
+    }
+
+    pub fn fps(&self) -> f64 {
+        self.fps
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn set_output_size(&mut self, width: u32, height: u32, smooth: bool) {
+        if width > 0 && height > 0 {
+            self.output_size = Some((width, height));
+        }
+        self.smooth = smooth;
+    }
+
+    pub fn next_frame(&mut self) -> Option<DynamicImage> {
+        let mut buf: V4l2Buffer = unsafe { std::mem::zeroed() };
+        buf.buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        buf.memory = V4L2_MEMORY_MMAP;
+        loop {
+            if unsafe { libc::ioctl(self.fd, VIDIOC_DQBUF, &mut buf) } >= 0 {
+                break;
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                return None;
+            }
+        }
+        let idx = buf.index as usize;
+        let image = if let Some(mb) = self.buffers.get(idx) {
+            let used = (buf.bytesused as usize).min(mb.len);
+            // SAFETY: kernel dequeued this buffer exclusively to userspace until QBUF.
+            let slice = unsafe { std::slice::from_raw_parts(mb.ptr as *const u8, used) };
+            match self.pixelformat {
+                V4L2_PIX_FMT_MJPG => image::load_from_memory(slice).ok().map(|img| {
+                    let (dw, dh) = self.output_size.unwrap_or((img.width(), img.height()));
+                    if dw == img.width() && dh == img.height() {
+                        DynamicImage::ImageRgb8(img.into_rgb8())
+                    } else {
+                        img.resize_exact(
+                            dw,
+                            dh,
+                            if self.smooth {
+                                image::imageops::FilterType::CatmullRom
+                            } else {
+                                image::imageops::FilterType::Triangle
+                            },
+                        )
+                    }
+                }),
+                V4L2_PIX_FMT_YUYV => self.converter.convert_yuyv(
+                    slice,
+                    self.width,
+                    self.height,
+                    self.bytesperline,
+                    self.output_size,
+                    self.smooth,
+                ),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let _ = unsafe { libc::ioctl(self.fd, VIDIOC_QBUF, &mut buf) };
+        if let Some(ref img) = image {
+            self.last_frame = Some(img.clone());
+            self.frame_index += 1;
+        }
+        image
+    }
+
+    pub fn reconvert_last(&mut self) -> Option<DynamicImage> {
+        self.last_frame.clone()
+    }
+
+    pub fn get_position_frames(&self) -> i64 {
+        self.frame_index
+    }
+
+    pub fn position_secs(&self) -> f64 {
+        self.frame_index as f64 / self.fps.max(1.0)
+    }
+}
+
+fn cleanup_v4l2(fd: libc::c_int, buffers: &[MmapBuffer]) {
+    let mut buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE as i32;
+    // SAFETY: best-effort stream stop, unmap, and close on owned handles.
+    unsafe {
+        let _ = libc::ioctl(fd, VIDIOC_STREAMOFF, &mut buf_type);
+        for mb in buffers {
+            libc::munmap(mb.ptr, mb.len);
+        }
+        libc::close(fd);
+    }
+}
+
+impl Drop for V4l2Capture {
+    fn drop(&mut self) {
+        cleanup_v4l2(self.fd, &self.buffers);
+    }
+}

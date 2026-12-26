@@ -3,23 +3,35 @@
 //! This module contains the `FrameIterator` enum and its associated functions for handling
 //! different media types such as images, videos, and animated GIFs. It also includes helper
 //! functions to open and process media files, as well as downloading and opening YouTube videos.
+#[cfg(feature = "ffmpeg")]
+use crate::pipeline::ffmpeg_video;
+#[cfg(feature = "ffmpeg")]
+use crate::pipeline::music;
 use crate::{
-    audio::ffmpeg_player::{AudioSource, AudioTap},
+    audio::{player::AudioSource, pure_player, tap::AudioTap},
     common::{errors::*, sync::Cancel},
     downloader::youtube,
     pipeline::{
-        music::{self, Music},
+        music::Music,
         piped::Piped,
-        video_decoder::{self, OpenError, VideoDecoder},
+        pure::{
+            PureAudioSubtitles,
+            io::{self, MediaInput},
+            mkv_demux::MkvDemuxer,
+            mp4_demux::Mp4Demuxer,
+            video::PureVideoDecoder,
+        },
+        video_decoder::{self, ContainerKind, OpenError, VideoDecoder, sniff_container},
     },
     subtitle::SubtitleStore,
 };
+#[cfg(feature = "ffmpeg")]
 use ffmpeg_next::{format::context::Input, format::stream::Disposition, media::Type};
 use gif;
 use image::{AnimationDecoder, DynamicImage, ImageReader, codecs::webp::WebPDecoder};
 use std::{
     fs::File,
-    io::{BufReader, Read, Write},
+    io::{BufReader, Read, Seek, Write},
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -322,9 +334,9 @@ pub fn open_media(
     cancel: &Cancel,
 ) -> Result<MediaData, MyError> {
     // Check for streaming protocol URLs (RTSP, RTMP, SRT, UDP, etc.)
-    // These go directly to FFmpeg without downloading or domain checks.
-    if video_decoder::is_stream_url(&path) && !path.starts_with("http") {
-        return open_playable(&path, cancel);
+    // These require FFmpeg (`--features ffmpeg`).
+    if video_decoder::is_stream_url(&path) && !io::is_http_url(&path) {
+        return open_ffmpeg_only(&path, cancel);
     }
 
     // Check if the path is a URL
@@ -378,15 +390,18 @@ pub fn open_media(
                         | Some("tiff")
                         | Some("ico")
                 );
-                // Streaming manifests (m3u8, mpd) must be opened directly by FFmpeg;
-                // downloading them locally will fail because they contain relative URLs.
+                // Streaming manifests (m3u8, mpd) require FFmpeg (`--features ffmpeg`).
                 let is_streaming_manifest = matches!(ext, Some("m3u8") | Some("mpd"));
+
+                if is_streaming_manifest {
+                    return open_ffmpeg_only(&url_str, cancel);
+                }
 
                 if !is_image {
                     match open_playable(&url_str, cancel) {
                         Ok(media) => return Ok(media),
                         // (Nor after a stop: that interrupts it, and nobody wants it.)
-                        Err(e) if is_streaming_manifest || cancel.is_cancelled() => return Err(e),
+                        Err(e) if cancel.is_cancelled() => return Err(e),
                         Err(_) => {} // fall through to download for regular files
                     }
                 }
@@ -423,12 +438,27 @@ pub fn open_piped(
         piped.wait_until_complete(cancel);
         return kind.open(piped.path(), cancel);
     }
-    let mut media = playable(video_decoder::open_piped_input(&piped, cancel)?, false)?;
-    if media.has_sound && media.data.audio.is_none() {
-        media.data.audio = Some(AudioSource::Piped(piped.reader(cancel)?));
-    }
-    media.data.piped = Some(piped);
-    Ok(media.data)
+    let mut media = match open_pure_piped(&piped, &start, cancel) {
+        Ok(data) => data,
+        Err(err) => {
+            #[cfg(feature = "ffmpeg")]
+            {
+                let _ = err;
+                let mut ff =
+                    ffmpeg_playable(ffmpeg_video::open_piped_input(&piped, cancel)?, false)?;
+                if ff.has_sound && ff.data.audio.is_none() {
+                    ff.data.audio = Some(AudioSource::Piped(piped.reader(cancel)?));
+                }
+                ff.data
+            }
+            #[cfg(not(feature = "ffmpeg"))]
+            {
+                return Err(err);
+            }
+        }
+    };
+    media.piped = Some(piped);
+    Ok(media)
 }
 
 /// How a file has to be opened.
@@ -503,35 +533,308 @@ fn path_str(path: &Path) -> Result<&str, MyError> {
         .ok_or_else(|| MyError::Application(ERROR_OPENING_VIDEO.to_string()))
 }
 
-/// Opens a video or music, from a path or a URL that FFmpeg can read by itself.
+/// Opens a stream protocol or manifest that requires FFmpeg.
+fn open_ffmpeg_only(path: &str, cancel: &Cancel) -> Result<MediaData, MyError> {
+    #[cfg(feature = "ffmpeg")]
+    {
+        open_ffmpeg_playable(path, cancel)
+    }
+    #[cfg(not(feature = "ffmpeg"))]
+    {
+        let _ = cancel;
+        Err(MyError::Application(format!(
+            "{ERROR_OPENING_VIDEO}: {path} requires FFmpeg (rebuild with --features ffmpeg)"
+        )))
+    }
+}
+
+/// Opens a video or music file/URL using pure-Rust first, falling back to
+/// FFmpeg when compiled with `--features ffmpeg`.
 fn open_playable(path: &str, cancel: &Cancel) -> Result<MediaData, MyError> {
+    #[cfg(target_os = "linux")]
+    if crate::pipeline::pure::v4l2::V4l2Capture::is_device_path(path) {
+        let capture = crate::pipeline::pure::v4l2::V4l2Capture::open(path)?;
+        let frame_iter = FrameIterator::Video(VideoDecoder::from_v4l2(capture));
+        let fps = frame_iter.source_fps();
+        return Ok(MediaData {
+            frame_iter,
+            fps,
+            ..Default::default()
+        });
+    }
+
+    match open_pure_playable(path, cancel) {
+        Ok(data) => Ok(data),
+        Err(OpenError::Forbidden) => Err(OpenError::Forbidden.into_error(path)),
+        Err(err) if cancel.is_cancelled() => Err(err.into_error(path)),
+        Err(err) => {
+            #[cfg(feature = "ffmpeg")]
+            {
+                let _ = err;
+                open_ffmpeg_playable(path, cancel)
+            }
+            #[cfg(not(feature = "ffmpeg"))]
+            {
+                Err(err.into_error(path))
+            }
+        }
+    }
+}
+
+fn open_pure_playable(path: &str, cancel: &Cancel) -> Result<MediaData, OpenError> {
+    let (mut input, is_streaming) = MediaInput::open_path(path, cancel)?;
+    let mut head = [0u8; 32];
+    let mut n = 0;
+    while n < head.len() {
+        match input.read(&mut head[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(OpenError::Other(MyError::from(e))),
+        }
+    }
+    if input.seek(std::io::SeekFrom::Start(0)).is_err() {
+        input = input.with_prefix(head[..n].to_vec());
+    }
+
+    match sniff_container(&head[..n]) {
+        ContainerKind::Mkv => {
+            let probe = MkvDemuxer::probe(input).map_err(OpenError::Other)?;
+            if let Some(demuxer) = probe.demuxer {
+                let decoder = PureVideoDecoder::new(Box::new(demuxer), is_streaming)
+                    .map_err(OpenError::Other)?;
+                let subtitles = decoder.subtitles();
+                let frame_iter = FrameIterator::Video(VideoDecoder::from_pure(decoder));
+                let fps = frame_iter.source_fps();
+                let audio = probe.has_audio.then(|| AudioSource::Path(path.to_string()));
+                return Ok(MediaData {
+                    frame_iter,
+                    fps,
+                    audio,
+                    subtitles,
+                    ..Default::default()
+                });
+            }
+            if probe.has_video {
+                return Err(OpenError::Other(MyError::Application(format!(
+                    "{ERROR_OPENING_VIDEO}: unsupported video codec in {path} (build with --features ffmpeg)"
+                ))));
+            }
+        }
+        ContainerKind::Mp4 => {
+            let probe = Mp4Demuxer::probe(input).map_err(OpenError::Other)?;
+            if let Some(demuxer) = probe.demuxer {
+                let decoder = PureVideoDecoder::new(Box::new(demuxer), is_streaming)
+                    .map_err(OpenError::Other)?;
+                let subtitles = decoder.subtitles();
+                let frame_iter = FrameIterator::Video(VideoDecoder::from_pure(decoder));
+                let fps = frame_iter.source_fps();
+                let audio = probe.has_audio.then(|| AudioSource::Path(path.to_string()));
+                return Ok(MediaData {
+                    frame_iter,
+                    fps,
+                    audio,
+                    subtitles,
+                    ..Default::default()
+                });
+            }
+            if probe.has_video {
+                return Err(OpenError::Other(MyError::Application(format!(
+                    "{ERROR_OPENING_VIDEO}: unsupported video codec in {path} (build with --features ffmpeg)"
+                ))));
+            }
+        }
+        ContainerKind::Unknown => {
+            return open_pure_audio(input, Some(path), is_streaming).map_err(OpenError::Other);
+        }
+    }
+
+    // Audio-only (or re-open fresh for Symphonia probing after container probe consumed `input`).
+    let (input, is_streaming) = MediaInput::open_path(path, cancel)?;
+    open_pure_audio(input, Some(path), is_streaming).map_err(OpenError::Other)
+}
+
+fn open_pure_piped(piped: &Piped, start: &[u8], cancel: &Cancel) -> Result<MediaData, MyError> {
+    let cancel_stop = cancel.clone();
+    let stop: io::StopFn = Arc::new(move || cancel_stop.is_cancelled());
+    match sniff_container(start) {
+        ContainerKind::Mkv => {
+            let input = MediaInput::from_piped(piped.reader(cancel)?, Arc::clone(&stop));
+            let probe = MkvDemuxer::probe(input)?;
+            if let Some(demuxer) = probe.demuxer {
+                let decoder = PureVideoDecoder::new(Box::new(demuxer), false)?;
+                let subtitles = decoder.subtitles();
+                let frame_iter = FrameIterator::Video(VideoDecoder::from_pure(decoder));
+                let fps = frame_iter.source_fps();
+                let audio = if probe.has_audio {
+                    Some(AudioSource::Piped(piped.reader(cancel)?))
+                } else {
+                    None
+                };
+                return Ok(MediaData {
+                    frame_iter,
+                    fps,
+                    audio,
+                    subtitles,
+                    ..Default::default()
+                });
+            }
+            if probe.has_video {
+                return Err(MyError::Application(
+                    "unsupported video codec in piped MKV (build with --features ffmpeg)"
+                        .to_string(),
+                ));
+            }
+        }
+        ContainerKind::Mp4 => {
+            let input = MediaInput::from_piped(piped.reader(cancel)?, Arc::clone(&stop));
+            let probe = Mp4Demuxer::probe(input)?;
+            if let Some(demuxer) = probe.demuxer {
+                let decoder = PureVideoDecoder::new(Box::new(demuxer), false)?;
+                let subtitles = decoder.subtitles();
+                let frame_iter = FrameIterator::Video(VideoDecoder::from_pure(decoder));
+                let fps = frame_iter.source_fps();
+                let audio = if probe.has_audio {
+                    Some(AudioSource::Piped(piped.reader(cancel)?))
+                } else {
+                    None
+                };
+                return Ok(MediaData {
+                    frame_iter,
+                    fps,
+                    audio,
+                    subtitles,
+                    ..Default::default()
+                });
+            }
+            if probe.has_video {
+                return Err(MyError::Application(
+                    "unsupported video codec in piped MP4 (build with --features ffmpeg)"
+                        .to_string(),
+                ));
+            }
+        }
+        ContainerKind::Unknown => {}
+    }
+
+    let input = MediaInput::from_piped(piped.reader(cancel)?, stop);
+    open_pure_audio(input, None, false)
+}
+
+fn open_pure_audio(
+    input: MediaInput,
+    hint: Option<&str>,
+    is_streaming: bool,
+) -> Result<MediaData, MyError> {
+    let mut format = pure_player::probe_format(input, hint)?;
+    let track_id = pure_player::select_audio_track(format.as_ref())?;
+    if !pure_player::supports_audio_track(format.as_ref(), track_id) {
+        return Err(MyError::Audio(
+            "unsupported audio codec (build with --features ffmpeg)".to_string(),
+        ));
+    }
+    let cover_image = pure_player::extract_cover_art(format.as_mut());
+    let duration = pure_player::track_duration_secs(format.as_ref(), track_id);
+    let (subtitles, audio_subs) = extract_symphonia_subtitles(format.as_ref());
+    let tap = Arc::new(Mutex::new(AudioTap::default()));
+    let frame_iter = FrameIterator::Music(Box::new(Music::new(
+        cover_image,
+        duration,
+        is_streaming,
+        Arc::clone(&tap),
+    )));
+    Ok(MediaData {
+        fps: frame_iter.source_fps(),
+        frame_iter,
+        audio: Some(AudioSource::PureOpened {
+            format,
+            track_id,
+            duration_secs: duration,
+            tap: Some(tap),
+            subtitles: audio_subs,
+        }),
+        subtitles,
+        ..Default::default()
+    })
+}
+
+fn extract_symphonia_subtitles(
+    format: &dyn symphonia_core::formats::FormatReader,
+) -> (Option<Arc<SubtitleStore>>, Option<PureAudioSubtitles>) {
+    use crate::pipeline::pure::container::{SubtitleFormat, SubtitleTrackInfo};
+    use symphonia_core::codecs::CodecParameters;
+    use symphonia_core::codecs::subtitle::well_known::{
+        CODEC_ID_ASS, CODEC_ID_MOV_TEXT, CODEC_ID_SRT, CODEC_ID_SSA, CODEC_ID_TEXT_UTF8,
+        CODEC_ID_WEBVTT,
+    };
+
+    let mut tracks = Vec::new();
+    let mut languages = Vec::new();
+    for track in format.tracks() {
+        let Some(CodecParameters::Subtitle(sub)) = &track.codec_params else {
+            continue;
+        };
+        let fmt = if sub.codec == CODEC_ID_TEXT_UTF8
+            || sub.codec == CODEC_ID_SRT
+            || sub.codec == CODEC_ID_WEBVTT
+        {
+            SubtitleFormat::PlainText
+        } else if sub.codec == CODEC_ID_ASS || sub.codec == CODEC_ID_SSA {
+            SubtitleFormat::MkvAss
+        } else if sub.codec == CODEC_ID_MOV_TEXT {
+            SubtitleFormat::MovText
+        } else {
+            continue;
+        };
+        let idx = tracks.len();
+        languages.push(track.language.clone());
+        tracks.push(SubtitleTrackInfo {
+            container_track_id: track.id as u64,
+            store_track_idx: idx,
+            language: track.language.clone(),
+            format: fmt,
+        });
+    }
+    if tracks.is_empty() {
+        return (None, None);
+    }
+    let store = Arc::new(SubtitleStore::new(languages));
+    let side = PureAudioSubtitles {
+        store: Arc::clone(&store),
+        tracks,
+    };
+    (Some(store), Some(side))
+}
+
+#[cfg(feature = "ffmpeg")]
+fn open_ffmpeg_playable(path: &str, cancel: &Cancel) -> Result<MediaData, MyError> {
     let (input, is_streaming) =
-        video_decoder::open_input(path, cancel).map_err(|e| e.into_error(path))?;
-    let mut media = playable(input, is_streaming)?;
+        ffmpeg_video::open_input(path, cancel).map_err(|e| e.into_error(path))?;
+    let mut media = ffmpeg_playable(input, is_streaming)?;
     if media.has_sound && media.data.audio.is_none() {
         media.data.audio = Some(AudioSource::Path(path.to_string()));
     }
     Ok(media.data)
 }
 
+#[cfg(feature = "ffmpeg")]
 struct Playable {
     data: MediaData,
     has_sound: bool,
 }
 
-/// What to show for something FFmpeg has opened.
-fn playable(input: Input, is_streaming: bool) -> Result<Playable, MyError> {
+#[cfg(feature = "ffmpeg")]
+fn ffmpeg_playable(input: Input, is_streaming: bool) -> Result<Playable, MyError> {
     let has = |kind| input.streams().any(|s| s.parameters().medium() == kind);
     let has_sound = has(Type::Audio);
-    // The cover of a song counts as a video stream too.
     let has_video = input.streams().any(|s| {
         s.parameters().medium() == Type::Video
             && !s.disposition().contains(Disposition::ATTACHED_PIC)
     });
     if has_video || !has_sound {
-        let decoder = VideoDecoder::with_input(input, is_streaming)?;
+        let decoder = ffmpeg_video::FfmpegVideoDecoder::with_input(input, is_streaming)?;
         let subtitles = decoder.subtitles();
-        let frame_iter = FrameIterator::Video(decoder);
+        let frame_iter = FrameIterator::Video(VideoDecoder::from_ffmpeg(decoder));
         Ok(Playable {
             data: MediaData {
                 fps: frame_iter.source_fps(),
@@ -542,11 +845,9 @@ fn playable(input: Input, is_streaming: bool) -> Result<Playable, MyError> {
             has_sound,
         })
     } else {
-        // Hand the opened demuxer directly to the audio player and share
-        // decoded mono PCM via `AudioTap` so the file is opened only once.
         let cover_image = music::cover(&input);
         let duration = (input.duration() > 0).then(|| input.duration() as f64 / 1_000_000.0);
-        let (subtitles, subtitle_decoders) = video_decoder::open_subtitle_tracks(&input);
+        let (subtitles, subtitle_decoders) = ffmpeg_video::open_subtitle_tracks(&input);
         let opened_subs = subtitles.clone().map(|store| (store, subtitle_decoders));
         let tap = Arc::new(Mutex::new(AudioTap::default()));
         let frame_iter = FrameIterator::Music(Box::new(Music::new(
@@ -559,7 +860,7 @@ fn playable(input: Input, is_streaming: bool) -> Result<Playable, MyError> {
             data: MediaData {
                 fps: frame_iter.source_fps(),
                 frame_iter,
-                audio: Some(AudioSource::Opened {
+                audio: Some(AudioSource::FfmpegOpened {
                     input,
                     tap: Some(tap),
                     subtitles: opened_subs,

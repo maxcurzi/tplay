@@ -42,6 +42,7 @@ impl From<io::Error> for MyError {
     }
 }
 
+#[cfg(feature = "ffmpeg")]
 impl From<ffmpeg_next::Error> for MyError {
     fn from(error: ffmpeg_next::Error) -> Self {
         MyError::Application(format!("{error}"))
