@@ -62,9 +62,9 @@ need an fdk-aac that can make them; Ubuntu's can't.
 | `baseline.json.xz` | What tplay 0.14 with mpv and FFmpeg showed and played (commit f6d0ce3). |
 | `accepted.json` | Differences that are known, and why. |
 
-An entry with `"waiting": true` in `accepted.json` is something that got lost and that
-nobody has agreed to yet. With `"without ffmpeg": true` it only counts for a tplay
-without FFmpeg (`check … --ffmpeg` leaves these out).
+An entry with `"needs ffmpeg": true` in `accepted.json` is something that only a tplay
+with FFmpeg built in can play. It doesn't count with `check … --ffmpeg`, where it has to
+play. Without FFmpeg, tplay has to say so: a message that doesn't name FFmpeg is reported.
 
 After a change that is meant to be seen or heard, name it in `accepted.json`. New cases
 have to be played with the old version too, to add them to the baseline:

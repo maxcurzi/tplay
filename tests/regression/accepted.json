@@ -29,8 +29,7 @@
   },
   {
     "why": "no decoder for this video without FFmpeg",
-    "without ffmpeg": true,
-    "waiting": true,
+    "needs ffmpeg": true,
     "what": ["doesn't play"],
     "cases": [
       "h264/lossless.mp4", "h264/high422.mkv", "h264/high422-10bit.mkv", "h264/high444.mkv", "h264/rgb.mkv",
@@ -41,8 +40,7 @@
   },
   {
     "why": "can't read this kind of file without FFmpeg",
-    "without ffmpeg": true,
-    "waiting": true,
+    "needs ffmpeg": true,
     "what": ["doesn't play"],
     "cases": [
       "h264/annexb.ts", "h264/raw.h264", "h265/raw.h265", "mjpeg/camera.avi", "container/transport.ts",
@@ -54,8 +52,7 @@
   },
   {
     "why": "no decoder for this sound without FFmpeg",
-    "without ffmpeg": true,
-    "waiting": true,
+    "needs ffmpeg": true,
     "what": ["says", "is silent", "ends differently"],
     "cases": [
       "sound/ac3.mkv", "sound/ac3-5.1.mp4", "sound/eac3.*", "sound/dts.mkv", "sound/truehd.mkv", "sound/wavpack.mkv",
@@ -64,15 +61,13 @@
   },
   {
     "why": "plays the next track, as there is no AC-3 decoder without FFmpeg",
-    "without ffmpeg": true,
-    "waiting": true,
+    "needs ffmpeg": true,
     "what": ["sound has another pitch"],
     "cases": ["sound-tracks/ac3-then-aac.mkv"]
   },
   {
     "why": "can't read this kind of music without FFmpeg",
-    "without ffmpeg": true,
-    "waiting": true,
+    "needs ffmpeg": true,
     "what": ["doesn't play"],
     "cases": [
       "music/speex.spx", "music/wave64.w64", "music/sun.au", "music/wma-*", "music/wavpack.wv", "music/true-audio.tta",
@@ -82,8 +77,7 @@
   },
   {
     "why": "can't read this kind of image without FFmpeg",
-    "without ffmpeg": true,
-    "waiting": true,
+    "needs ffmpeg": true,
     "what": ["doesn't play"],
     "cases": [
       "image/tga.tga", "image/jpeg2000.jp2", "image/jpeg-xl.jxl", "image/dpx.dpx", "image/pcx.pcx", "image/sun.ras",
@@ -92,8 +86,7 @@
   },
   {
     "why": "live streams need FFmpeg",
-    "without ffmpeg": true,
-    "waiting": true,
+    "needs ffmpeg": true,
     "what": ["doesn't play"],
     "cases": ["live/*", "youtube/live"]
   },

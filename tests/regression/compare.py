@@ -215,10 +215,9 @@ def lateness(timeline, grid):
 
 def accepted(ffmpeg=False):
     """What is known to be different, and why: a list of {cases, what, why}. Without
-    `what` it is all of it. With "waiting", nobody has agreed to it yet. With "without
-    ffmpeg", it doesn't count for tplay with FFmpeg built in."""
+    `what` it is all of it. With "needs ffmpeg", it is only for a tplay without FFmpeg."""
     entries = json.loads(ACCEPTED.read_text()) if ACCEPTED.exists() else []
-    return [entry for entry in entries if not (ffmpeg and entry.get("without ffmpeg"))]
+    return [entry for entry in entries if not (ffmpeg and entry.get("needs ffmpeg"))]
 
 
 def known(entries, name, what):
@@ -229,11 +228,24 @@ def known(entries, name, what):
     return None
 
 
+def judged(entries, name, problems, new):
+    """Each problem with the section of the report that it belongs in, and why."""
+    out = []
+    for what, details in problems:
+        entry = known(entries, name, what)
+        out.append((what, details, "new" if not entry else "ffmpeg" if entry.get("needs ffmpeg") else "accepted", entry and entry["why"]))
+    lost = any(section == "ffmpeg" and what in ("doesn't play", "is silent") for what, _, section, _ in out)
+    if lost and "ffmpeg" not in new["message"].lower():
+        out.append(("doesn't say that it needs FFmpeg", new["message"] or "no message", "new", None))
+    return out
+
+
 def unexpected(old, new, ffmpeg=False):
     """The names of the cases with differences that accepted.json doesn't name."""
     entries = accepted(ffmpeg)
-    return [case.name for case in cases.all_cases() if usable(old, new, case)
-            and any(not known(entries, case.name, what) for what, _ in differences(case, old[case.name], new[case.name]))]  # fmt: skip
+    return [case.name for case in cases.all_cases() if usable(old, new, case) and any(
+        section == "new" for _, _, section, _ in
+        judged(entries, case.name, differences(case, old[case.name], new[case.name]), new[case.name]))]  # fmt: skip
 
 
 def usable(old, new, case):
@@ -245,7 +257,7 @@ def load(file):
     return json.loads(lzma.decompress(file.read_bytes()) if file.suffix == ".xz" else file.read_text())
 
 
-SECTIONS = {"new": "Worse or different", "waiting": "Known losses that nobody has agreed to yet",
+SECTIONS = {"new": "Worse or different", "ffmpeg": "Needs FFmpeg",
             "accepted": "Different on purpose", "better": "Better", "both": "Fail in both"}  # fmt: skip
 
 
@@ -259,10 +271,8 @@ def main(old, new, report_file=None, ffmpeg=False):
         x, y = old[case.name], new[case.name]
         compared += 1
         problems = differences(case, x, y)
-        for what, details in problems:
-            entry = known(entries, case.name, what)
-            key = "new" if not entry else "waiting" if entry.get("waiting") else "accepted"
-            out[key].append((case.name, what, details, entry and entry["why"]))
+        for what, details, section, why in judged(entries, case.name, problems, y):
+            out[section].append((case.name, what, details, why))
         if not failed(x) and not failed(y):
             gains = [(case.name, what, details.replace("before", "now"), None) for what, details in differences(case, y, x)
                      if what in GAINS and what not in [each for each, _ in problems]]  # fmt: skip
