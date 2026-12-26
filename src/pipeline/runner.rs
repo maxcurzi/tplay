@@ -211,16 +211,19 @@ impl Runner {
             paused_refresh &= self.state == State::Paused && self.last_frame.is_some();
             self.publish_status();
 
-            // While paused, redraw at once when asked to (a resize, a mode
-            // change, a seek): the clock that paces frames isn't moving.
-            let (should_process_frame, frames_to_skip) =
-                if frame_needs_refresh && self.state == State::Paused {
-                    (true, 0)
-                } else if self.playback_clock.is_some() {
-                    self.should_process_frame_synced()
-                } else {
-                    self.should_process_frame(&mut time_count)
-                };
+            // While paused, draw only when asked to (a resize, a mode change, a
+            // seek): the picture doesn't change, so sending it again each frame
+            // only costs (in pixel mode, a whole picture to the terminal each
+            // time). The pacing clock waits too, so resuming doesn't count the
+            // paused time as frames to skip.
+            let (should_process_frame, frames_to_skip) = if self.state == State::Paused {
+                time_count = std::time::Instant::now();
+                (frame_needs_refresh, 0)
+            } else if self.playback_clock.is_some() {
+                self.should_process_frame_synced()
+            } else {
+                self.should_process_frame(&mut time_count)
+            };
 
             // Paused, the picture can be a frame ahead of the audio for good, so
             // don't leave the redraw to the clock.
@@ -1176,6 +1179,52 @@ mod tests {
             assert_eq!(cells, 50 * 24, "mode {mode}");
             assert_eq!(rgb.len(), cells * if mode == 0 { 3 } else { 6 });
         }
+    }
+
+    #[test]
+    fn test_paused_picture_is_drawn_only_when_asked() {
+        let media = open_media(MEDIA_FILE.to_string(), None, &Cancel::default())
+            .unwrap()
+            .frame_iter;
+        let (tx_frames, rx_frames) = bounded::<Option<TimedFrame>>(4);
+        let (tx_controls, rx_controls) = unbounded::<PipelineControl>();
+        let (tx_media, _rx_media) = unbounded::<MediaControl>();
+        let pipeline = ImagePipeline::new((23, 80), CHARS1.chars().collect(), false);
+        let options = RunnerOptions {
+            fps: 30.0,
+            w_mod: 1,
+            loop_playback: true,
+            auto_exit: false,
+            preserve_aspect_ratio: true,
+        };
+        let mut runner = Runner::new(
+            pipeline,
+            media,
+            tx_frames,
+            rx_controls,
+            tx_media,
+            options,
+            None,
+        );
+        let barrier = Arc::new(std::sync::Barrier::new(1));
+        let thread = std::thread::spawn(move || runner.run(barrier, false));
+
+        // Playing: frames come.
+        assert!(rx_frames.recv_timeout(Duration::from_secs(2)).is_ok());
+        tx_controls.send(PipelineControl::SetPaused(true)).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        while rx_frames.try_recv().is_ok() {} // what was on its way, and the pause's redraw
+        // Paused: nothing more, however long it stays paused.
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(rx_frames.try_iter().count(), 0);
+        // Asked to (a resize): the picture once more.
+        tx_controls.send(PipelineControl::Resize(60, 20)).unwrap();
+        assert!(rx_frames.recv_timeout(Duration::from_secs(2)).is_ok());
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(rx_frames.try_iter().count(), 0);
+
+        tx_controls.send(PipelineControl::Exit).unwrap();
+        thread.join().unwrap().unwrap();
     }
 
     #[test]
