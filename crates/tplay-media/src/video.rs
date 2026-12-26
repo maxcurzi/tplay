@@ -19,6 +19,9 @@ const MAX_FAILED_AT_START: usize = 300;
 
 /// How many pictures to look at for the frame rate if the container doesn't say it.
 const FRAME_RATE_PICTURES: usize = 24;
+/// What to read ahead for that at most, whatever else comes in between.
+const MAX_READ_AHEAD_PACKETS: usize = 1000;
+const MAX_READ_AHEAD_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_FPS: f64 = 30.0;
 /// Frame rates that a video can have: others come from damaged files.
 pub const FRAME_RATES: std::ops::RangeInclusive<f64> = 0.01..=1000.0;
@@ -100,13 +103,17 @@ impl PureVideoDecoder {
 
     /// Reads ahead and derives the frame rate from the times of the first pictures.
     fn measure_fps(&mut self) -> Option<f64> {
-        let mut pictures = 0;
-        while pictures < FRAME_RATE_PICTURES {
+        let (mut pictures, mut bytes) = (0, 0);
+        while pictures < FRAME_RATE_PICTURES
+            && self.peeked.len() < MAX_READ_AHEAD_PACKETS
+            && bytes < MAX_READ_AHEAD_BYTES
+        {
             // The end or an error comes up again after the packets read ahead.
             let Ok(Some(packet)) = self.demuxer.next_packet() else {
                 break;
             };
             pictures += usize::from(packet.stream == PacketStream::Video);
+            bytes += packet.data.len();
             self.peeked.push_back(packet);
         }
         let video = || (self.peeked.iter()).filter(|p| p.stream == PacketStream::Video);

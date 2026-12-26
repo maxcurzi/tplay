@@ -21,8 +21,9 @@ const MAX_MP4_TABLE_ENTRIES: usize = 1_000_000;
 /// one size, so a small file could otherwise take all the memory.
 const MAX_MOOV_SAMPLES: usize = 4 * MAX_MP4_TABLE_ENTRIES;
 
-/// Fragments to look for the first samples in: each track can have its own.
-const FIRST_FRAGMENTS: usize = 8;
+/// Fragments to look for the first samples in, as each track can have its own: in a
+/// file on this computer, and on a server, where each one can take a request.
+const FIRST_FRAGMENTS: (usize, usize) = (1000, 8);
 /// Samples to look at for the first time of a track: they are out of order.
 const FIRST_SAMPLES: usize = 32;
 
@@ -303,16 +304,17 @@ impl Mp4Demuxer {
         let codec = map_video_codec(&vt.codec_fourcc).expect("checked above");
         let fragmented = first_moof_pos.is_some() || !trex.is_empty();
         let fps = compute_fps(&vt);
-        let duration_secs = if vt.timescale > 0 && vt.duration_ticks > 0 {
+        // From the first picture to the end of the last one, and that of the movie.
+        let track_secs = if vt.timescale > 0 && vt.duration_ticks > 0 {
             Some(vt.duration_ticks as f64 / vt.timescale as f64)
-        } else if movie_timescale > 0 && movie_duration > 0 {
-            Some(movie_duration as f64 / movie_timescale as f64)
         } else {
             let segments = sidx_by_track.get(&vt.id);
             segments
                 .map(|segments| segments.iter().map(|s| s.duration_secs).sum())
                 .filter(|secs| *secs > 0.0)
         };
+        let movie_secs = (movie_timescale > 0 && movie_duration > 0)
+            .then(|| movie_duration as f64 / movie_timescale as f64);
 
         let mut subtitle_tracks = Vec::new();
         let mut subtitle_map = HashMap::new();
@@ -380,7 +382,7 @@ impl Mp4Demuxer {
                 width: vt.width,
                 height: vt.height,
                 fps,
-                duration_secs,
+                duration_secs: None,
                 start_secs: 0.0,
                 color: vt.color,
                 extra_data: vt.extra_data.clone(),
@@ -428,18 +430,14 @@ impl Mp4Demuxer {
             .map(|t| (t.id, start_secs + edit_offset(t)))
             .collect();
         // Until the last picture ends, for the viewer.
-        let end_secs = if fragmented {
-            match demuxer.video_info.duration_secs {
-                Some(secs) => Some(begin(&vt).unwrap_or(start_secs) + secs),
-                None => demuxer.end_of_last_fragment(),
-            }
-        } else {
-            let end = vt.samples.iter().map(SampleEntry::end_pts).max();
-            end.map(|end| end as f64 / vt.timescale.max(1) as f64 - edit_offset(&vt))
-        };
-        if let Some(secs) = end_secs.map(|end| end - start_secs).filter(|s| *s > 0.0) {
-            demuxer.video_info.duration_secs = Some(secs);
-        }
+        let last_sample_end = (vt.samples.iter().map(SampleEntry::end_pts).max())
+            .map(|end| end as f64 / vt.timescale.max(1) as f64 - edit_offset(&vt));
+        demuxer.video_info.duration_secs = last_sample_end
+            .or_else(|| Some(begin(&vt).unwrap_or(start_secs) + track_secs?))
+            .map(|end| end - start_secs)
+            .or(movie_secs)
+            .or_else(|| Some(demuxer.end_of_last_fragment()? - start_secs))
+            .filter(|secs| *secs > 0.0);
 
         Ok(Mp4Probe {
             has_video: true,
@@ -509,8 +507,10 @@ impl Mp4Demuxer {
     fn first_fragment_times(&mut self, mut missing: Vec<u32>) -> HashMap<u32, i64> {
         let mut times = HashMap::new();
         let mut pos = self.first_moof_pos;
-        let mut fragments = 0;
-        while !missing.is_empty() && fragments < FIRST_FRAGMENTS {
+        let is_file = matches!(self.reader, MediaInput::File { .. });
+        let (in_file, on_server) = FIRST_FRAGMENTS;
+        let mut fragments = if is_file { in_file } else { on_server };
+        while !missing.is_empty() && fragments > 0 {
             let Ok(Some((kind, header_len, Some(size)))) =
                 read_box_header(&mut self.reader, pos, self.total_len)
             else {
@@ -520,7 +520,7 @@ impl Mp4Demuxer {
                 break;
             };
             if &kind == b"moof" && body_len <= MAX_BOX_READ {
-                fragments += 1;
+                fragments -= 1;
                 let trafs = self.read_moof(pos, header_len, body_len);
                 for (id, samples) in trafs.unwrap_or_default() {
                     let first = samples.iter().take(FIRST_SAMPLES).map(|s| s.pts).min();
