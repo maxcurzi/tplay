@@ -53,7 +53,11 @@ impl SubtitleStore {
     /// Appends a decoded cue to `track_idx`, ignoring empty/invalid cues and
     /// exact duplicates across the entire track (e.g., after seeking backward
     /// or looping). Entries stay sorted by `(start, end, text)`.
-    pub fn push_entry(&self, track_idx: usize, entry: SubtitleEntry) {
+    ///
+    /// The text goes to the terminal, so a file or a stream mustn't be able to put
+    /// commands for it there.
+    pub fn push_entry(&self, track_idx: usize, mut entry: SubtitleEntry) {
+        entry.text.retain(|c| !c.is_control());
         if entry.text.is_empty() || entry.end <= entry.start {
             return;
         }
@@ -142,6 +146,23 @@ impl SubtitleStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_subtitles_hold_no_terminal_commands() {
+        let store = SubtitleStore::new(vec![None]);
+        store.set_enabled(true);
+        for (second, text) in [(0, "\u{1b}]52;c;aGk=\u{7}Hi\u{9b}2J"), (10, "\u{1b}\u{7f}")] {
+            let entry = SubtitleEntry {
+                start: Duration::from_secs(second),
+                end: Duration::from_secs(second + 5),
+                text: text.to_string(),
+            };
+            store.push_entry(0, entry);
+        }
+        let shown = |second| store.get_subtitle_at(Duration::from_secs(second));
+        assert_eq!(shown(1).as_deref(), Some("]52;c;aGk=Hi2J"));
+        assert_eq!(shown(11), None);
+    }
 
     #[test]
     fn test_full_store_keeps_a_cue_that_is_still_shown() {
