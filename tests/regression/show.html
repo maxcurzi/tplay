@@ -157,7 +157,7 @@ $('#bar').addEventListener('click',e=>{
   document.querySelectorAll('[data-ear]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.ear===ear))
 })
 // All checks.
-const RESULT={worse:['Worse or different','bad'],missing:['Missing: plays only with FFmpeg','drop'],same:['The same','same'],better:['Better, or changed on purpose','good'],both:['Fails in both','old']}
+const RESULT={worse:['Worse or different','bad'],missing:['Missing: plays only with FFmpeg','drop'],same:['The same','same'],better:['Better, or changed on purpose','good'],both:['Fails in both','old'],unchecked:['Not checked','old']}
 let build=Object.keys(all)[0],only=null,picked=null
 function map(){
   const list=all[build],count={};list.forEach(c=>count[c.r]=(count[c.r]||0)+1)
@@ -167,16 +167,20 @@ function map(){
   one()
 }
 function one(){
-  const c=all[build].find(c=>c.n===picked);if(!c)return
+  const c=all[build].find(c=>c.n===picked)
   $('#one').innerHTML=`<code>${esc(c.n)}</code><br><strong>${RESULT[c.r][0]}</strong>${c.d.length?`<ul>${c.d.map(d=>`<li>${esc(d)}</li>`).join('')}</ul>`:''}`
 }
 $('#map').onclick=e=>{const i=e.target.dataset.c;if(i===undefined)return;picked=all[build][i].n;document.querySelectorAll('.cells button').forEach(b=>b.setAttribute('aria-pressed',b===e.target));one()}
 $('#legend').onclick=e=>{const b=e.target.closest('button');if(b){only=only===b.dataset.r?null:b.dataset.r;map()}}
-$('#builds').onclick=e=>{const b=e.target.dataset.build;if(b){build=b;document.querySelectorAll('[data-build]').forEach(x=>x.setAttribute('aria-pressed',x.dataset.build===b));map()}}
-const first=all[build],n=k=>first.filter(c=>c.r===k).length,bad=n('worse')+n('missing')
+$('#builds').onclick=e=>{const b=e.target.dataset.build;if(b){build=b;document.querySelectorAll('[data-build]').forEach(x=>x.setAttribute('aria-pressed',x.dataset.build===b));sum();map()}}
+const first=all[build]
+function sum(){
+  const list=all[build],n=k=>list.filter(c=>c.r===k).length,bad=n('worse')+n('missing'),not=n('unchecked'),checked=list.length-not
+  $('#finding').textContent=bad?"The new player isn't on par yet":not?'Not everything was checked':'The new player is on par'
+  $('#sum').textContent=`${build}: of ${checked} checks, ${n('worse')} came out worse, ${n('missing')} need a build with FFmpeg to play, and ${checked-bad} are as good as before.`+(not?` ${not} more could not be checked.`:'')
+}
 picked=(first.find(c=>c.r==='worse'&&c.g.startsWith('Loops'))||first.find(c=>c.r==='worse')||first[0]).n
-$('#finding').textContent=bad?"The new player isn't on par yet":'The new player is on par'
-$('#sum').textContent=`Of ${first.length} checks, ${n('worse')} came out worse, ${n('missing')} need a build with FFmpeg to play, and ${first.length-bad} are as good as before.`
+sum()
 $('#count').textContent=`All ${first.length} checks`
 $('#note').textContent=DATA.note
 $('#builds').innerHTML=Object.keys(all).map(b=>`<button data-build="${esc(b)}" aria-pressed="${b===build}">${esc(b)}</button>`).join('')

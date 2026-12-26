@@ -28,7 +28,7 @@ import watch
 HERE = pathlib.Path(__file__).parent
 FPS = 25
 WIDTH, HEIGHT = 320, 180
-RESULTS = ("same", "worse", "missing", "better", "both")
+RESULTS = ("same", "worse", "missing", "better", "both", "unchecked")
 AREAS = {
     "H.264": ["h264"], "H.265": ["h265"], "VP8, VP9 and AV1": ["vp8", "vp9", "av1"],
     "Older video formats": ["mpeg1", "mpeg2", "mpeg4", "msmpeg4", "wmv", "h263", "mjpeg", "theora", "prores", "dnxhd",
@@ -62,7 +62,8 @@ def result(old, new, problems, case, ffmpeg=False):
         return "both", [new["message"][:200]]
     if compare.failed(old):
         return "better", ["Didn't play before"]
-    return ("better" if entries else "same"), said
+    better = [f"{what[0].upper()}{what[1:]} before: {details}"[:300] for what, details in compare.gains(case, old, new, problems)]
+    return ("better" if entries or better else "same"), said + better
 
 
 def draw(cells):
@@ -152,7 +153,7 @@ def record(example, players, server, folder):
     print(f"{case.name}: {how}, {video.stat().st_size // 1024} KB", flush=True)
     return {
         "title": example["title"], "start": example["start"], "how": how, "said": said,
-        "why": example["good" if how in ("same", "better") else "bad"], "seconds": round(seconds, 2),
+        "why": example.get(how) or example["good" if how in ("same", "better") else "bad"], "seconds": round(seconds, 2),
         "command": " ".join(["tplay", *map(str, case.arguments), clip.name.split("/")[-1]]),
         "keys": [[at, key.decode("latin1")] for at, key in case.keys], "old": told(old), "new": told(new),
         "video": base64.b64encode(video.read_bytes()).decode(),
@@ -163,10 +164,12 @@ def everything(old, new, ffmpeg):
     out = []
     for case in cases.all_cases():
         if compare.usable(old, new, case):
-            x, problems = compare.closest(case, old, new)
+            x, problems = compare.closest(case, old, new, compare.accepted(ffmpeg))
             how, said = result(x, new[case.name], problems, case, ffmpeg)
             said = [line.replace(f"{run.FOLDER.absolute()}/", "") for line in said]
-            out.append([case.name, area(case.name), how, said])
+        else:
+            how, said = "unchecked", [compare.unplayed(new, case) or compare.unplayed(old, case) or "Not played"]
+        out.append([case.name, area(case.name), how, said])
     return out
 
 

@@ -118,9 +118,12 @@ def baseline(results, more):
     import compare
 
     names = {case.name for case in cases.all_cases()}
-    kept = {name: seen for name, seen in compare.load(results).items() if name.split("~")[0] in names}
-    for file in more:
-        other = compare.load(file)
+    loaded = [compare.load(file) for file in (results, *more)]
+    for file, seen in zip((results, *more), loaded):
+        if broken := [name for name, one in seen.items() if "harness" in one]:
+            sys.exit(f"{file}: these could not be checked, play them again: {', '.join(broken)}")
+    kept = {name: seen for name, seen in loaded[0].items() if name.split("~")[0] in names}
+    for other in loaded[1:]:
         for name in compare.unexpected(kept, other):
             number = next(i for i in range(2, 9) if f"{name}~{i}" not in kept)
             kept[f"{name}~{number}"] = other[name]

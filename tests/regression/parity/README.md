@@ -20,14 +20,16 @@ Tested on 26 December 2026: PR 87 at 249e914, against main at f6d0ce3 (0.14), on
 | Checks | 577 | 577 |
 | Worse or different | 91 | 118 |
 | Missing: plays only with FFmpeg | 118 | 0 |
-| The same | 333 | 424 |
-| Better, changed on purpose, or fails in both | 35 | 35 |
+| The same | 313 | 403 |
+| Better, or changed on purpose | 45 | 45 |
+| Fails in both | 10 | 11 |
 
 [report.html](report.html) shows it: recordings of both versions side by side, to play and to listen
 to, and a map of all checks with what differs in each. It is one file. Download it and open it in a
 browser, as GitHub shows only its source.
 
-To make it again for a newer version:
+To make it again for a newer version (with Pillow, `sudo apt install python3-pil`, on top of what
+the [suite](../README.md) needs):
 
 ```bash
 python3 tests/regression/run.py play path/to/new/tplay /tmp/new.json

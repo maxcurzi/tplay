@@ -34,6 +34,7 @@
    "bad": "The server goes away and comes back. The old player had enough loaded in advance to hide that. The new one stands still."},
   {"case": "http/subtitles/srt.mkv", "title": "Subtitles over the web", "start": 1.4,
    "good": "The subtitles of a file that is played from a link show in both.",
+   "better": "The old player shows no subtitles when a file is played from a link. The new one does.",
    "bad": "The subtitles of a file that is played from a link aren't the same in both."},
   {"case": "vp8/plain.webm", "title": "VP8 video", "start": 1,
    "good": "Both play this older kind of WebM.",

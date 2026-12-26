@@ -159,21 +159,23 @@ def differences(case, old, new):
         apart, rest = min(near, key=lambda pair: pair[0], default=(1, None))
         return (apart, *rest) if apart < (0.11 if told is not None else 1) else None
 
+    # Each with whether that one is enough: right after a key, a picture can be on its way.
     worse, colors, characters, sizes = [], [], [], []
     for at, told, *rest in new["looks"]:
         apart, *same = counterpart(at, told) or (1,)
         if not same:
             continue
+        settled = not any(0 <= at - key <= SETTLES for key in keys)
         if same[2:4] != rest[2:4]:
             sizes.append(f"{rest[2]}x{rest[3]}, before {same[2]}x{same[3]}")
         if same[0] is not None and rest[0] is not None and rest[0] < same[0] - (1.5 if same[0] > 28 else 3 if same[0] > 22 else 5):
-            worse.append(f"{rest[0]:.0f} dB, before {same[0]:.0f} dB")
+            worse.append((settled, f"{rest[0]:.0f} dB, before {same[0]:.0f} dB"))
         closer = None not in (same[0], rest[0]) and rest[0] >= same[0]  # to the original
         if len(same[1]) == len(rest[1]) and same[1] and not closer:
             off = [max(abs(p - q) for p, q in zip(x, y)) for x, y in zip(same[1], rest[1])]
             # (The bars that show music move all the time.)
             if statistics.mean(off) > (40 if told is None and case.clip.kind != "image" else 6):
-                colors.append(f"by {statistics.mean(off):.0f} on average, {max(off)} at most (of 255)")
+                colors.append((settled, f"by {statistics.mean(off):.0f} on average, {max(off)} at most (of 255)"))
         x, y = "".join(same[4:]), "".join(rest[4:])
         if told is not None and apart < 0.01 and x and len(x) == len(y) and (other := sum(map(unlike, x, y)) / len(x)) > 0.35:
             characters.append(other)
@@ -181,12 +183,10 @@ def differences(case, old, new):
         add("characters are different", f"{statistics.median(characters):.0%} of them")
     if len(sizes) > len(new["looks"]) / 2:
         add("picture has another size", sizes[0])
-    # (One alone can be the first picture after a jump.)
-    some = min(2, len(new["looks"]))
-    if len(colors) >= some > 0:
-        add("colors are different", colors[len(colors) // 2])
-    elif len(worse) >= some > 0:
-        add("picture is less exact", worse[len(worse) // 2])
+    for what, seen in (("colors are different", colors), ("picture is less exact", worse)):
+        if len(seen) >= 2 or any(settled for settled, _ in seen):
+            add(what, seen[len(seen) // 2][1])
+            break
 
     # The subtitles.
     if old["subtitles"] or new["subtitles"]:
@@ -259,11 +259,21 @@ def judged(entries, name, problems, new):
     return out
 
 
-def closest(case, old, new):
+def closest(case, old, new, entries):
     """The run of the old version that the new one differs from the least, and how it
-    differs. (Some cases don't always go the same way: see `run.py baseline`.)"""
+    differs. (Some cases don't always go the same way: see `run.py baseline`.) What
+    `entries` accept counts only between runs that are equal otherwise."""
     runs = [old[case.name], *(old[name] for i in range(2, 9) if (name := f"{case.name}~{i}") in old)]
-    return min(((run, differences(case, run, new[case.name])) for run in runs), key=lambda found: len(found[1]))
+    found = [(run, differences(case, run, new[case.name])) for run in runs]
+    return min(found, key=lambda pair: (sum(known(entries, case.name, what) is None for what, _ in pair[1]), len(pair[1])))
+
+
+def gains(case, old, new, problems):
+    """What is better than before, though both play."""
+    if failed(old) or failed(new):
+        return []
+    worse = [what for what, _ in problems]
+    return [(what, details.replace("before", "now")) for what, details in differences(case, new, old) if what in GAINS and what not in worse]
 
 
 def unexpected(old, new, ffmpeg=False):
@@ -271,7 +281,7 @@ def unexpected(old, new, ffmpeg=False):
     entries = accepted(ffmpeg)
     return [case.name for case in cases.all_cases() if unplayed(new, case) or usable(old, new, case) and any(
         section == "new" for _, _, section, _ in
-        judged(entries, case.name, closest(case, old, new)[1], new[case.name]))]  # fmt: skip
+        judged(entries, case.name, closest(case, old, new, entries)[1], new[case.name]))]  # fmt: skip
 
 
 def unplayed(new, case):
@@ -301,14 +311,11 @@ def main(old, new, report_file=None, ffmpeg=False):
             out["new"].append((case.name, "could not be checked", unplayed(new, case), None))
         if not usable(old, new, case):
             continue
-        (x, problems), y = closest(case, old, new), new[case.name]
+        (x, problems), y = closest(case, old, new, entries), new[case.name]
         compared += 1
         for what, details, section, why in judged(entries, case.name, problems, y):
             out[section].append((case.name, what, details, why))
-        if not failed(x) and not failed(y):
-            gains = [(case.name, what, details.replace("before", "now"), None) for what, details in differences(case, y, x)
-                     if what in GAINS and what not in [each for each, _ in problems]]  # fmt: skip
-            out["better"] += gains
+        out["better"] += [(case.name, what, details, None) for what, details in gains(case, x, y, problems)]
         if failed(x) and failed(y):
             out["both"].append((case.name, "", y["message"], None))
         elif failed(x):
