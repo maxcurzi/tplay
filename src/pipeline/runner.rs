@@ -67,7 +67,7 @@ pub struct Runner {
     /// Where the sound was, after that. (A jump concerns both. When this runner gets to
     /// it, the clock may have been moved already.)
     sound_at: Option<Duration>,
-    /// When the last jump was.
+    /// When the last jump was done.
     jumped_at: Option<std::time::Instant>,
     /// Source media dimensions for aspect ratio preservation
     source_dimensions: Option<(u32, u32)>,
@@ -501,6 +501,10 @@ impl Runner {
             // Starting over brings new frames by itself. (An image that loops does
             // so all the time, and would be drawn again each time.)
             needs_refresh |= !matches!(control, Control::Replay);
+            let is_jump = matches!(
+                control,
+                Control::Seek(_) | Control::SeekAbsolute(_) | Control::SeekPercent(_)
+            );
             match control {
                 Control::PauseContinue => self.set_paused(self.state == State::Running),
                 Control::SetPaused(paused) => self.set_paused(paused),
@@ -525,6 +529,11 @@ impl Runner {
                         self.seek_media_absolute(duration * pct);
                     }
                 }
+            }
+            if is_jump {
+                // (Only now: from a slow server, the jump itself can take longer than the
+                // clock.)
+                self.jumped_at = Some(std::time::Instant::now());
             }
         }
         needs_refresh
@@ -908,7 +917,6 @@ impl Runner {
     fn seek_media_absolute(&mut self, seconds: f64) {
         self.media.seek_to_seconds(seconds, self.runner_options.fps);
         self.sought_back = false;
-        self.jumped_at = Some(std::time::Instant::now());
         self.sound_at = Some(duration_from_secs(seconds));
         self.show_seek_target_if_paused();
         if self.is_streaming {
@@ -918,7 +926,6 @@ impl Runner {
 
     /// Seeks the media forward or backward by the specified number of seconds.
     fn seek_media(&mut self, seconds: f64) {
-        self.jumped_at = Some(std::time::Instant::now());
         if let Some(sound_at) = self.sound_at.take().filter(|_| self.media.is_at_end()) {
             // The sound has gone on without a picture, and the clock without either.
             let from = (self.media.duration_secs())
