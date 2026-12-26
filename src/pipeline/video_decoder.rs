@@ -3,12 +3,14 @@
 //! Provides frame-by-frame video decoding, seeking, and position tracking
 //! using the `ffmpeg-next` crate (Rust bindings to libavformat/libavcodec/libswscale).
 
-use super::piped::Piped;
+use super::piped::{Piped, PipedReader};
 use crate::common::{errors::*, sync::Cancel};
+use crate::subtitle::{SubtitleEntry, SubtitleStore, parse_ass_dialogue, strip_formatting};
 use image::{DynamicImage, ImageBuffer, Rgb};
 
 use ffmpeg_next as ffmpeg;
 use ffmpeg_next::Dictionary;
+use ffmpeg_next::codec::Id as CodecId;
 use ffmpeg_next::format::{
     Pixel,
     context::{Input, StreamIo},
@@ -18,7 +20,8 @@ use ffmpeg_next::media::Type;
 use ffmpeg_next::software::scaling::{context::Context as ScalingContext, flag::Flags};
 use ffmpeg_next::util::frame::video::Video as FfmpegFrame;
 
-use std::sync::Once;
+use std::ffi::CStr;
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
 /// How long a seek on a network stream may spend decoding from the keyframe
@@ -89,12 +92,168 @@ struct ScalerKey {
     smooth: bool,
 }
 
+/// RAII wrapper around `ffmpeg::Subtitle` because `ffmpeg-next` does not implement `Drop`.
+struct OwnedSubtitle(ffmpeg::Subtitle);
+
+impl OwnedSubtitle {
+    fn new() -> Self {
+        Self(ffmpeg::Subtitle::new())
+    }
+}
+
+impl Drop for OwnedSubtitle {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was initialized by `Subtitle::new()` (zeroed AVSubtitle)
+        // and any allocated rects belong to FFmpeg's allocator.
+        unsafe {
+            ffmpeg::ffi::avsubtitle_free(self.0.as_mut_ptr());
+        }
+    }
+}
+
+pub(crate) struct SubtitleDecoderTrack {
+    pub(crate) stream_index: usize,
+    track_idx: usize,
+    time_base: f64,
+    pub(crate) decoder: ffmpeg::decoder::Subtitle,
+}
+
+/// Opens all text-based subtitle streams on `input`, skipping bitmap codecs.
+pub(crate) fn open_subtitle_tracks(
+    input: &ffmpeg::format::context::Input,
+) -> (Option<Arc<SubtitleStore>>, Vec<SubtitleDecoderTrack>) {
+    let mut subtitle_decoders = Vec::new();
+    let mut subtitle_languages = Vec::new();
+    for s in input.streams() {
+        if s.parameters().medium() != Type::Subtitle {
+            continue;
+        }
+        let params = s.parameters();
+        if matches!(
+            params.id(),
+            CodecId::DVD_SUBTITLE
+                | CodecId::DVB_SUBTITLE
+                | CodecId::HDMV_PGS_SUBTITLE
+                | CodecId::XSUB
+        ) {
+            continue;
+        }
+        let Ok(mut ctx) = ffmpeg::codec::context::Context::from_parameters(params) else {
+            continue;
+        };
+        // Set packet time base so `avcodec_decode_subtitle2` populates
+        // `AVSubtitle.pts` and duration-derived `end_display_time`.
+        // SAFETY: `ctx.as_mut_ptr()` points to a valid AVCodecContext owned by `ctx`.
+        unsafe {
+            (*ctx.as_mut_ptr()).pkt_timebase = s.time_base().into();
+        }
+        let Ok(sub_decoder) = ctx.decoder().subtitle() else {
+            continue;
+        };
+        let track_idx = subtitle_languages.len();
+        let lang = s.metadata().get("language").map(str::to_string);
+        subtitle_languages.push(lang);
+        subtitle_decoders.push(SubtitleDecoderTrack {
+            stream_index: s.index(),
+            track_idx,
+            time_base: f64::from(s.time_base()),
+            decoder: sub_decoder,
+        });
+    }
+    let store =
+        (!subtitle_languages.is_empty()).then(|| Arc::new(SubtitleStore::new(subtitle_languages)));
+    (store, subtitle_decoders)
+}
+
+/// Decodes a subtitle packet into `store`, safely sanitizing non-UTF-8 bytes.
+pub(crate) fn decode_subtitle_packet(
+    store: &SubtitleStore,
+    subtitle_decoders: &mut [SubtitleDecoderTrack],
+    stream_index: usize,
+    packet: &ffmpeg::Packet,
+    offset_secs: f64,
+    fallback_secs: f64,
+) {
+    let Some(track) = subtitle_decoders
+        .iter_mut()
+        .find(|t| t.stream_index == stream_index)
+    else {
+        return;
+    };
+    let mut owned = OwnedSubtitle::new();
+    let Ok(true) = track.decoder.decode(packet, &mut owned.0) else {
+        return;
+    };
+    let mut lines = Vec::new();
+    for rect in owned.0.rects() {
+        match rect {
+            ffmpeg::subtitle::Rect::Text(t) => {
+                // SAFETY: `Rect::Text` guarantees `rect.as_ptr()` is valid; check null
+                // and decode lossily instead of `t.get()` (which calls `from_utf8_unchecked`).
+                let ptr = unsafe { (*t.as_ptr()).text };
+                if !ptr.is_null() {
+                    let bytes = unsafe { CStr::from_ptr(ptr) }.to_bytes();
+                    let text = String::from_utf8_lossy(bytes);
+                    let clean = strip_formatting(&text);
+                    if !clean.is_empty() {
+                        lines.push(clean);
+                    }
+                }
+            }
+            ffmpeg::subtitle::Rect::Ass(a) => {
+                // SAFETY: same as above for `AVSubtitleRect.ass`.
+                let ptr = unsafe { (*a.as_ptr()).ass };
+                if !ptr.is_null() {
+                    let bytes = unsafe { CStr::from_ptr(ptr) }.to_bytes();
+                    let text = String::from_utf8_lossy(bytes);
+                    let clean = parse_ass_dialogue(&text);
+                    if !clean.is_empty() {
+                        lines.push(clean);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if lines.is_empty() {
+        return;
+    }
+    let base_secs = if let Some(pts_us) = owned.0.pts() {
+        pts_us as f64 / 1_000_000.0
+    } else if let Some(pts) = packet.pts() {
+        pts as f64 * track.time_base
+    } else {
+        fallback_secs + offset_secs
+    };
+    let start_secs = (base_secs + owned.0.start() as f64 / 1000.0 - offset_secs).max(0.0);
+    let max_valid_end_ms = 24 * 3_600_000;
+    let end_secs = if owned.0.end() > owned.0.start() && owned.0.end() < max_valid_end_ms {
+        base_secs + owned.0.end() as f64 / 1000.0 - offset_secs
+    } else if packet.duration() > 0 && track.time_base > 0.0 {
+        base_secs + packet.duration() as f64 * track.time_base - offset_secs
+    } else {
+        start_secs + 5.0
+    };
+    if end_secs > start_secs {
+        store.push_entry(
+            track.track_idx,
+            SubtitleEntry {
+                start: Duration::from_secs_f64(start_secs),
+                end: Duration::from_secs_f64(end_secs),
+                text: lines.join(" "),
+            },
+        );
+    }
+}
+
 /// An FFmpeg-based video decoder providing frame iteration, seeking, and position tracking.
 #[allow(dead_code)]
 pub struct VideoDecoder {
     input_ctx: ffmpeg::format::context::Input,
     video_stream_index: usize,
     decoder: ffmpeg::decoder::Video,
+    subtitle_decoders: Vec<SubtitleDecoderTrack>,
+    subtitles: Option<Arc<SubtitleStore>>,
     /// Converts decoded frames to RGB at `output_size`, built on first use and
     /// rebuilt when the source format or the output size changes.
     scaler: Option<(ScalerKey, ScalingContext)>,
@@ -125,7 +284,7 @@ pub struct VideoDecoder {
     /// Whether the source is a network stream (affects seek behavior).
     is_streaming: bool,
     /// PTS (in seconds) of the first decoded frame; used to normalise timestamps
-    /// so that `current_frame` starts at 0 — matching mpv's `time-pos` behaviour.
+    /// so that `current_frame` starts at 0 — matching the audio clock.
     /// `None` until the first frame is decoded.
     pts_offset_secs: Option<f64>,
     /// The file's start time (seconds), when it says.
@@ -138,6 +297,7 @@ pub struct VideoDecoder {
 unsafe impl Send for VideoDecoder {}
 
 /// Why a video couldn't be opened.
+#[derive(Debug)]
 pub(crate) enum OpenError {
     /// The server answered 403 Forbidden.
     Forbidden,
@@ -158,6 +318,15 @@ impl OpenError {
 /// Opens a file or a network stream. Returns whether it is one that arrives slowly
 /// (see `VideoDecoder::is_streaming`) as well.
 pub(crate) fn open_input(path: &str, cancel: &Cancel) -> Result<(Input, bool), OpenError> {
+    let cancel = cancel.clone();
+    open_input_with_stop(path, move || cancel.is_cancelled())
+}
+
+/// Opens a file or a network stream with a custom interrupt callback.
+pub(crate) fn open_input_with_stop(
+    path: &str,
+    stop: impl Fn() -> bool + Send + 'static,
+) -> Result<(Input, bool), OpenError> {
     ensure_ffmpeg_init();
 
     let is_network = path.starts_with("http://") || path.starts_with("https://");
@@ -191,11 +360,9 @@ pub(crate) fn open_input(path: &str, cancel: &Cancel) -> Result<(Input, bool), O
         if path.contains(".googlevideo.com/") {
             opts.set("request_size", "10485760");
         }
-        let cancel = cancel.clone();
-        input_with_interrupt_and_dictionary(&path, move || cancel.is_cancelled(), opts)
+        input_with_interrupt_and_dictionary(&path, stop, opts)
     } else {
-        let cancel = cancel.clone();
-        input_with_interrupt(&path, move || cancel.is_cancelled())
+        input_with_interrupt(&path, stop)
     }
     .map_err(|e| match e {
         ffmpeg::Error::HttpForbidden => OpenError::Forbidden,
@@ -209,13 +376,19 @@ pub(crate) fn open_input(path: &str, cancel: &Cancel) -> Result<(Input, bool), O
 
 /// Opens what comes through a pipe.
 pub(crate) fn open_piped_input(piped: &Piped, cancel: &Cancel) -> Result<Input, MyError> {
-    ensure_ffmpeg_init();
-    let reader = StreamIo::from_read_seek(piped.reader(cancel)?);
+    let reader = piped.reader(cancel)?;
     let cancel = cancel.clone();
-    reader
-        .and_then(|reader| {
-            input_from_stream_with_interrupt(reader, None, None, move || cancel.is_cancelled())
-        })
+    open_piped_input_reader(reader, move || cancel.is_cancelled())
+}
+
+/// Opens a [`PipedReader`] with a custom interrupt callback.
+pub(crate) fn open_piped_input_reader(
+    reader: PipedReader,
+    stop: impl Fn() -> bool + Send + 'static,
+) -> Result<Input, MyError> {
+    ensure_ffmpeg_init();
+    StreamIo::from_read_seek(reader)
+        .and_then(|reader| input_from_stream_with_interrupt(reader, None, None, stop))
         .map_err(|e| MyError::Application(format!("{ERROR_OPENING_VIDEO}: the pipe ({e:?})")))
 }
 
@@ -235,7 +408,7 @@ impl VideoDecoder {
 
     /// Prepares the decoder for an opened input.
     pub(crate) fn with_input(
-        input_ctx: ffmpeg::format::context::Input,
+        mut input_ctx: ffmpeg::format::context::Input,
         is_streaming: bool,
     ) -> Result<Self, MyError> {
         let stream = input_ctx.streams().best(Type::Video).ok_or_else(|| {
@@ -280,6 +453,23 @@ impl VideoDecoder {
             )));
         }
 
+        // Open text-based subtitle streams so subtitles are decoded in-process
+        // without spawning ffprobe/ffmpeg CLI tools.
+        let (subtitles, subtitle_decoders) = open_subtitle_tracks(&input_ctx);
+
+        // Discard streams we do not decode (e.g., audio is handled on its own thread).
+        let keep_indices: Vec<usize> = std::iter::once(video_stream_index)
+            .chain(subtitle_decoders.iter().map(|t| t.stream_index))
+            .collect();
+        for mut s in input_ctx.streams_mut() {
+            if !keep_indices.contains(&s.index()) {
+                // SAFETY: `s.as_mut_ptr()` points to a valid AVStream owned by `input_ctx`.
+                unsafe {
+                    (*s.as_mut_ptr()).discard = ffmpeg::ffi::AVDiscard::AVDISCARD_ALL;
+                }
+            }
+        }
+
         // Build the converter for the source size now, so a format FFmpeg
         // can't convert is reported here rather than ending playback silently.
         let key = ScalerKey {
@@ -304,9 +494,9 @@ impl VideoDecoder {
             ))
         })?;
 
-        // Positions count from the file's start time, as mpv's do (it
-        // rebases on it), so the picture and the sound agree whether playback
-        // starts at the top or partway in.
+        // Positions count from the file's start time, as the audio player does
+        // (it rebases on it), so the picture and the sound agree whether
+        // playback starts at the top or partway in.
         // SAFETY: reads a plain field of the open format context.
         let start_offset = match unsafe { (*input_ctx.as_ptr()).start_time } {
             t if t == i64::MIN => None,
@@ -317,6 +507,8 @@ impl VideoDecoder {
             input_ctx,
             video_stream_index,
             decoder,
+            subtitle_decoders,
+            subtitles,
             scaler: Some((key, scaler)),
             smooth: false,
             output_size: None,
@@ -333,6 +525,11 @@ impl VideoDecoder {
             pts_offset_secs: start_offset,
             start_offset,
         })
+    }
+
+    /// Returns the shared subtitle store if this video has text subtitle streams.
+    pub fn subtitles(&self) -> Option<Arc<SubtitleStore>> {
+        self.subtitles.clone()
     }
 
     /// Returns the FPS of the video.
@@ -479,7 +676,7 @@ impl VideoDecoder {
                 let secs = pts as f64 * self.time_base.numerator() as f64
                     / self.time_base.denominator() as f64;
                 // Record the first PTS so we can normalise to 0-based time,
-                // matching mpv's `time-pos` which always starts at 0.
+                // matching the audio clock which always starts at 0.
                 let offset = *self.pts_offset_secs.get_or_insert(secs);
                 self.current_frame = ((secs - offset) * self.fps).round() as i64;
                 self.current_secs = (secs - offset).max(0.0);
@@ -493,18 +690,30 @@ impl VideoDecoder {
         }
     }
 
-    /// Get the next packet belonging to the video stream.
+    /// Get the next packet belonging to the video stream, decoding any
+    /// interleaved text subtitle packets along the way.
     fn next_video_packet(&mut self) -> Option<ffmpeg::Packet> {
         loop {
-            let mut packet_iter = self.input_ctx.packets();
-            match packet_iter.next() {
+            let packet = match self.input_ctx.packets().next() {
                 Some((stream, packet)) => {
-                    if stream.index() == self.video_stream_index {
+                    let idx = stream.index();
+                    if idx == self.video_stream_index {
                         return Some(packet);
                     }
-                    // skip non-video packets
+                    (idx, packet)
                 }
                 None => return None,
+            };
+            if let Some(store) = &self.subtitles {
+                let offset = self.pts_offset_secs.or(self.start_offset).unwrap_or(0.0);
+                decode_subtitle_packet(
+                    store,
+                    &mut self.subtitle_decoders,
+                    packet.0,
+                    &packet.1,
+                    offset,
+                    self.current_secs,
+                );
             }
         }
     }
@@ -524,6 +733,12 @@ impl VideoDecoder {
         // Seek to the very beginning
         let _ = self.input_ctx.seek(0, ..i64::MAX);
         self.decoder.flush();
+        for track in &mut self.subtitle_decoders {
+            track.decoder.flush();
+        }
+        if let Some(store) = &self.subtitles {
+            store.clear_entries();
+        }
         self.last_decoded = None;
         self.current_frame = 0;
         self.current_secs = 0.0;
@@ -560,6 +775,10 @@ impl VideoDecoder {
     /// (or just past) the requested time — matching the old OpenCV behaviour
     /// and keeping `current_frame` accurate for A/V sync.
     fn seek_to_seconds(&mut self, target_secs: f64) -> bool {
+        // Fix the origin before seeking so a post-seek frame cannot lazily anchor it.
+        if target_secs > 0.0 && self.pts_offset_secs.is_none() {
+            self.pts_offset_secs = Some(self.start_offset.unwrap_or(0.0));
+        }
         // Convert from normalised (0-based) time back to absolute stream time
         let abs_secs = target_secs + self.pts_offset_secs.unwrap_or(0.0);
         // input_ctx.seek with stream_index=-1 expects AV_TIME_BASE (microseconds)
@@ -573,6 +792,9 @@ impl VideoDecoder {
 
         if result {
             self.decoder.flush();
+            for track in &mut self.subtitle_decoders {
+                track.decoder.flush();
+            }
             self.last_decoded = None;
             self.eof = false;
             self.draining = false;
@@ -995,5 +1217,60 @@ pub(crate) mod tests {
         assert!(go_on(0, 500, 0.0));
         // Out of time, however close.
         assert!(!go_on(1000, 500, 0.99));
+    }
+
+    #[test]
+    fn test_decodes_embedded_subtitles_in_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let srt0 = dir.path().join("0.srt");
+        let srt1 = dir.path().join("1.srt");
+        let mkv = dir.path().join("subs.mkv");
+        std::fs::write(&srt0, "1\n00:00:00,000 --> 00:00:05,000\nFirst track\n").unwrap();
+        std::fs::write(&srt1, "1\n00:00:00,000 --> 00:00:05,000\nSecond track\n").unwrap();
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=16x16:r=10:d=1",
+                "-i",
+                srt0.to_str().unwrap(),
+                "-i",
+                srt1.to_str().unwrap(),
+                "-map",
+                "0",
+                "-map",
+                "1",
+                "-map",
+                "2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:s",
+                "srt",
+                mkv.to_str().unwrap(),
+            ])
+            .status()
+            .expect("ffmpeg failed to run");
+        assert!(status.success(), "ffmpeg failed to mux subtitle clip");
+
+        let mut decoder = VideoDecoder::open(mkv.to_str().unwrap()).unwrap();
+        let store = decoder.subtitles().expect("expected subtitle store");
+        assert_eq!(store.track_count(), 2);
+        while decoder.next_frame().is_some() {}
+        store.set_enabled(true);
+        assert_eq!(
+            store.get_subtitle_at(Duration::from_secs(1)).as_deref(),
+            Some("First track")
+        );
+        store.cycle_track();
+        assert_eq!(
+            store.get_subtitle_at(Duration::from_secs(1)).as_deref(),
+            Some("Second track")
+        );
     }
 }
