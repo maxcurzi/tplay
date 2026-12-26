@@ -412,6 +412,8 @@ fn run_null_sink(state: Arc<OutputState>, sample_rate: u32, channels: usize) {
 fn try_open_cpal(state: Arc<OutputState>) -> Option<(cpal::Stream, u32, usize)> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let _alsa_guard = AlsaErrorGuard::silence();
+    #[cfg(windows)]
+    keep_com_loaded();
 
     let host = cpal::default_host();
     let device = host.default_output_device()?;
@@ -509,6 +511,24 @@ where
             None,
         )
         .ok()
+}
+
+/// Keeps COM loaded for as long as the program runs. cpal holds on to a COM object from
+/// the first thread that uses it, and COM goes away together with the last thread that
+/// uses it: the next sound to be opened, on another thread, would crash.
+#[cfg(windows)]
+fn keep_com_loaded() {
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoIncrementMTAUsage(cookie: *mut *mut std::ffi::c_void) -> i32;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let mut cookie = std::ptr::null_mut();
+        // SAFETY: `cookie` is a valid place for the handle, which is never given back.
+        // If this fails, everything is as it was.
+        let _ = unsafe { CoIncrementMTAUsage(&mut cookie) };
+    });
 }
 
 /// Suppresses ALSA's thread-local error messages on x86_64 Linux (where
@@ -641,6 +661,14 @@ mod tests {
         state.fill_output(&mut tiny, 2);
         assert_eq!(tiny, [0.0]);
         assert_eq!(state.buffered_frames(), 1);
+    }
+
+    #[test]
+    fn test_opens_again_after_the_first_thread_has_ended() {
+        for _ in 0..3 {
+            let opened = thread::spawn(|| AudioSink::new(0.0).channels());
+            assert!(opened.join().unwrap() > 0);
+        }
     }
 
     #[test]

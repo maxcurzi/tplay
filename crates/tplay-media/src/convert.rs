@@ -5,10 +5,12 @@ use fast_image_resize::images::Image;
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use image::{DynamicImage, RgbImage};
 use yuv::{
-    YuvGrayImage, YuvPackedImage, YuvPlanarImage, YuvRange, YuvStandardMatrix, i010_to_rgb,
-    i012_to_rgb, i210_to_rgb, i212_to_rgb, i410_to_rgba, i412_to_rgb, yuv400_to_rgb, yuv420_to_rgb,
-    yuv422_to_rgb, yuv444_to_rgb, yuyv422_to_rgb,
+    YuvGrayImage, YuvPlanarImage, YuvRange, YuvStandardMatrix, i010_to_rgb, i012_to_rgb,
+    i210_to_rgb, i212_to_rgb, i410_to_rgba, i412_to_rgb, yuv400_to_rgb, yuv420_to_rgb,
+    yuv422_to_rgb, yuv444_to_rgb,
 };
+#[cfg(target_os = "linux")]
+use yuv::{YuvPackedImage, yuyv422_to_rgb};
 
 /// Chroma subsampling layout for planar YUV frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
