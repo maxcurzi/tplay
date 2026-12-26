@@ -500,6 +500,16 @@ def errors():
 
 
 @check
+def video_that_only_ffmpeg_decodes():
+    run = Run(["-x", "-m", "3", TEN_BIT], seconds=12, from_start=True)
+    if run.exit == 0:  # built with FFmpeg
+        full(run.screen(2.5), "10-bit video")
+    else:
+        assert run.exit == 1, f"exit code {run.exit}"
+        assert "can't decode this H.264 video" in re.sub(r"\s+", " ", run.text()), f"said {run.text()[-200:]!r}"
+
+
+@check
 def quits_while_opening_youtube():
     if WINDOWS:
         raise Skipped("needs a program to stand in for yt-dlp")
@@ -541,6 +551,7 @@ def make_clips():
     maps = ["-map", "0", "-map", "1", "-map", "2", "-map", "3"]
     ffmpeg(*picture, *sound, *tracks, *maps, "-t", 30, *h264, "-c:a", "aac", "-c:s", "srt", CLIP)
     ffmpeg(*picture, "-t", 3, *h264, SHORT)
+    ffmpeg(*picture, "-t", 3, *h264[:-1], "yuv420p10le", TEN_BIT)
     ffmpeg(*picture, "-frames:v", 1, PICTURE)
     ffmpeg(*picture, "-t", 1, "-vf", "fps=10,scale=160:-1", GIF)
     ffmpeg("-f", "lavfi", "-i", "aevalsrc=0.5*sin(2*PI*t*(200+300*t)):s=44100:d=6", "-c:a", "flac", MUSIC)
@@ -590,6 +601,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         FOLDER = pathlib.Path(folder)
         CLIP, SHORT = FOLDER / "clip.mkv", FOLDER / "short.mp4"
+        TEN_BIT = FOLDER / "ten-bit.mp4"
         PICTURE, GIF, NOT_A_VIDEO = FOLDER / "picture.png", FOLDER / "moving.gif", FOLDER / "text.mp4"
         MUSIC, COVER, FADE = FOLDER / "music.flac", FOLDER / "cover.flac", FOLDER / "fade.mkv"
         make_clips()

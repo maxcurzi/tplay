@@ -13,6 +13,12 @@ use std::time::{Duration, Instant};
 
 const STREAM_SEEK_BUDGET: Duration = Duration::from_millis(1500);
 const STREAM_SEEK_TRIAL: Duration = Duration::from_millis(400);
+/// How many packets may fail before the first picture: a stream can start between
+/// two keyframes, which are up to about ten seconds apart.
+const MAX_FAILED_AT_START: usize = 300;
+
+/// A compressed picture and when to show it, in seconds.
+type VideoPacket = (Vec<u8>, Option<f64>);
 
 /// Pure-Rust video decoder supporting MKV/WebM and MP4/fMP4 containers.
 pub struct PureVideoDecoder {
@@ -38,6 +44,10 @@ pub struct PureVideoDecoder {
 
 impl PureVideoDecoder {
     /// Wraps an already-probed demuxer and builds the matching pure-Rust decoder.
+    ///
+    /// Decodes the first picture, which waits in line for
+    /// [`next_frame`](Self::next_frame): fails if there are only errors instead of
+    /// one, so that the caller can say so or try another decoder.
     pub fn new(
         demuxer: Box<dyn VideoDemuxer>,
         is_streaming: bool,
@@ -46,7 +56,7 @@ impl PureVideoDecoder {
         let info = demuxer.video_info().clone();
         let codec = video_codec::create_decoder(&info)?;
 
-        Ok(Self {
+        let mut decoder = Self {
             demuxer,
             codec,
             converter: FrameConverter::default(),
@@ -65,7 +75,27 @@ impl PureVideoDecoder {
             is_streaming,
             pts_offset_secs: info.start_offset_secs,
             start_offset: info.start_offset_secs,
-        })
+        };
+        decoder.decode_first_picture()?;
+        Ok(decoder)
+    }
+
+    fn decode_first_picture(&mut self) -> Result<(), MediaError> {
+        let mut first_error = None;
+        let mut failed = 0;
+        while self.ready.is_empty() && !self.draining {
+            if let Err(error) = self.decode_more() {
+                first_error.get_or_insert(error);
+                failed += 1;
+                if failed >= MAX_FAILED_AT_START {
+                    break;
+                }
+            }
+        }
+        match first_error {
+            Some(error) if self.ready.is_empty() => Err(error),
+            _ => Ok(()),
+        }
     }
 
     pub fn fps(&self) -> f64 {
@@ -117,29 +147,29 @@ impl PureVideoDecoder {
             self.eof = true;
             return None;
         }
-        loop {
-            match self.next_video_packet() {
-                Some((data, pts_secs)) => {
-                    let mut out = Vec::new();
-                    self.codec.decode_packet(&data, pts_secs, &mut out);
-                    if !out.is_empty() {
-                        self.ready.extend(out);
-                        return self.pop_ready();
-                    }
-                }
-                None => {
-                    self.draining = true;
-                    let mut out = Vec::new();
-                    self.codec.flush(&mut out);
-                    self.ready.extend(out);
-                    let pic = self.pop_ready();
-                    if pic.is_none() {
-                        self.eof = true;
-                    }
-                    return pic;
-                }
-            }
+        while self.ready.is_empty() && !self.draining {
+            // A damaged packet costs its picture, not the rest of the video.
+            let _ = self.decode_more();
         }
+        let pic = self.pop_ready();
+        self.eof = pic.is_none();
+        pic
+    }
+
+    /// Decodes the next packet, or at the end what the decoder still holds, into
+    /// `ready`. Sets `draining` at the end.
+    fn decode_more(&mut self) -> Result<(), MediaError> {
+        let mut out = Vec::new();
+        let result = match self.next_video_packet() {
+            Ok(Some((data, pts_secs))) => self.codec.decode_packet(&data, pts_secs, &mut out),
+            end => {
+                self.draining = true;
+                let flushed = self.codec.flush(&mut out);
+                end.and(flushed)
+            }
+        };
+        self.ready.extend(out);
+        result
     }
 
     fn pop_ready(&mut self) -> Option<DecodedPicture> {
@@ -159,11 +189,10 @@ impl PureVideoDecoder {
         Some(pic)
     }
 
-    fn next_video_packet(&mut self) -> Option<(Vec<u8>, Option<f64>)> {
-        loop {
-            let pkt = self.demuxer.next_packet().ok()??;
+    fn next_video_packet(&mut self) -> Result<Option<VideoPacket>, MediaError> {
+        while let Some(pkt) = self.demuxer.next_packet()? {
             match pkt.stream {
-                PacketStream::Video => return Some((pkt.data, pkt.pts_secs)),
+                PacketStream::Video => return Ok(Some((pkt.data, pkt.pts_secs))),
                 PacketStream::Subtitle {
                     store_track_idx,
                     format,
@@ -182,6 +211,7 @@ impl PureVideoDecoder {
                 }
             }
         }
+        Ok(None)
     }
 
     pub fn skip_frames(&mut self, n: usize) {
@@ -259,22 +289,10 @@ impl PureVideoDecoder {
                     self.eof = true;
                     return;
                 }
-                match self.next_video_packet() {
-                    Some((data, pts_secs)) => {
-                        let mut out = Vec::new();
-                        self.codec.decode_packet(&data, pts_secs, &mut out);
-                        self.ready.extend(out);
-                    }
-                    None => {
-                        self.draining = true;
-                        let mut out = Vec::new();
-                        self.codec.flush(&mut out);
-                        self.ready.extend(out);
-                        if self.ready.is_empty() {
-                            self.eof = true;
-                            return;
-                        }
-                    }
+                let _ = self.decode_more();
+                if self.draining && self.ready.is_empty() {
+                    self.eof = true;
+                    return;
                 }
             }
 

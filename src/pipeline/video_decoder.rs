@@ -16,8 +16,8 @@ use std::time::Duration;
 use tplay_media::V4l2Capture;
 pub(crate) use tplay_media::is_stream_url;
 use tplay_media::{
-    ContainerKind, MediaInput, MkvDemuxer, Mp4Demuxer, PureVideoDecoder, SubtitleFormat,
-    SubtitleSink, SubtitleTrackInfo, VideoDemuxer, sniff_container,
+    ContainerKind, MediaError, MediaInput, MkvDemuxer, Mp4Demuxer, PureVideoDecoder,
+    SubtitleFormat, SubtitleSink, SubtitleTrackInfo, VideoDemuxer, sniff_container,
 };
 
 /// Why a video or audio source could not be opened.
@@ -137,6 +137,22 @@ pub(crate) fn push_subtitle_packet(
     );
 }
 
+/// Builds the pure-Rust decoder for the video in `demuxer`, and the store its
+/// subtitles go to.
+pub(crate) fn open_pure_decoder(
+    demuxer: impl VideoDemuxer + 'static,
+    is_streaming: bool,
+) -> Result<(PureVideoDecoder, Option<Arc<SubtitleStore>>), MyError> {
+    let (store, sink) = make_subtitle_store_and_sink(demuxer.subtitle_tracks());
+    match PureVideoDecoder::new(Box::new(demuxer), is_streaming, sink) {
+        Ok(decoder) => Ok((decoder, store)),
+        Err(e @ MediaError::Decode(_)) => Err(MyError::Application(format!(
+            "{ERROR_OPENING_VIDEO}: {e} (tplay built with --features ffmpeg may play it)"
+        ))),
+        Err(e) => Err(MyError::from(e)),
+    }
+}
+
 /// Probes a [`MediaInput`] as a video container (`MkvDemuxer` or `Mp4Demuxer`).
 pub(crate) fn try_open_pure_video(
     mut input: MediaInput,
@@ -163,10 +179,7 @@ pub(crate) fn try_open_pure_video(
                     "no supported video stream".to_string(),
                 ))
             })?;
-            let (store, sink) = make_subtitle_store_and_sink(demuxer.subtitle_tracks());
-            let decoder = PureVideoDecoder::new(Box::new(demuxer), is_streaming, sink)
-                .map_err(|e| OpenError::Other(MyError::from(e)))?;
-            Ok((decoder, store))
+            open_pure_decoder(demuxer, is_streaming).map_err(OpenError::Other)
         }
         ContainerKind::Mp4 => {
             let probe = Mp4Demuxer::probe(input).map_err(|e| OpenError::Other(MyError::from(e)))?;
@@ -175,10 +188,7 @@ pub(crate) fn try_open_pure_video(
                     "no supported video stream".to_string(),
                 ))
             })?;
-            let (store, sink) = make_subtitle_store_and_sink(demuxer.subtitle_tracks());
-            let decoder = PureVideoDecoder::new(Box::new(demuxer), is_streaming, sink)
-                .map_err(|e| OpenError::Other(MyError::from(e)))?;
-            Ok((decoder, store))
+            open_pure_decoder(demuxer, is_streaming).map_err(OpenError::Other)
         }
         ContainerKind::Unknown => Err(OpenError::Other(MyError::Application(
             "unsupported container format (build with --features ffmpeg for more formats)"
@@ -634,6 +644,37 @@ pub(crate) mod tests {
         assert!(count >= 25, "expected ~30 frames from fMP4, got {count}");
         assert!(decoder.seek_to_seconds_abs(1.0));
         assert!(decoder.next_frame().is_some());
+    }
+
+    /// The pure-Rust H.264 decoder can't do these: they must not open as a video
+    /// without a picture.
+    #[test]
+    fn test_unsupported_video_is_refused_or_left_to_ffmpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        for format in ["yuv420p10le", "yuv422p", "yuv444p"] {
+            for extension in ["mp4", "mkv"] {
+                let clip = dir.path().join(format!("{format}.{extension}"));
+                let status = Command::new("ffmpeg")
+                    .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
+                    .args(["testsrc2=s=64x64:r=10:d=1", "-c:v", "libx264"])
+                    .args(["-pix_fmt", format, clip.to_str().unwrap()])
+                    .status()
+                    .expect("ffmpeg failed to run");
+                assert!(status.success(), "ffmpeg failed to create {clip:?}");
+
+                let opened = VideoDecoder::try_open(clip.to_str().unwrap(), &Cancel::default());
+                #[cfg(feature = "ffmpeg")]
+                assert!(opened.unwrap().next_frame().is_some(), "{clip:?}");
+                #[cfg(not(feature = "ffmpeg"))]
+                match opened.map(|_| ()) {
+                    Err(OpenError::Other(error)) => {
+                        let error = error.to_string();
+                        assert!(error.contains("can't decode this H.264 video"), "{error}");
+                    }
+                    other => panic!("{clip:?}: {other:?}"),
+                }
+            }
+        }
     }
 
     #[test]

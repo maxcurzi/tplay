@@ -12,9 +12,7 @@ use crate::{
     pipeline::{
         music::{self, Music},
         piped::Piped,
-        video_decoder::{
-            self, OpenError, TplaySubtitleSink, VideoDecoder, make_subtitle_store_and_sink,
-        },
+        video_decoder::{self, OpenError, TplaySubtitleSink, VideoDecoder, open_pure_decoder},
     },
     subtitle::SubtitleStore,
 };
@@ -31,8 +29,8 @@ use std::{
 };
 use tempfile::{TempDir, TempPath, tempdir};
 use tplay_media::{
-    AudioTap, ContainerKind, MediaInput, MkvDemuxer, Mp4Demuxer, PureAudioSubtitles,
-    PureVideoDecoder, StopFn, VideoDemuxer, is_http_url, probe_audio, sniff_container,
+    AudioTap, ContainerKind, MediaInput, MkvDemuxer, Mp4Demuxer, PureAudioSubtitles, StopFn,
+    is_http_url, probe_audio, sniff_container,
 };
 use url::Url;
 
@@ -603,9 +601,8 @@ fn open_pure_playable(path: &str, cancel: &Cancel) -> Result<MediaData, OpenErro
         ContainerKind::Mkv => {
             let probe = MkvDemuxer::probe(input).map_err(|e| OpenError::Other(MyError::from(e)))?;
             if let Some(demuxer) = probe.demuxer {
-                let (subtitles, sink) = make_subtitle_store_and_sink(demuxer.subtitle_tracks());
-                let decoder = PureVideoDecoder::new(Box::new(demuxer), is_streaming, sink)
-                    .map_err(|e| OpenError::Other(MyError::from(e)))?;
+                let (decoder, subtitles) =
+                    open_pure_decoder(demuxer, is_streaming).map_err(OpenError::Other)?;
                 let frame_iter =
                     FrameIterator::Video(VideoDecoder::from_pure(decoder, subtitles.clone()));
                 let fps = frame_iter.source_fps();
@@ -631,9 +628,8 @@ fn open_pure_playable(path: &str, cancel: &Cancel) -> Result<MediaData, OpenErro
         ContainerKind::Mp4 => {
             let probe = Mp4Demuxer::probe(input).map_err(|e| OpenError::Other(MyError::from(e)))?;
             if let Some(demuxer) = probe.demuxer {
-                let (subtitles, sink) = make_subtitle_store_and_sink(demuxer.subtitle_tracks());
-                let decoder = PureVideoDecoder::new(Box::new(demuxer), is_streaming, sink)
-                    .map_err(|e| OpenError::Other(MyError::from(e)))?;
+                let (decoder, subtitles) =
+                    open_pure_decoder(demuxer, is_streaming).map_err(OpenError::Other)?;
                 let frame_iter =
                     FrameIterator::Video(VideoDecoder::from_pure(decoder, subtitles.clone()));
                 let fps = frame_iter.source_fps();
@@ -673,8 +669,7 @@ fn open_pure_piped(piped: &Piped, start: &[u8], cancel: &Cancel) -> Result<Media
             let input = MediaInput::from_pipe(Box::new(piped.reader(cancel)?), Arc::clone(&stop));
             let probe = MkvDemuxer::probe(input)?;
             if let Some(demuxer) = probe.demuxer {
-                let (subtitles, sink) = make_subtitle_store_and_sink(demuxer.subtitle_tracks());
-                let decoder = PureVideoDecoder::new(Box::new(demuxer), false, sink)?;
+                let (decoder, subtitles) = open_pure_decoder(demuxer, false)?;
                 let frame_iter =
                     FrameIterator::Video(VideoDecoder::from_pure(decoder, subtitles.clone()));
                 let fps = frame_iter.source_fps();
@@ -706,8 +701,7 @@ fn open_pure_piped(piped: &Piped, start: &[u8], cancel: &Cancel) -> Result<Media
             let input = MediaInput::from_pipe(Box::new(piped.reader(cancel)?), Arc::clone(&stop));
             let probe = Mp4Demuxer::probe(input)?;
             if let Some(demuxer) = probe.demuxer {
-                let (subtitles, sink) = make_subtitle_store_and_sink(demuxer.subtitle_tracks());
-                let decoder = PureVideoDecoder::new(Box::new(demuxer), false, sink)?;
+                let (decoder, subtitles) = open_pure_decoder(demuxer, false)?;
                 let frame_iter =
                     FrameIterator::Video(VideoDecoder::from_pure(decoder, subtitles.clone()));
                 let fps = frame_iter.source_fps();

@@ -6,14 +6,15 @@ use crate::container::{VideoCodec, VideoTrackInfo};
 use crate::convert::{ChromaLayout, DecodedPicture, PlaneSamples, RawVideoFrame};
 use crate::{ERROR_OPENING_VIDEO, MediaError};
 use rust_h265::{
-    Decoder as HevcInner, PixelData as HevcPixelData, parse_annex_b, parse_hvcc, parse_nal,
+    DecodeError as HevcError, Decoder as HevcInner, PixelData as HevcPixelData, parse_annex_b,
+    parse_hvcc, parse_nal,
 };
 use rusty_av1d::rust_api::{
     Decoder as Av1Inner, Picture as Av1Picture, PixelLayout as Av1PixelLayout,
     PlanarImageComponent, Settings as Av1Settings, pixel as av1_pixel,
 };
 use rusty_h264_common::YuvFrame;
-use rusty_h264_decoder::Decoder as H264Inner;
+use rusty_h264_decoder::{DecodeError as H264Error, Decoder as H264Inner};
 use rusty_vp9::{DecodedFrame as Vp9Frame, Error as Vp9Error, Vp9Decoder};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -22,23 +23,38 @@ use yuv::{YuvRange, YuvStandardMatrix};
 /// Trait implemented by each pure-Rust compressed video decoder.
 pub trait VideoCodecDecoder: Send {
     /// Submits one compressed packet and appends any newly available display-order frames.
-    fn decode_packet(&mut self, data: &[u8], pts_secs: Option<f64>, out: &mut Vec<DecodedPicture>);
-    /// Drains all buffered frames at end-of-stream.
-    fn flush(&mut self, out: &mut Vec<DecodedPicture>);
+    ///
+    /// An error is about this packet (or an earlier one, for decoders that work
+    /// on several at once): decoding can go on with the next one, and frames
+    /// appended to `out` are good.
+    fn decode_packet(
+        &mut self,
+        data: &[u8],
+        pts_secs: Option<f64>,
+        out: &mut Vec<DecodedPicture>,
+    ) -> Result<(), MediaError>;
+    /// Drains all buffered frames at end-of-stream. Frames appended to `out` are
+    /// good even when it fails.
+    fn flush(&mut self, out: &mut Vec<DecodedPicture>) -> Result<(), MediaError>;
     /// Clears internal decoder state for seeking or replay.
     fn reset(&mut self);
 }
 
-/// Builds a pure-Rust decoder for `info`.
+/// Builds a pure-Rust decoder for `info`. Fails if the container already says that
+/// the video uses something the decoder can't handle.
 pub fn create_decoder(info: &VideoTrackInfo) -> Result<Box<dyn VideoCodecDecoder>, MediaError> {
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4));
     match info.codec {
-        VideoCodec::H264 => Ok(Box::new(H264Decoder::new(&info.extra_data))),
-        VideoCodec::Hevc => Ok(Box::new(HevcDecoder::new(&info.extra_data, threads))),
+        VideoCodec::H264 => Ok(Box::new(H264Decoder::new(&info.extra_data)?)),
+        VideoCodec::Hevc => Ok(Box::new(HevcDecoder::new(&info.extra_data, threads)?)),
         VideoCodec::Vp9 => Ok(Box::new(Vp9CodecDecoder::new())),
         VideoCodec::Av1 => Ok(Box::new(Av1Decoder::new(threads as u32)?)),
         VideoCodec::Mjpeg => Ok(Box::new(MjpegDecoder)),
     }
+}
+
+fn decode_error(codec: &str, error: impl std::fmt::Display) -> MediaError {
+    MediaError::Decode(format!("can't decode this {codec} video: {error}"))
 }
 
 // --------------------------------------------------------------------------- H.264
@@ -55,12 +71,17 @@ struct H264Decoder {
 }
 
 impl H264Decoder {
-    fn new(avcc_extra: &[u8]) -> Self {
+    fn new(avcc_extra: &[u8]) -> Result<Self, MediaError> {
         let is_avcc = avcc_extra.len() >= 7 && avcc_extra[0] == 1;
         let (nal_length_size, param_sets_annex_b, profile_idc) = parse_avcc_extra(avcc_extra);
         // Constrained Baseline (66) has no B-frames, so emit immediately.
         let reorder_depth = if profile_idc == Some(66) { 0 } else { 4 };
-        Self {
+        // The parameter sets name the bit depth and chroma format, among others.
+        if let Err(error @ H264Error::Unsupported(_)) = H264Inner::new().decode(&param_sets_annex_b)
+        {
+            return Err(decode_error("H.264", error));
+        }
+        Ok(Self {
             inner: H264Inner::new(),
             nal_length_size,
             is_avcc,
@@ -69,7 +90,7 @@ impl H264Decoder {
             reorder_depth,
             reorder_buf: Vec::new(),
             au_buf: Vec::new(),
-        }
+        })
     }
 
     fn flush_reorder(&mut self, out: &mut Vec<DecodedPicture>) {
@@ -100,7 +121,12 @@ impl H264Decoder {
 }
 
 impl VideoCodecDecoder for H264Decoder {
-    fn decode_packet(&mut self, data: &[u8], pts_secs: Option<f64>, out: &mut Vec<DecodedPicture>) {
+    fn decode_packet(
+        &mut self,
+        data: &[u8],
+        pts_secs: Option<f64>,
+        out: &mut Vec<DecodedPicture>,
+    ) -> Result<(), MediaError> {
         self.au_buf.clear();
         if !self.sent_param_sets && !self.param_sets_annex_b.is_empty() {
             self.au_buf.extend_from_slice(&self.param_sets_annex_b);
@@ -112,20 +138,26 @@ impl VideoCodecDecoder for H264Decoder {
             self.flush_reorder(out);
         }
         if self.au_buf.is_empty() {
-            return;
+            return Ok(());
         }
-        if let Ok(Some(frame)) = self.inner.decode(&self.au_buf) {
+        let frame = self
+            .inner
+            .decode(&self.au_buf)
+            .map_err(|e| decode_error("H.264", e))?;
+        if let Some(frame) = frame {
             let poc = self.inner.last_poc();
             self.push_decoded(poc, pts_secs, frame, out);
         }
+        Ok(())
     }
 
-    fn flush(&mut self, out: &mut Vec<DecodedPicture>) {
+    fn flush(&mut self, out: &mut Vec<DecodedPicture>) -> Result<(), MediaError> {
         while let Some(frame) = self.inner.flush() {
             let poc = self.inner.last_poc();
             self.push_decoded(poc, None, frame, out);
         }
         self.flush_reorder(out);
+        Ok(())
     }
 
     fn reset(&mut self) {
@@ -300,10 +332,17 @@ struct HevcDecoder {
 }
 
 impl HevcDecoder {
-    fn new(hvcc_extra: &[u8], threads: usize) -> Self {
+    fn new(hvcc_extra: &[u8], threads: usize) -> Result<Self, MediaError> {
         let is_hvcc = hvcc_extra.len() >= 23;
         let (length_size, param_sets) = parse_hvcc_extra(hvcc_extra);
-        Self {
+        // The parameter sets name the bit depth and chroma format, among others.
+        let mut trial = HevcInner::new();
+        for nal in param_sets.iter().filter_map(|bytes| parse_nal(bytes)) {
+            if let Err(error @ HevcError::Unsupported(_)) = trial.decode_nal(&nal) {
+                return Err(decode_error("H.265", error));
+            }
+        }
+        Ok(Self {
             inner: HevcInner::new().with_display_order().with_threads(threads),
             threads,
             length_size,
@@ -312,7 +351,7 @@ impl HevcDecoder {
             sent_param_sets: false,
             pending_pts: BinaryHeap::new(),
             last_pts: None,
-        }
+        })
     }
 
     fn feed_param_sets(&mut self) {
@@ -337,7 +376,12 @@ impl HevcDecoder {
 }
 
 impl VideoCodecDecoder for HevcDecoder {
-    fn decode_packet(&mut self, data: &[u8], pts_secs: Option<f64>, out: &mut Vec<DecodedPicture>) {
+    fn decode_packet(
+        &mut self,
+        data: &[u8],
+        pts_secs: Option<f64>,
+        out: &mut Vec<DecodedPicture>,
+    ) -> Result<(), MediaError> {
         self.feed_param_sets();
         if let Some(pts) = pts_secs {
             self.pending_pts.push(MinPts(pts));
@@ -348,18 +392,27 @@ impl VideoCodecDecoder for HevcDecoder {
             } else {
                 parse_hvcc(data, self.length_size)
             };
+        let mut result = Ok(());
         for nal in &nals {
-            let _ = self.inner.decode_nal(nal);
+            if let Err(error) = self.inner.decode_nal(nal) {
+                result = result.and(Err(decode_error("H.265", error)));
+            }
             self.drain_outputs(out);
         }
+        result
     }
 
-    fn flush(&mut self, out: &mut Vec<DecodedPicture>) {
+    fn flush(&mut self, out: &mut Vec<DecodedPicture>) -> Result<(), MediaError> {
         self.drain_outputs(out);
         while let Some(frame) = self.inner.flush() {
             let pts = self.pending_pts.pop().map(|p| p.0).or(self.last_pts);
             self.last_pts = pts;
             out.push(hevc_frame_to_pic(frame, pts));
+        }
+        // From pictures that were decoded on their own threads.
+        match self.inner.next_error() {
+            Some(error) => Err(decode_error("H.265", error)),
+            None => Ok(()),
         }
     }
 
@@ -471,30 +524,34 @@ impl Vp9CodecDecoder {
         }
     }
 
-    fn drain(&mut self, out: &mut Vec<DecodedPicture>, stop_on_eof: bool) {
+    fn drain(&mut self, out: &mut Vec<DecodedPicture>) -> Result<(), MediaError> {
         loop {
             match self.inner.next_frame() {
                 Ok(frame) => out.push(vp9_frame_to_pic(frame)),
-                Err(Vp9Error::Again) => break,
-                Err(Vp9Error::Eof) if stop_on_eof => break,
-                Err(_) => break,
+                Err(Vp9Error::Again | Vp9Error::Eof) => return Ok(()),
+                Err(error) => return Err(decode_error("VP9", error)),
             }
         }
     }
 }
 
 impl VideoCodecDecoder for Vp9CodecDecoder {
-    fn decode_packet(&mut self, data: &[u8], pts_secs: Option<f64>, out: &mut Vec<DecodedPicture>) {
+    fn decode_packet(
+        &mut self,
+        data: &[u8],
+        pts_secs: Option<f64>,
+        out: &mut Vec<DecodedPicture>,
+    ) -> Result<(), MediaError> {
         let pts_us = pts_secs.map(|s| (s * 1_000_000.0).round() as i64);
-        if self.inner.push(data, pts_us).is_err() {
-            return;
-        }
-        self.drain(out, false);
+        self.inner
+            .push(data, pts_us)
+            .map_err(|e| decode_error("VP9", e))?;
+        self.drain(out)
     }
 
-    fn flush(&mut self, out: &mut Vec<DecodedPicture>) {
+    fn flush(&mut self, out: &mut Vec<DecodedPicture>) -> Result<(), MediaError> {
         self.inner.flush();
-        self.drain(out, true);
+        self.drain(out)
     }
 
     fn reset(&mut self) {
@@ -578,17 +635,24 @@ impl Av1Decoder {
         Ok(Self { inner, threads })
     }
 
-    fn drain_pictures(&mut self, out: &mut Vec<DecodedPicture>) {
-        while let Ok(pic) = self.inner.get_picture() {
-            if let Some(decoded) = av1_picture_to_pic(&pic) {
-                out.push(decoded);
+    fn drain_pictures(&mut self, out: &mut Vec<DecodedPicture>) -> Result<(), MediaError> {
+        loop {
+            match self.inner.get_picture() {
+                Ok(pic) => out.extend(av1_picture_to_pic(&pic)),
+                Err(err) if is_try_again(&err) => return Ok(()),
+                Err(err) => return Err(decode_error("AV1", err)),
             }
         }
     }
 }
 
 impl VideoCodecDecoder for Av1Decoder {
-    fn decode_packet(&mut self, data: &[u8], pts_secs: Option<f64>, out: &mut Vec<DecodedPicture>) {
+    fn decode_packet(
+        &mut self,
+        data: &[u8],
+        pts_secs: Option<f64>,
+        out: &mut Vec<DecodedPicture>,
+    ) -> Result<(), MediaError> {
         // Ensure no prior pending data remains before calling send_data (which asserts None).
         if let Err(err) = self.inner.send_pending_data() {
             if is_try_again(&err) {
@@ -603,35 +667,30 @@ impl VideoCodecDecoder for Av1Decoder {
             Ok(()) => self.drain_pictures(out),
             Err(err) if is_try_again(&err) => {
                 // Drain output queue and retry pending input until accepted or error.
-                let mut still_pending = true;
                 for _ in 0..64 {
-                    self.drain_pictures(out);
+                    let drained = self.drain_pictures(out);
                     match self.inner.send_pending_data() {
-                        Ok(()) => {
-                            still_pending = false;
-                            break;
-                        }
-                        Err(e) if is_try_again(&e) => continue,
-                        Err(_) => {
-                            still_pending = false;
-                            break;
+                        Ok(()) => return drained.and(self.drain_pictures(out)),
+                        Err(e) if is_try_again(&e) => {}
+                        Err(e) => {
+                            let _ = self.drain_pictures(out);
+                            return Err(decode_error("AV1", e));
                         }
                     }
                 }
-                self.drain_pictures(out);
-                if still_pending {
-                    self.reset();
-                }
+                let drained = self.drain_pictures(out);
+                self.reset();
+                drained
             }
-            Err(_) => {}
+            Err(err) => Err(decode_error("AV1", err)),
         }
     }
 
-    fn flush(&mut self, out: &mut Vec<DecodedPicture>) {
+    fn flush(&mut self, out: &mut Vec<DecodedPicture>) -> Result<(), MediaError> {
         // NOTE: Do NOT call `self.inner.flush()` here — that discards buffered frames.
         // Drain pending input (if any) and pull remaining pictures instead.
         let _ = self.inner.send_pending_data();
-        self.drain_pictures(out);
+        self.drain_pictures(out)
     }
 
     fn reset(&mut self) {
@@ -769,16 +828,23 @@ fn copy_plane_u16_le(src: &[u8], byte_stride: usize, width: usize, height: usize
 struct MjpegDecoder;
 
 impl VideoCodecDecoder for MjpegDecoder {
-    fn decode_packet(&mut self, data: &[u8], pts_secs: Option<f64>, out: &mut Vec<DecodedPicture>) {
-        if let Ok(img) = image::load_from_memory(data) {
-            out.push(DecodedPicture::Rgb {
-                image: img.into_rgb8(),
-                pts_secs,
-            });
-        }
+    fn decode_packet(
+        &mut self,
+        data: &[u8],
+        pts_secs: Option<f64>,
+        out: &mut Vec<DecodedPicture>,
+    ) -> Result<(), MediaError> {
+        let img = image::load_from_memory(data).map_err(|e| decode_error("MJPEG", e))?;
+        out.push(DecodedPicture::Rgb {
+            image: img.into_rgb8(),
+            pts_secs,
+        });
+        Ok(())
     }
 
-    fn flush(&mut self, _out: &mut Vec<DecodedPicture>) {}
+    fn flush(&mut self, _out: &mut Vec<DecodedPicture>) -> Result<(), MediaError> {
+        Ok(())
+    }
 
     fn reset(&mut self) {}
 }
