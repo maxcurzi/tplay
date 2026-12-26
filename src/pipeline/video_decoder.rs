@@ -632,17 +632,18 @@ impl VideoDecoder {
 
     /// Returns the total duration in seconds, or None if unknown.
     pub fn duration_secs(&self) -> Option<f64> {
-        // Try stream-level duration first (in time_base units)
+        // Of the whole file (in AV_TIME_BASE = microseconds): the sound can be
+        // longer than the picture.
+        let fmt_duration = self.input_ctx.duration();
+        if fmt_duration > 0 {
+            return Some(fmt_duration as f64 / 1_000_000.0);
+        }
+        // Fallback: stream-level duration (in time_base units)
         if self.stream_duration > 0 && self.time_base.numerator() > 0 {
             return Some(
                 self.stream_duration as f64 * self.time_base.numerator() as f64
                     / self.time_base.denominator() as f64,
             );
-        }
-        // Fallback: format-level duration (in AV_TIME_BASE = microseconds)
-        let fmt_duration = self.input_ctx.duration();
-        if fmt_duration > 0 {
-            return Some(fmt_duration as f64 / 1_000_000.0);
         }
         None
     }
@@ -865,6 +866,9 @@ impl VideoDecoder {
         let stream_ts = (abs_secs * self.time_base.denominator() as f64
             / self.time_base.numerator() as f64) as i64;
 
+        if !self.is_streaming && !self.subtitle_decoders.is_empty() {
+            self.read_subtitles_before(target_secs, abs_secs, stream_ts);
+        }
         // Seek to the nearest keyframe at or before the target.
         if !self.seek_input(abs_secs) {
             return false;
@@ -898,6 +902,25 @@ impl VideoDecoder {
             back *= 2.0;
         }
         true
+    }
+
+    /// Reads the subtitles of the last seconds before the target of a jump: one that
+    /// is still shown there can be stored before the keyframe that the picture
+    /// starts from.
+    fn read_subtitles_before(&mut self, target_secs: f64, abs_secs: f64, stream_ts: i64) {
+        const SECS_BEFORE: f64 = 10.0;
+        if self.seek_input(abs_secs - target_secs.min(SECS_BEFORE)) {
+            self.current_secs = target_secs;
+            while let Some(packet) = self.next_video_packet() {
+                if packet
+                    .dts()
+                    .or(packet.pts())
+                    .is_some_and(|ts| ts >= stream_ts)
+                {
+                    break;
+                }
+            }
+        }
     }
 
     /// Moves the input to `abs_secs`, in the time of the stream, and empties
@@ -1386,9 +1409,9 @@ pub(crate) mod tests {
         let status = Command::new("ffmpeg")
             .args(["-v", "error", "-y", "-f", "lavfi"])
             .args(["-i", "testsrc=s=160x120:r=10:d=12"])
+            .args(output)
             .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "50"])
             .args(["-sc_threshold", "0"])
-            .args(output)
             .arg(tmp.path())
             .status()
             .unwrap();
@@ -1405,6 +1428,25 @@ pub(crate) mod tests {
             let at = decoder.position_secs();
             assert!((at - target).abs() < 0.2, "{at} instead of {target}");
         }
+    }
+
+    #[test]
+    fn test_seek_into_a_subtitle_that_starts_before_the_keyframe() {
+        let mut srt = tempfile::Builder::new().suffix(".srt").tempfile().unwrap();
+        std::io::Write::write_all(&mut srt, b"1\n00:00:04,000 --> 00:00:07,000\nStill here\n")
+            .unwrap();
+        let path = srt.path().to_str().unwrap();
+        let clip = few_keyframes(
+            ".mkv",
+            &["-i", path, "-map", "0", "-map", "1", "-c:s", "srt"],
+        );
+        let mut decoder = VideoDecoder::open(clip.path().to_str().unwrap()).unwrap();
+        let store = decoder.subtitles().unwrap();
+        store.set_enabled(true);
+        assert!(decoder.seek_to_seconds_abs(6.0));
+        assert!((decoder.position_secs() - 6.0).abs() < 0.2);
+        let shown = store.get_subtitle_at(Duration::from_secs(6));
+        assert_eq!(shown.as_deref(), Some("Still here"));
     }
 
     #[test]

@@ -12,6 +12,10 @@ use std::time::Duration;
 
 /// Maximum cached cues per track so infinite live streams stay bounded.
 const MAX_ENTRIES_PER_TRACK: usize = 5_000;
+/// How long a cue may be, and how many are shown at once. No real ones come near, but a
+/// damaged or malicious file shouldn't fill the memory or hold up the picture.
+const MAX_CUE_CHARS: usize = 2_000;
+const MAX_SHOWN_AT_ONCE: usize = 50;
 
 struct Track {
     #[allow(dead_code)]
@@ -58,6 +62,9 @@ impl SubtitleStore {
     /// commands for it there.
     pub fn push_entry(&self, track_idx: usize, mut entry: SubtitleEntry) {
         entry.text.retain(|c| !c.is_control());
+        if let Some((end, _)) = entry.text.char_indices().nth(MAX_CUE_CHARS) {
+            entry.text.truncate(end);
+        }
         if entry.text.is_empty() || entry.end <= entry.start {
             return;
         }
@@ -129,6 +136,7 @@ impl SubtitleStore {
             .iter()
             .filter(|e| position >= e.start && position <= e.end)
             .map(|e| e.text.as_str())
+            .take(MAX_SHOWN_AT_ONCE)
             .collect();
         if active.is_empty() {
             None
@@ -162,6 +170,22 @@ mod tests {
         let shown = |second| store.get_subtitle_at(Duration::from_secs(second));
         assert_eq!(shown(1).as_deref(), Some("]52;c;aGk=Hi2J"));
         assert_eq!(shown(11), None);
+    }
+
+    #[test]
+    fn test_huge_cues_are_cut() {
+        let store = SubtitleStore::new(vec![None]);
+        store.set_enabled(true);
+        for i in 0..100 {
+            let entry = SubtitleEntry {
+                start: Duration::ZERO,
+                end: Duration::from_secs(5 + i),
+                text: "\u{e9}".repeat(100_000),
+            };
+            store.push_entry(0, entry);
+        }
+        let shown = store.get_subtitle_at(Duration::from_secs(1)).unwrap();
+        assert!(shown.chars().count() <= (MAX_CUE_CHARS + 1) * MAX_SHOWN_AT_ONCE);
     }
 
     #[test]

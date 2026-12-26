@@ -111,11 +111,13 @@ impl FfmpegAudioPlayer {
             .ok_or_else(|| MyError::Audio("no audio stream found".to_string()))?;
         let audio_stream_index = stream.index();
         let time_base = f64::from(stream.time_base());
+        // Of the whole file, as for the picture: jumps by percentage go to the
+        // same place in both.
         let stream_duration = stream.duration();
-        let duration_secs = if stream_duration > 0 && time_base > 0.0 {
-            Some(stream_duration as f64 * time_base)
-        } else if input.duration() > 0 {
+        let duration_secs = if input.duration() > 0 {
             Some(input.duration() as f64 / 1_000_000.0)
+        } else if stream_duration > 0 && time_base > 0.0 {
+            Some(stream_duration as f64 * time_base)
         } else {
             None
         };
@@ -438,9 +440,11 @@ impl DecodeWorker {
                 break;
             }
             if self.eof {
-                // Hold `tap.ended_at` until queued tail audio finishes playing so
-                // Music does not end or loop while audio is still in the buffer.
-                if !self.tap_finished && !self.is_seek_stale() && self.state.buffered_frames() == 0
+                // Hold `tap.ended_at` until the tail has been heard, so that Music
+                // does not end or loop before that.
+                if !self.tap_finished
+                    && !self.is_seek_stale()
+                    && self.state.heard_all(self.emitted_media_secs)
                 {
                     if let Some(tap) = &self.tap {
                         if let Ok(mut tap) = tap.lock() {

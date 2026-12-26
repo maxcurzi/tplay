@@ -61,6 +61,9 @@ pub struct Runner {
     sought_back: bool,
     /// The last picture has been shown.
     ended: bool,
+    /// Where the sound was, after that. (A jump concerns both. When this runner gets to
+    /// it, the clock may have been moved already.)
+    sound_at: Option<Duration>,
     /// Source media dimensions for aspect ratio preservation
     source_dimensions: Option<(u32, u32)>,
     /// Whether the source is a network stream (affects sync behavior)
@@ -170,6 +173,7 @@ impl Runner {
             playback_clock,
             sought_back: false,
             ended: false,
+            sound_at: None,
             source_dimensions,
             is_streaming,
             last_audio_resync: None,
@@ -703,6 +707,7 @@ impl Runner {
 
         // The sound can go on. There is nothing to look for further on.
         if self.ended && self.media.is_at_end() {
+            self.sound_at = Some(clock.get_position());
             thread::sleep(Duration::from_millis(5));
             return (true, 0);
         }
@@ -888,6 +893,7 @@ impl Runner {
     fn seek_media_absolute(&mut self, seconds: f64) {
         self.media.seek_to_seconds(seconds, self.runner_options.fps);
         self.sought_back = false;
+        self.sound_at = Some(duration_from_secs(seconds));
         self.show_seek_target_if_paused();
         if self.is_streaming {
             self.resync_audio_to_video(Duration::ZERO);
@@ -896,12 +902,26 @@ impl Runner {
 
     /// Seeks the media forward or backward by the specified number of seconds.
     fn seek_media(&mut self, seconds: f64) {
-        let at_end = self.media.is_at_end();
+        if let Some(sound_at) = self.sound_at.take().filter(|_| self.media.is_at_end()) {
+            // The sound has gone on without a picture, and the clock without either.
+            let from = (self.media.duration_secs())
+                .map_or(sound_at, |end| sound_at.min(duration_from_secs(end)));
+            let target = (from.as_secs_f64() + seconds).max(0.0);
+            self.media.seek_to_seconds(target, self.runner_options.fps);
+            self.sought_back = false;
+            self.show_seek_target_if_paused();
+            if self.media.is_at_end() {
+                self.sound_at = Some(duration_from_secs(target));
+                let _ = self.send_control(MediaControl::ResyncAudio(target));
+            } else {
+                self.resync_audio_to_video(Duration::ZERO);
+            }
+            return;
+        }
         self.media.seek_seconds(seconds, self.runner_options.fps);
         self.sought_back = false;
         self.show_seek_target_if_paused();
-        // At the end, the sound has gone on without a picture.
-        if self.is_streaming || at_end {
+        if self.is_streaming {
             self.resync_audio_to_video(Duration::ZERO);
         }
     }

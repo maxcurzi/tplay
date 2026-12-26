@@ -147,7 +147,6 @@ impl OutputState {
 
     /// Whether there is anything to give to the device now. (If not, a device that can
     /// wait plays the next sound sooner than one that is kept busy with silence.)
-    #[cfg(target_os = "linux")]
     pub(crate) fn has_sound(&self) -> bool {
         let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         !self.is_paused() && (!queue.segments.is_empty() || queue.after_end.is_some())
@@ -171,6 +170,19 @@ impl OutputState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .buffered_frames
+    }
+
+    /// Whether everything has been heard, the last of it ending at `end_secs`: the device
+    /// can still hold some when the queue is empty.
+    pub(crate) fn heard_all(&self, end_secs: f64) -> bool {
+        let goes_on = {
+            let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if !queue.segments.is_empty() {
+                return false;
+            }
+            queue.after_end.is_some()
+        };
+        !goes_on || self.media_pos_secs() >= end_secs
     }
 
     /// The media timestamp of what is heard now.
@@ -486,7 +498,7 @@ fn run_watchdog(state: Arc<OutputState>, stop_rx: Receiver<()>, sample_rate: u32
         let failed = state.stream_failed.load(Ordering::Acquire);
         let stalled = if failed {
             true
-        } else if seen != last_seen || state.is_paused() || state.buffered_frames() == 0 {
+        } else if seen != last_seen || !state.has_sound() {
             last_seen = seen;
             stalled_since = None;
             false
@@ -535,6 +547,23 @@ fn run_null_sink(state: Arc<OutputState>, sample_rate: u32, channels: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_the_end_is_heard_only_after_the_delay_of_the_device() {
+        let state = OutputState::new(0.0);
+        state.set_paused(false);
+        state.push_segment(vec![0.5; 100], 0.0, 0.001, 1.0, 1, 0);
+        state.go_on_after_end(1.0, 1000, 0);
+        assert!(!state.heard_all(0.1));
+        // The device takes all of it, and some of the silence after it.
+        for _ in 0..2 {
+            state.fill_delayed(&mut [0.0; 100], 1, 1000, Duration::from_millis(150));
+        }
+        assert!(state.has_sound(), "the clock has to go on, watched over");
+        assert!(!state.heard_all(0.1));
+        thread::sleep(Duration::from_millis(400));
+        assert!(state.heard_all(0.1));
+    }
 
     #[test]
     fn test_output_state_pause_volume_mute_and_seek() {
