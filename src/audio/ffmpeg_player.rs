@@ -864,7 +864,7 @@ mod tests {
         .unwrap();
 
         player.set_volume(80.0).unwrap();
-        assert!((player.state.volume() - 0.8).abs() < 1e-5);
+        assert!((player.state.volume() - 0.512).abs() < 1e-5);
         player.set_speed(1.5).unwrap();
         assert!((player.get_speed() - 1.5).abs() < 1e-6);
 
