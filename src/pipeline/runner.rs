@@ -9,7 +9,7 @@ use super::{
     image_pipeline::{BlockMode, ImagePipeline},
 };
 use crate::{
-    DEFAULT_TERMINAL_SIZE, StringInfo, TimedFrame,
+    DEFAULT_TERMINAL_SIZE, Frame, Picture, StringInfo, TimedFrame,
     common::{
         errors::MyError,
         sync::{PlaybackClock, PlaybackStatus},
@@ -67,6 +67,8 @@ pub struct Runner {
     last_audio_resync: Option<std::time::Instant>,
     /// Where playback is, for a host program (see `set_status`).
     status: Option<Arc<PlaybackStatus>>,
+    /// Cells a picture covers in pixel mode (columns, rows).
+    picture_cells: (u16, u16),
     /// Size of the area to draw into, in columns and rows.
     area: (u16, u16),
     /// Its size in characters (for padding output): fewer than its columns with
@@ -168,6 +170,7 @@ impl Runner {
             is_streaming,
             last_audio_resync: None,
             status: None,
+            picture_cells: (1, 1),
             area: (
                 DEFAULT_TERMINAL_SIZE.0 as u16,
                 DEFAULT_TERMINAL_SIZE.1 as u16,
@@ -208,16 +211,19 @@ impl Runner {
             paused_refresh &= self.state == State::Paused && self.last_frame.is_some();
             self.publish_status();
 
-            // While paused, redraw at once when asked to (a resize, a mode
-            // change, a seek): the clock that paces frames isn't moving.
-            let (should_process_frame, frames_to_skip) =
-                if frame_needs_refresh && self.state == State::Paused {
-                    (true, 0)
-                } else if self.playback_clock.is_some() {
-                    self.should_process_frame_synced()
-                } else {
-                    self.should_process_frame(&mut time_count)
-                };
+            // While paused, draw only when asked to (a resize, a mode change, a
+            // seek): the picture doesn't change, so sending it again each frame
+            // only costs (in pixel mode, a whole picture to the terminal each
+            // time). The pacing clock waits too, so resuming doesn't count the
+            // paused time as frames to skip.
+            let (should_process_frame, frames_to_skip) = if self.state == State::Paused {
+                time_count = std::time::Instant::now();
+                (frame_needs_refresh, 0)
+            } else if self.playback_clock.is_some() {
+                self.should_process_frame_synced()
+            } else {
+                self.should_process_frame(&mut time_count)
+            };
 
             // Paused, the picture can be a frame ahead of the audio for good, so
             // don't leave the redraw to the clock.
@@ -304,12 +310,27 @@ impl Runner {
     ///
     /// A Result containing a tuple of the ASCII string representation of the processed image and
     /// the RGB data of the processed image.
-    fn process_frame(&mut self, frame: &DynamicImage) -> Result<StringInfo, MyError> {
+    fn process_frame(&mut self, frame: &DynamicImage) -> Result<Frame, MyError> {
         let procimage = self.pipeline.resize(frame)?;
         let rgb_image = procimage.into_rgb8();
         let (width, height) = (rgb_image.width(), rgb_image.height());
         let rgb_info = rgb_image.into_raw();
 
+        if self.pipeline.block_mode == BlockMode::Pixels {
+            let (cols, rows) = self.picture_cells;
+            return Ok(Frame::Pixels(Picture {
+                width,
+                height,
+                rgb: rgb_info,
+                cols,
+                rows,
+            }));
+        }
+        Ok(Frame::Cells(self.cells_from_rgb(rgb_info, width, height)))
+    }
+
+    /// Turns a resized frame into character cells for the current mode.
+    fn cells_from_rgb(&mut self, rgb_info: Vec<u8>, width: u32, height: u32) -> StringInfo {
         match self.pipeline.block_mode {
             BlockMode::Half => {
                 let (ascii, rgb_data) = self
@@ -317,22 +338,22 @@ impl Runner {
                     .to_half_blocks_from_rgb(&rgb_info, width, height);
                 let (ascii, rgb_data) =
                     self.pad_to_terminal_halfblock(ascii, rgb_data, width, height / 2);
-                return Ok((ascii, rgb_data));
+                return (ascii, rgb_data);
             }
             BlockMode::Sextant => {
                 let (ascii, rgb_data) =
                     self.pipeline.to_sextants_from_rgb(&rgb_info, width, height);
                 let (ascii, rgb_data) =
                     self.pad_to_terminal_halfblock(ascii, rgb_data, width / 2, height / 3);
-                return Ok((ascii, rgb_data));
+                return (ascii, rgb_data);
             }
-            BlockMode::None => {}
+            BlockMode::None | BlockMode::Pixels => {}
         }
 
         let ascii = self.pipeline.to_ascii_from_rgb(&rgb_info, width, height);
 
         let (ascii, rgb_info) = self.pad_to_terminal(ascii, rgb_info);
-        Ok((ascii, rgb_info))
+        (ascii, rgb_info)
     }
 
     /// Pads each row of the ASCII output to the terminal width with spaces,
@@ -500,6 +521,22 @@ impl Runner {
         }
     }
 
+    /// The terminal's character size in pixels (8x16 if it doesn't say).
+    fn font_pixels() -> (u32, u32) {
+        if let Ok(ws) = terminal::window_size()
+            && ws.width > 0
+            && ws.height > 0
+            && ws.columns > 0
+            && ws.rows > 0
+        {
+            return (
+                (ws.width / ws.columns).max(1) as u32,
+                (ws.height / ws.rows).max(1) as u32,
+            );
+        }
+        (8, 16)
+    }
+
     /// Resizes the image pipeline's target resolution based on the provided width and height.
     ///
     /// # Arguments
@@ -526,11 +563,12 @@ impl Runner {
         self.area = (width, height);
         // The width modifier is for the custom char map; the built-in ones are
         // all one column wide.
-        let char_width = if self.char_map_index == 0 {
-            self.runner_options.w_mod.max(1)
-        } else {
-            1
-        };
+        let char_width =
+            if self.char_map_index == 0 && self.pipeline.block_mode != BlockMode::Pixels {
+                self.runner_options.w_mod.max(1)
+            } else {
+                1
+            };
         let term_w = width as u32 / char_width;
         let term_h = height as u32;
         self.terminal_cols = term_w;
@@ -560,6 +598,30 @@ impl Runner {
             (term_w, term_h)
         };
 
+        if self.pipeline.block_mode == BlockMode::Pixels {
+            // A real picture: as many pixels as the cells hold (the terminal
+            // scales it to them), up to 1280x720 and the source's own size.
+            self.picture_cells = (target_w as u16, target_h as u16);
+            let (font_w, font_h) = Self::font_pixels();
+            let (mut w, mut h) = (target_w * font_w, target_h * font_h);
+            let (max_w, max_h) = match self.source_dimensions {
+                Some((sw, sh)) => (sw.min(1280), sh.min(720)),
+                None => (1280, 720),
+            };
+            let scale = (max_w as f64 / w as f64)
+                .min(max_h as f64 / h as f64)
+                .min(1.0);
+            w = ((w as f64 * scale) as u32).max(2) & !1;
+            h = ((h as f64 * scale) as u32).max(2) & !1;
+            let _ = self.pipeline.set_target_resolution(w, h);
+            self.media
+                .set_output_size(w, h, self.pipeline.smooth_resize);
+            if self.last_frame.is_some() {
+                self.last_frame = self.media.reconvert_last().or(self.last_frame.take());
+            }
+            return;
+        }
+
         // Block modes draw several pixels per cell (1x2 half blocks, 2x3 sextants).
         let (px_w, px_h) = self.pipeline.block_mode.cell_pixels();
         let (target_w, target_h) = (target_w * px_w, target_h * px_h);
@@ -579,6 +641,11 @@ impl Runner {
     ///
     /// * `char_map` - The index of the character map to use.
     fn set_char_map(&mut self, char_map: u32) {
+        if char_map == crate::modes::PIXELS {
+            self.pipeline.block_mode = BlockMode::Pixels;
+            self.resize_pipeline(self.area.0, self.area.1);
+            return;
+        }
         let idx = (char_map % self.char_maps.len() as u32) as usize;
         self.char_map_index = idx;
         self.pipeline.char_map = self.char_maps[idx].clone();
@@ -892,7 +959,7 @@ impl Runner {
         &mut self,
         frame: Option<&DynamicImage>,
         refresh: bool,
-    ) -> Option<StringInfo> {
+    ) -> Option<Frame> {
         match frame {
             Some(frame) => {
                 self.last_frame = Some(frame.clone());
@@ -1105,11 +1172,59 @@ mod tests {
             runner.resize_pipeline(50, 24);
             runner.set_char_map(mode);
             let frame = runner.get_current_frame().unwrap();
-            let (text, rgb) = runner.process_frame(&frame).unwrap();
+            let Frame::Cells((text, rgb)) = runner.process_frame(&frame).unwrap() else {
+                panic!("mode {mode} made a picture");
+            };
             let cells = text.chars().filter(|c| !"\r\n".contains(*c)).count();
             assert_eq!(cells, 50 * 24, "mode {mode}");
             assert_eq!(rgb.len(), cells * if mode == 0 { 3 } else { 6 });
         }
+    }
+
+    #[test]
+    fn test_paused_picture_is_drawn_only_when_asked() {
+        let media = open_media(MEDIA_FILE.to_string(), None, &Cancel::default())
+            .unwrap()
+            .frame_iter;
+        let (tx_frames, rx_frames) = bounded::<Option<TimedFrame>>(4);
+        let (tx_controls, rx_controls) = unbounded::<PipelineControl>();
+        let (tx_media, _rx_media) = unbounded::<MediaControl>();
+        let pipeline = ImagePipeline::new((23, 80), CHARS1.chars().collect(), false);
+        let options = RunnerOptions {
+            fps: 30.0,
+            w_mod: 1,
+            loop_playback: true,
+            auto_exit: false,
+            preserve_aspect_ratio: true,
+        };
+        let mut runner = Runner::new(
+            pipeline,
+            media,
+            tx_frames,
+            rx_controls,
+            tx_media,
+            options,
+            None,
+        );
+        let barrier = Arc::new(std::sync::Barrier::new(1));
+        let thread = std::thread::spawn(move || runner.run(barrier, false));
+
+        // Playing: frames come.
+        assert!(rx_frames.recv_timeout(Duration::from_secs(2)).is_ok());
+        tx_controls.send(PipelineControl::SetPaused(true)).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        while rx_frames.try_recv().is_ok() {} // what was on its way, and the pause's redraw
+        // Paused: nothing more, however long it stays paused.
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(rx_frames.try_iter().count(), 0);
+        // Asked to (a resize): the picture once more.
+        tx_controls.send(PipelineControl::Resize(60, 20)).unwrap();
+        assert!(rx_frames.recv_timeout(Duration::from_secs(2)).is_ok());
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(rx_frames.try_iter().count(), 0);
+
+        tx_controls.send(PipelineControl::Exit).unwrap();
+        thread.join().unwrap().unwrap();
     }
 
     #[test]

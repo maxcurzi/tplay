@@ -56,6 +56,10 @@ ffmpeg-next = { version = "9.0.0", optional = true }
 tplay-media = { version = "0.1.0", path = "crates/tplay-media" }
 crossbeam-channel = "0.5"
 reqwest = { version = "0.12", features = ["blocking"] }
+# Pixel mode (kitty graphics protocol): encoding and handing frames over
+# (both already built for reqwest and image; on unix, libc below too).
+base64 = "0.22"
+flate2 = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

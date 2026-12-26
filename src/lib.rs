@@ -70,8 +70,27 @@ use std::time::Duration;
 pub use terminal::Viewport as Rect;
 
 pub(crate) type StringInfo = (String, Vec<u8>);
+
+/// What the video thread hands the terminal thread.
+pub(crate) enum Frame {
+    /// A grid of character cells with their colors (the text modes).
+    Cells(StringInfo),
+    /// A picture, drawn as real pixels (kitty graphics protocol).
+    Pixels(Picture),
+}
+
+/// An RGB picture and the cells it should cover (centered in the video's
+/// rectangle; the terminal scales it to fit them).
+pub(crate) struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+    pub cols: u16,
+    pub rows: u16,
+}
+
 /// A frame and when to show it (`None`: as soon as possible).
-pub(crate) type TimedFrame = (StringInfo, Option<std::time::Instant>);
+pub(crate) type TimedFrame = (Frame, Option<std::time::Instant>);
 
 pub(crate) const DEFAULT_TERMINAL_SIZE: (u32, u32) = (80, 24);
 const DEFAULT_FPS: f64 = 30.0;
@@ -86,6 +105,15 @@ pub mod modes {
     pub const HALF_BLOCK: u32 = 4;
     /// Sextants: six (2x3) pixels per character.
     pub const SEXTANT: u32 = 5;
+    /// Real pixels, independent of the font (terminals with the kitty
+    /// graphics protocol: kitty, Ghostty, WezTerm). Experimental.
+    pub const PIXELS: u32 = 10;
+}
+
+/// Experimental: how pixel frames went this session ("123 frames, 1.2 MB
+/// each, 4.1 ms to send"), for measuring; `None` if none were sent.
+pub fn pixel_stats() -> Option<String> {
+    terminal::pixels::stats()
 }
 
 /// The default char map for [`Options::char_map`].
