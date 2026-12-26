@@ -38,7 +38,6 @@ default-run = "tplay"
 [dependencies]
 # The `tplay` command only (the `cli` feature).
 clap = { version = "4.2", features = ["derive"], optional = true }
-cpal = "0.15"
 crossterm = "0.28"
 gif = "0.13.1"
 gif-dispose = "5.0.0-beta.2"
@@ -58,6 +57,13 @@ flate2 = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Sound output.
+[target.'cfg(target_os = "linux")'.dependencies]
+alsa = "0.9" # the one that cpal 0.15 uses: there can only be one
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+cpal = "0.15"
 
 [lib]
 name = "tplay"

@@ -4,7 +4,7 @@
 //! different media types such as images, videos, and animated GIFs. It also includes helper
 //! functions to open and process media files, as well as downloading and opening YouTube videos.
 use crate::{
-    audio::ffmpeg_player::{AudioSource, AudioTap},
+    audio::{ffmpeg_player::AudioSource, tap::AudioTap},
     common::{errors::*, sync::Cancel},
     downloader::youtube,
     pipeline::{
@@ -129,21 +129,25 @@ impl FrameIterator {
         }
     }
 
-    pub fn reset(&mut self) {
+    /// Starts over. Returns false if it can't, as with a stream that can't be
+    /// rewound.
+    pub fn reset(&mut self) -> bool {
         match self {
-            FrameIterator::Image(_) => {
-                // For a single image, reset is a no-op, since there's only one frame
-            }
-            FrameIterator::Video(video) => {
-                video.reset();
-            }
-            FrameIterator::Music(music) => {
-                music.seek_to(0.0);
-            }
+            // For a single image, reset is a no-op, since there's only one frame
+            FrameIterator::Image(_) => true,
+            FrameIterator::Video(video) => video.reset(),
+            FrameIterator::Music(music) => music.seek_to(0.0),
             FrameIterator::AnimatedImage { current_frame, .. } => {
                 *current_frame = 0;
+                true
             }
         }
+    }
+
+    /// Whether the sound is over before the next picture is due: a clock that
+    /// follows the sound never gets there.
+    pub fn ends_before_next(&self) -> bool {
+        matches!(self, FrameIterator::Music(music) if music.ends_before_next())
     }
 
     /// Checks if the media has reached the end (no more frames available).

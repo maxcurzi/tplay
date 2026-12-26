@@ -94,6 +94,11 @@ impl PlaybackStatus {
 }
 use std::time::{Duration, Instant};
 
+/// A time in seconds, or 0 if it can't be one: damaged files have all sorts.
+pub fn duration_from_secs(secs: f64) -> Duration {
+    Duration::try_from_secs_f64(secs).unwrap_or_default()
+}
+
 /// A sample further than this from the running clock is a jump (seek,
 /// replay): take it as is instead of steering toward it.
 const JUMP: f64 = 0.25;
@@ -144,7 +149,7 @@ impl PlaybackClock {
             .lock()
             .map(|a| *a)
             .unwrap_or((0.0, Instant::now()));
-        Duration::from_secs_f64(Self::position_at(anchor, Instant::now(), paused, speed).max(0.0))
+        duration_from_secs(Self::position_at(anchor, Instant::now(), paused, speed))
     }
 
     pub fn set_paused(&self, paused: bool) {

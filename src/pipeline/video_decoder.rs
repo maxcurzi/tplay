@@ -4,7 +4,10 @@
 //! using the `ffmpeg-next` crate (Rust bindings to libavformat/libavcodec/libswscale).
 
 use super::piped::{Piped, PipedReader};
-use crate::common::{errors::*, sync::Cancel};
+use crate::common::{
+    errors::*,
+    sync::{Cancel, duration_from_secs},
+};
 use crate::subtitle::{SubtitleEntry, SubtitleStore, parse_ass_dialogue, strip_formatting};
 use image::{DynamicImage, ImageBuffer, Rgb};
 
@@ -238,8 +241,8 @@ pub(crate) fn decode_subtitle_packet(
         store.push_entry(
             track.track_idx,
             SubtitleEntry {
-                start: Duration::from_secs_f64(start_secs),
-                end: Duration::from_secs_f64(end_secs),
+                start: duration_from_secs(start_secs),
+                end: duration_from_secs(end_secs),
                 text: lines.join(" "),
             },
         );
@@ -325,7 +328,23 @@ pub(crate) fn open_input(path: &str, cancel: &Cancel) -> Result<(Input, bool), O
 /// Opens a file or a network stream with a custom interrupt callback.
 pub(crate) fn open_input_with_stop(
     path: &str,
-    stop: impl Fn() -> bool + Send + 'static,
+    stop: impl Fn() -> bool + Clone + Send + Sync + 'static,
+) -> Result<(Input, bool), OpenError> {
+    let (mut input, is_streaming) = open_unmeasured(path, stop.clone())?;
+    if input.duration() <= 0 {
+        if let Some(length) = measured_length(path, stop) {
+            // SAFETY: writes a plain field of the open format context. FFmpeg
+            // fills it in on opening, and doesn't use it for reading.
+            unsafe { (*input.as_mut_ptr()).duration = (length * 1_000_000.0) as i64 };
+        }
+    }
+    Ok((input, is_streaming))
+}
+
+/// Opens a file or a network stream as it is.
+fn open_unmeasured(
+    path: &str,
+    stop: impl Fn() -> bool + Clone + Send + Sync + 'static,
 ) -> Result<(Input, bool), OpenError> {
     ensure_ffmpeg_init();
 
@@ -360,7 +379,17 @@ pub(crate) fn open_input_with_stop(
         if path.contains(".googlevideo.com/") {
             opts.set("request_size", "10485760");
         }
-        input_with_interrupt_and_dictionary(&path, stop, opts)
+        // Read ahead, so that a short jump doesn't have to wait for a new
+        // connection. (`stop` is then called from FFmpeg's thread for that too.)
+        // Not possible for a playlist: that names other files to read.
+        let ahead = format!("async:{path}");
+        match input_with_interrupt_and_dictionary(&ahead, stop.clone(), opts.clone()) {
+            Ok(input) if !matches!(input.format().name(), "hls" | "dash") => Ok(input),
+            Ok(_) | Err(ffmpeg::Error::InvalidData | ffmpeg::Error::ProtocolNotFound) => {
+                input_with_interrupt_and_dictionary(&path, stop, opts)
+            }
+            Err(error) => Err(error),
+        }
     } else {
         input_with_interrupt(&path, stop)
     }
@@ -372,6 +401,60 @@ pub(crate) fn open_input_with_stop(
         ))),
     })?;
     Ok((input_ctx, is_streaming))
+}
+
+/// The next packet of any stream, if there is one. Skips what is damaged, but not
+/// forever: once interrupted, some formats fail again and again.
+pub(crate) fn next_packet(input: &mut Input) -> Option<ffmpeg::Packet> {
+    const MAX_ERRORS_IN_A_ROW: usize = 1000;
+    let mut packet = ffmpeg::Packet::empty();
+    for _ in 0..MAX_ERRORS_IN_A_ROW {
+        match packet.read(input) {
+            Ok(()) => return Some(packet),
+            Err(ffmpeg::Error::InvalidData) => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// How long a file is that doesn't say so (a recording that was cut off, or one
+/// made to be streamed), in seconds: the last timestamp near its end.
+fn measured_length(
+    path: &str,
+    stop: impl Fn() -> bool + Clone + Send + Sync + 'static,
+) -> Option<f64> {
+    const NEAR_END: u64 = 4 << 20;
+    let size = std::fs::metadata(path).ok().filter(|m| m.is_file())?.len();
+    let (mut input, _) = open_unmeasured(path, stop).ok()?;
+    if size > NEAR_END {
+        let near_end = (size - NEAR_END) as i64;
+        // SAFETY: `input` is an open format context that nothing else uses.
+        let moved = unsafe {
+            ffmpeg::ffi::av_seek_frame(
+                input.as_mut_ptr(),
+                -1,
+                near_end,
+                ffmpeg::ffi::AVSEEK_FLAG_BYTE,
+            )
+        };
+        if moved < 0 {
+            return None;
+        }
+    }
+    // SAFETY: reads a plain field of the open format context.
+    let start = match unsafe { (*input.as_ptr()).start_time } {
+        i64::MIN => 0.0,
+        start => start as f64 / 1_000_000.0,
+    };
+    let mut end = 0.0;
+    while let Some(packet) = next_packet(&mut input) {
+        let time_base = input.stream(packet.stream()).map(|s| s.time_base());
+        if let (Some(pts), Some(time_base)) = (packet.pts(), time_base) {
+            end = f64::max(end, (pts + packet.duration()) as f64 * f64::from(time_base));
+        }
+    }
+    (end > start).then_some(end - start)
 }
 
 /// Opens what comes through a pipe.
@@ -694,23 +777,17 @@ impl VideoDecoder {
     /// interleaved text subtitle packets along the way.
     fn next_video_packet(&mut self) -> Option<ffmpeg::Packet> {
         loop {
-            let packet = match self.input_ctx.packets().next() {
-                Some((stream, packet)) => {
-                    let idx = stream.index();
-                    if idx == self.video_stream_index {
-                        return Some(packet);
-                    }
-                    (idx, packet)
-                }
-                None => return None,
-            };
+            let packet = next_packet(&mut self.input_ctx)?;
+            if packet.stream() == self.video_stream_index {
+                return Some(packet);
+            }
             if let Some(store) = &self.subtitles {
                 let offset = self.pts_offset_secs.or(self.start_offset).unwrap_or(0.0);
                 decode_subtitle_packet(
                     store,
                     &mut self.subtitle_decoders,
-                    packet.0,
-                    &packet.1,
+                    packet.stream(),
+                    &packet,
                     offset,
                     self.current_secs,
                 );
@@ -728,10 +805,12 @@ impl VideoDecoder {
         }
     }
 
-    /// Resets playback to the beginning.
-    pub fn reset(&mut self) {
+    /// Resets playback to the beginning. Returns false if it can't.
+    pub fn reset(&mut self) -> bool {
         // Seek to the very beginning
-        let _ = self.input_ctx.seek(0, ..i64::MAX);
+        if self.input_ctx.seek(0, ..i64::MAX).is_err() {
+            return false;
+        }
         self.decoder.flush();
         for track in &mut self.subtitle_decoders {
             track.decoder.flush();
@@ -745,6 +824,7 @@ impl VideoDecoder {
         self.pts_offset_secs = self.start_offset;
         self.eof = false;
         self.draining = false;
+        true
     }
 
     /// Returns whether the decoder has reached the end of the stream.
@@ -781,39 +861,61 @@ impl VideoDecoder {
         }
         // Convert from normalised (0-based) time back to absolute stream time
         let abs_secs = target_secs + self.pts_offset_secs.unwrap_or(0.0);
-        // input_ctx.seek with stream_index=-1 expects AV_TIME_BASE (microseconds)
-        let seek_ts = (abs_secs * 1_000_000.0) as i64;
         // decode_forward_to compares against PTS in stream time_base units
         let stream_ts = (abs_secs * self.time_base.denominator() as f64
             / self.time_base.numerator() as f64) as i64;
 
         // Seek to the nearest keyframe at or before the target.
-        let result = self.input_ctx.seek(seek_ts, ..seek_ts + 1).is_ok();
-
-        if result {
-            self.decoder.flush();
-            for track in &mut self.subtitle_decoders {
-                track.decoder.flush();
-            }
-            self.last_decoded = None;
-            self.eof = false;
-            self.draining = false;
-
-            if self.is_streaming {
-                // Keyframes can be seconds apart, so stopping at the keyframe
-                // makes a short skip ahead land back where playback already
-                // was. Decode forward to the target, but only for so long: on
-                // a rate-limited stream that can take seconds, and playback
-                // then continues from wherever it got to (callers resync the
-                // audio to that position).
-                self.decode_forward_to(stream_ts, Some(STREAM_SEEK_BUDGET));
-            } else {
-                // Decode forward from the keyframe to the exact target
-                // for frame-accurate seeking.
-                self.decode_forward_to(stream_ts, None);
-            }
+        if !self.seek_input(abs_secs) {
+            return false;
         }
-        result
+        if self.is_streaming {
+            // Keyframes can be seconds apart, so stopping at the keyframe
+            // makes a short skip ahead land back where playback already
+            // was. Decode forward to the target, but only for so long: on
+            // a rate-limited stream that can take seconds, and playback
+            // then continues from wherever it got to (callers resync the
+            // audio to that position).
+            self.decode_forward_to(stream_ts, Some(STREAM_SEEK_BUDGET));
+            return true;
+        }
+        // Decode forward from the keyframe to the exact target for
+        // frame-accurate seeking. Without an index (MPEG-TS), the seek can end
+        // between keyframes, and the first picture is then the next keyframe,
+        // seconds too late: start further back until it isn't.
+        let mut back = 1.0;
+        while self.decode_forward_to(stream_ts, None) != Some(true) {
+            if back >= target_secs {
+                // From the very start then, where the first picture can be late.
+                if self.reset() {
+                    self.decode_forward_to(stream_ts, None);
+                }
+                break;
+            }
+            if !self.seek_input(abs_secs - back) {
+                break;
+            }
+            back *= 2.0;
+        }
+        true
+    }
+
+    /// Moves the input to `abs_secs`, in the time of the stream, and empties
+    /// the decoders. Changes nothing if the input can't seek.
+    fn seek_input(&mut self, abs_secs: f64) -> bool {
+        // With no stream given, FFmpeg expects microseconds.
+        let seek_ts = (abs_secs * 1_000_000.0) as i64;
+        if self.input_ctx.seek(seek_ts, ..seek_ts + 1).is_err() {
+            return false;
+        }
+        self.decoder.flush();
+        for track in &mut self.subtitle_decoders {
+            track.decoder.flush();
+        }
+        self.last_decoded = None;
+        self.eof = false;
+        self.draining = false;
+        true
     }
 
     /// Decode and discard frames until the next frame's PTS reaches `target_ts`.
@@ -823,7 +925,10 @@ impl VideoDecoder {
     /// A `budget` stops it early: when it runs out, or as soon as it is clear
     /// that it won't be enough. Only once a frame has been decoded, though, so
     /// the position always reflects where the seek actually landed.
-    fn decode_forward_to(&mut self, target_ts: i64, budget: Option<Duration>) {
+    ///
+    /// Returns whether the first frame was at or before the target, if there
+    /// was a frame.
+    fn decode_forward_to(&mut self, target_ts: i64, budget: Option<Duration>) -> Option<bool> {
         let started = Instant::now();
         let mut decoded = None;
         let mut until_first = Duration::ZERO;
@@ -832,7 +937,7 @@ impl VideoDecoder {
                 let share = (last - first) as f64 / (target_ts.saturating_sub(first)).max(1) as f64;
                 let since_first = started.elapsed() - until_first;
                 if !worth_decoding_on(until_first, since_first, share, budget) {
-                    return;
+                    break;
                 }
             } else {
                 until_first = started.elapsed();
@@ -843,7 +948,7 @@ impl VideoDecoder {
                         continue;
                     }
                     if self.consume_decoded_up_to(target_ts, &mut decoded) {
-                        return;
+                        break;
                     }
                 }
                 None => {
@@ -855,10 +960,11 @@ impl VideoDecoder {
                     if !self.consume_decoded_up_to(target_ts, &mut decoded) {
                         self.eof = true;
                     }
-                    return;
+                    break;
                 }
             }
         }
+        decoded.map(|(first, _)| first <= target_ts)
     }
 
     /// Consumes the frames the decoder currently holds, keeping `current_frame`
@@ -1272,5 +1378,44 @@ pub(crate) mod tests {
             store.get_subtitle_at(Duration::from_secs(1)).as_deref(),
             Some("Second track")
         );
+    }
+
+    /// Twelve seconds of video with a keyframe every five, made by `ffmpeg`.
+    fn few_keyframes(suffix: &str, output: &[&str]) -> NamedTempFile {
+        let tmp = tempfile::Builder::new().suffix(suffix).tempfile().unwrap();
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi"])
+            .args(["-i", "testsrc=s=160x120:r=10:d=12"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "50"])
+            .args(["-sc_threshold", "0"])
+            .args(output)
+            .arg(tmp.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        tmp
+    }
+
+    #[test]
+    fn test_seek_without_an_index_does_not_land_late() {
+        let clip = few_keyframes(".ts", &[]);
+        let mut decoder = VideoDecoder::open(clip.path().to_str().unwrap()).unwrap();
+        for target in [7.0, 3.0, 11.0, 0.3, 4.9, 9.5, 0.0, 6.0] {
+            assert!(decoder.seek_to_seconds_abs(target));
+            let at = decoder.position_secs();
+            assert!((at - target).abs() < 0.2, "{at} instead of {target}");
+        }
+    }
+
+    #[test]
+    fn test_length_of_a_file_that_does_not_state_it() {
+        // As written to a pipe: the length can't be filled in afterwards.
+        let clip = few_keyframes(".mkv", &["-live", "1"]);
+        let path = clip.path().to_str().unwrap();
+        let (unmeasured, _) = open_unmeasured(path, || false).unwrap();
+        assert!(unmeasured.duration() <= 0);
+        let decoder = VideoDecoder::open(path).unwrap();
+        let length = decoder.duration_secs().unwrap();
+        assert!((length - 12.0).abs() < 0.2, "{length}");
     }
 }

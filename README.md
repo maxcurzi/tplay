@@ -215,7 +215,7 @@ Download **[tplay-windows-x64.zip](https://github.com/maxcurzi/tplay/releases/la
 .\tplay.exe <media> [options]
 ```
 
-It brings its own FFmpeg libraries, so there is nothing else to install. For YouTube, put [yt-dlp.exe](https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe) in the same folder. Windows may warn that it doesn't know the publisher (the program isn't signed): choose "More info", then "Run anyway".
+It brings its own FFmpeg, so there is nothing else to install. For YouTube, put [yt-dlp.exe](https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe) in the same folder. Windows may warn that it doesn't know the publisher (the program isn't signed): choose "More info", then "Run anyway".
 
 ### Arch Linux
 
@@ -273,8 +273,7 @@ cargo run --release -- <media> [options]
 
 ## Feature flags
 `cli` (on by default) builds the `tplay` command; programs using tplay as a library can leave
-it out (see [Use as a library](#use-as-a-library)). Audio playback, pitch-preserving speed control,
-and text subtitle decoding are built in (no `libmpv`, `rodio`, `ffmpeg` CLI, or `ffprobe` needed).
+it out (see [Use as a library](#use-as-a-library)).
 
 # Usage
 `tplay <media> [options]`
@@ -402,6 +401,9 @@ Press a key to switch, or start in one with `--mode`.
 The smaller the font, the finer the picture. In mode `5` and with small characters it comes close to real video.
 
 Real pixels reach the terminal through shared memory, or over ssh through the connection, which is slower. To choose yourself, set `TPLAY_PIXELS_VIA` to `shm`, `file` (a temporary file) or `direct` (through the connection).
+
+# Sound
+On Linux, sound goes to ALSA's default device. That is also how it gets to PipeWire and PulseAudio: if there is no sound, check that `pipewire-alsa` (or `pulseaudio-alsa`, or on Debian and Ubuntu `libasound2-plugins`) is installed, as it is on most desktops. Without any sound device, tplay plays on in silence.
 
 # Playback Speed Control
 Speed range: 0.5x to 2.0x with pitch-preserving audio (built-in WSOLA time-stretching).

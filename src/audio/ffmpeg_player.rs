@@ -4,16 +4,20 @@
 use crate::audio::output::{AudioSink, OutputState};
 use crate::audio::player::AudioPlayerControls;
 use crate::audio::stretch::Wsola;
-use crate::common::{errors::MyError, sync::Cancel};
+use crate::audio::tap::AudioTap;
+use crate::common::{
+    errors::MyError,
+    sync::{Cancel, duration_from_secs},
+};
 use crate::pipeline::piped::PipedReader;
 use crate::pipeline::video_decoder::{
-    self, OpenError, SubtitleDecoderTrack, decode_subtitle_packet,
+    self, OpenError, SubtitleDecoderTrack, decode_subtitle_packet, next_packet,
 };
 use crate::subtitle::SubtitleStore;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use ffmpeg_next as ffmpeg;
 use ffmpeg_next::ChannelLayout;
-use ffmpeg_next::format::{Sample, context::Input, sample};
+use ffmpeg_next::format::{Sample, context::Input, sample, stream::Disposition};
 use ffmpeg_next::media::Type;
 use ffmpeg_next::software::resampling::Context as Resampler;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,66 +33,6 @@ const IDLE_SLEEP: Duration = Duration::from_millis(10);
 const TIMELINE_DRIFT_TOLERANCE: f64 = 0.05;
 /// Consecutive resampling failures before reporting a fatal audio error.
 const MAX_CONSECUTIVE_RESAMPLE_ERRORS: u32 = 16;
-
-/// Shared mono PCM feed written by [`FfmpegAudioPlayer`] and read by
-/// [`crate::pipeline::music::Music`] so audio files are opened and decoded once.
-#[derive(Default)]
-pub(crate) struct AudioTap {
-    pub(crate) samples: Vec<f32>,
-    /// Time of the first sample (seconds).
-    pub(crate) from: f64,
-    /// Samples per second.
-    pub(crate) rate: f64,
-    /// There is no more audio to decode.
-    pub(crate) all: bool,
-}
-
-impl AudioTap {
-    pub(crate) fn until(&self) -> f64 {
-        self.from + self.samples.len() as f64 / self.rate.max(1.0)
-    }
-
-    pub(crate) fn add(&mut self, at: Option<f64>, rate: f64, samples: impl Iterator<Item = f32>) {
-        let at = at.unwrap_or_else(|| self.until());
-        if self.samples.is_empty() || self.rate != rate || (at - self.until()).abs() > 0.1 {
-            self.samples.clear();
-            (self.from, self.rate) = (at, rate);
-        }
-        self.samples.extend(samples);
-    }
-
-    /// Returns `window` mono samples centered at `at`; silence where none exist.
-    pub(crate) fn around(&self, at: f64, window: usize) -> Vec<f32> {
-        let first = ((at - self.from) * self.rate) as i64 - window as i64 / 2;
-        (first..first + window as i64)
-            .map(|i| {
-                usize::try_from(i)
-                    .ok()
-                    .and_then(|i| self.samples.get(i))
-                    .copied()
-                    .unwrap_or(0.0)
-            })
-            .collect()
-    }
-
-    /// Drops samples well before `at` so memory stays bounded.
-    pub(crate) fn forget_before(&mut self, at: f64, window: usize) {
-        let over = ((at - self.from) * self.rate) as i64 - window as i64;
-        if over > 16 * window as i64 {
-            let over = (over as usize).min(self.samples.len());
-            self.samples.drain(..over);
-            self.from += over as f64 / self.rate;
-        }
-    }
-
-    /// Clears buffered samples and the EOF marker (used on seek/loop).
-    pub(crate) fn reset(&mut self) {
-        self.samples.clear();
-        self.from = 0.0;
-        self.rate = 0.0;
-        self.all = false;
-    }
-}
 
 /// Where [`FfmpegAudioPlayer`] reads audio from.
 pub(crate) enum AudioSource {
@@ -214,9 +158,7 @@ impl FfmpegAudioPlayer {
             start_offset
         };
         if initial_secs > 0.0 {
-            let abs_secs = initial_secs + pts_offset_secs.unwrap_or(0.0);
-            let seek_ts = (abs_secs * 1_000_000.0) as i64;
-            let _ = input.seek(seek_ts, ..seek_ts + 1);
+            seek_sound(&mut input, initial_secs + pts_offset_secs.unwrap_or(0.0));
         }
 
         let sink = AudioSink::new(initial_secs);
@@ -332,7 +274,7 @@ impl AudioPlayerControls for FfmpegAudioPlayer {
             100.0
         };
         self.volume_percent = clamped;
-        self.state.set_volume((clamped / 100.0) as f32);
+        self.state.set_volume_percent(clamped);
         Ok(())
     }
 
@@ -375,7 +317,7 @@ impl AudioPlayerControls for FfmpegAudioPlayer {
     }
 
     fn get_position(&self) -> Duration {
-        Duration::from_secs_f64(self.state.media_pos_secs().max(0.0))
+        duration_from_secs(self.state.media_pos_secs())
     }
 
     fn get_active_speed(&self) -> f64 {
@@ -399,6 +341,35 @@ impl AudioPlayerControls for FfmpegAudioPlayer {
 
     fn get_speed(&self) -> f64 {
         self.current_speed
+    }
+}
+
+/// Moves the input to the sound at `abs_secs`, or a little before.
+fn seek_sound(input: &mut Input, abs_secs: f64) -> bool {
+    // The index of a Matroska file is about its video. Asked for another stream, FFmpeg
+    // reads the whole file up to there instead.
+    let video = (input.streams())
+        .find(|s| {
+            s.parameters().medium() == Type::Video
+                && !s.disposition().contains(Disposition::ATTACHED_PIC)
+        })
+        .filter(|_| input.format().name().contains("matroska"))
+        .map(|s| (s.index() as i32, f64::from(s.time_base())));
+    // With no stream given, it expects microseconds.
+    let (stream, time_base) = video.unwrap_or((-1, 1e-6));
+    let to = (abs_secs / time_base) as i64;
+    // SAFETY: `input` is an open format context that nothing else uses.
+    unsafe { ffmpeg::ffi::avformat_seek_file(input.as_mut_ptr(), stream, i64::MIN, to, to, 0) >= 0 }
+}
+
+/// How loud FFmpeg is asked to mix so many channels into two. By itself it makes mono
+/// quieter, and lets the channels of surround sound add up to more than there is room for.
+/// (Sound servers do about the same as this.)
+fn stereo_volume(channels: i32) -> &'static str {
+    match channels {
+        1 => "1.41421356",
+        2 => "1",
+        _ => "0.62",
     }
 }
 
@@ -467,14 +438,14 @@ impl DecodeWorker {
                 break;
             }
             if self.eof {
-                // Hold `tap.all` until queued tail audio finishes playing so
+                // Hold `tap.ended_at` until queued tail audio finishes playing so
                 // Music does not end or loop while audio is still in the buffer.
                 if !self.tap_finished && !self.is_seek_stale() && self.state.buffered_frames() == 0
                 {
                     if let Some(tap) = &self.tap {
                         if let Ok(mut tap) = tap.lock() {
                             if !self.is_seek_stale() {
-                                tap.all = true;
+                                tap.ended_at = Some(self.last_pts_secs);
                             }
                         }
                     }
@@ -500,7 +471,13 @@ impl DecodeWorker {
         while let Ok(cmd) = self.cmd_rx.try_recv() {
             match cmd {
                 DecodeCmd::Seek(target, seek_id) => pending_seek = Some((target, seek_id)),
-                DecodeCmd::SetSpeed(speed) => self.stretcher.set_speed(speed),
+                DecodeCmd::SetSpeed(speed) => {
+                    self.stretcher.set_speed(speed);
+                    if self.eof {
+                        let (speed, rate) = (self.stretcher.speed(), self.out_rate);
+                        self.state.go_on_after_end(speed, rate, self.seen_gen);
+                    }
+                }
                 DecodeCmd::Stop => return false,
             }
         }
@@ -536,8 +513,7 @@ impl DecodeWorker {
             self.input.seek(0, ..i64::MAX).is_ok()
         } else {
             let abs_secs = target + self.pts_offset_secs.or(self.start_offset).unwrap_or(0.0);
-            let seek_ts = (abs_secs * 1_000_000.0) as i64;
-            self.input.seek(seek_ts, ..seek_ts + 1).is_ok()
+            seek_sound(&mut self.input, abs_secs)
         };
         if seek_ok {
             self.decoder.flush();
@@ -616,22 +592,16 @@ impl DecodeWorker {
             if self.should_stop() || self.is_seek_stale() {
                 return None;
             }
-            let (idx, packet) = match self.input.packets().next() {
-                Some((stream, packet)) => {
-                    let idx = stream.index();
-                    if idx == self.audio_stream_index {
-                        return Some(packet);
-                    }
-                    (idx, packet)
-                }
-                None => return None,
-            };
+            let packet = next_packet(&mut self.input)?;
+            if packet.stream() == self.audio_stream_index {
+                return Some(packet);
+            }
             if let Some(store) = &self.subtitle_store {
                 let offset = self.pts_offset_secs.or(self.start_offset).unwrap_or(0.0);
                 decode_subtitle_packet(
                     store,
                     &mut self.subtitle_decoders,
-                    idx,
+                    packet.stream(),
                     &packet,
                     offset,
                     self.last_pts_secs,
@@ -660,13 +630,18 @@ impl DecodeWorker {
         if resampler.as_ref().is_none_or(|(k, _)| *k != key) {
             let dst_fmt = Self::dst_format();
             let dst_layout = self.dst_layout();
-            let Ok(ctx) = Resampler::get(
+            let mut options = ffmpeg::Dictionary::new();
+            if self.out_channels == 2 {
+                options.set("rematrix_volume", stereo_volume(in_layout.channels()));
+            }
+            let Ok(ctx) = Resampler::get_with(
                 in_fmt,
                 in_layout,
                 in_rate,
                 dst_fmt,
                 dst_layout,
                 self.out_rate,
+                options,
             ) else {
                 return false;
             };
@@ -875,7 +850,8 @@ impl DecodeWorker {
         }
 
         if !self.is_seek_stale() {
-            self.state.set_eof(true, self.seen_gen);
+            let (speed, rate) = (self.stretcher.speed(), self.out_rate);
+            self.state.go_on_after_end(speed, rate, self.seen_gen);
             self.eof = true;
         }
     }
@@ -929,7 +905,7 @@ mod tests {
         .unwrap();
 
         player.set_volume(80.0).unwrap();
-        assert!((player.state.volume() - 0.8).abs() < 1e-5);
+        assert!((player.state.volume() - 0.512).abs() < 1e-5);
         player.set_speed(1.5).unwrap();
         assert!((player.get_speed() - 1.5).abs() < 1e-6);
 
@@ -957,5 +933,37 @@ mod tests {
         .unwrap();
         assert!((player.get_position().as_secs_f64() - 0.75).abs() < 0.05);
         player.stop().unwrap();
+    }
+
+    #[test]
+    fn test_seek_in_matroska_does_not_read_the_whole_file() {
+        let tmp = tempfile::Builder::new().suffix(".mkv").tempfile().unwrap();
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "testsrc2=s=640x480:r=10:d=20"])
+            .args(["-f", "lavfi", "-i", "sine=d=20"])
+            .args(["-c:v", "mpeg4", "-q:v", "1", "-g", "10", "-c:a", "flac"])
+            .arg(tmp.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let (mut input, _) =
+            video_decoder::open_input(tmp.path().to_str().unwrap(), &Cancel::default()).unwrap();
+        for mut stream in input.streams_mut() {
+            if stream.parameters().medium() == Type::Video {
+                // SAFETY: the stream belongs to `input`. The player does the same.
+                unsafe { (*stream.as_mut_ptr()).discard = ffmpeg::ffi::AVDiscard::AVDISCARD_ALL };
+            }
+        }
+        // SAFETY: reads a plain field of the open file.
+        let read = |input: &Input| unsafe { (*(*input.as_ptr()).pb).bytes_read };
+        let before = read(&input);
+        assert!(seek_sound(&mut input, 17.5));
+        let packet = next_packet(&mut input).unwrap();
+        let time_base = input.stream(packet.stream()).unwrap().time_base();
+        let at = packet.pts().unwrap() as f64 * f64::from(time_base);
+        assert!((16.9..=17.5).contains(&at), "{at}");
+        let size = tmp.as_file().metadata().unwrap().len() as i64;
+        assert!(read(&input) - before < size / 4);
     }
 }

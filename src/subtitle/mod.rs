@@ -53,7 +53,11 @@ impl SubtitleStore {
     /// Appends a decoded cue to `track_idx`, ignoring empty/invalid cues and
     /// exact duplicates across the entire track (e.g., after seeking backward
     /// or looping). Entries stay sorted by `(start, end, text)`.
-    pub fn push_entry(&self, track_idx: usize, entry: SubtitleEntry) {
+    ///
+    /// The text goes to the terminal, so a file or a stream mustn't be able to put
+    /// commands for it there.
+    pub fn push_entry(&self, track_idx: usize, mut entry: SubtitleEntry) {
+        entry.text.retain(|c| !c.is_control());
         if entry.text.is_empty() || entry.end <= entry.start {
             return;
         }
@@ -74,11 +78,14 @@ impl SubtitleStore {
             return;
         }
         if track.entries.len() >= MAX_ENTRIES_PER_TRACK {
-            // Evict from the end furthest from the newly inserted cue.
+            // Evict from the end furthest from the newly inserted cue, but rather a cue
+            // that is over than one that is still on the screen.
             if pos > track.entries.len() / 2 {
-                track.entries.remove(0);
-                let adjusted = pos.saturating_sub(1);
-                track.entries.insert(adjusted, entry);
+                let over = track.entries[..pos]
+                    .iter()
+                    .position(|e| e.end <= entry.start);
+                track.entries.remove(over.unwrap_or(0));
+                track.entries.insert(pos - 1, entry);
             } else {
                 track.entries.pop();
                 track.entries.insert(pos, entry);
@@ -139,6 +146,45 @@ impl SubtitleStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_subtitles_hold_no_terminal_commands() {
+        let store = SubtitleStore::new(vec![None]);
+        store.set_enabled(true);
+        for (second, text) in [(0, "\u{1b}]52;c;aGk=\u{7}Hi\u{9b}2J"), (10, "\u{1b}\u{7f}")] {
+            let entry = SubtitleEntry {
+                start: Duration::from_secs(second),
+                end: Duration::from_secs(second + 5),
+                text: text.to_string(),
+            };
+            store.push_entry(0, entry);
+        }
+        let shown = |second| store.get_subtitle_at(Duration::from_secs(second));
+        assert_eq!(shown(1).as_deref(), Some("]52;c;aGk=Hi2J"));
+        assert_eq!(shown(11), None);
+    }
+
+    #[test]
+    fn test_full_store_keeps_a_cue_that_is_still_shown() {
+        let store = SubtitleStore::new(vec![None]);
+        store.set_enabled(true);
+        let push = |start, end, text: &str| {
+            store.push_entry(
+                0,
+                SubtitleEntry {
+                    start: Duration::from_secs(start),
+                    end: Duration::from_secs(end),
+                    text: text.to_string(),
+                },
+            );
+        };
+        push(0, 7200, "Live");
+        let last = MAX_ENTRIES_PER_TRACK as u64;
+        (1..=last).for_each(|second| push(second, second + 1, "Short"));
+        let shown = |second| store.get_subtitle_at(Duration::from_secs(second));
+        assert_eq!(shown(last + 2).as_deref(), Some("Live"));
+        assert_eq!(shown(1).as_deref(), Some("Live"));
+    }
 
     #[test]
     fn test_subtitle_store_cycles_dedups_and_joins_overlaps() {

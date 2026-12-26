@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Builds tplay-windows-x64.zip: tplay with its own FFmpeg libraries, for people
-# who just want to run it. Run it in the MSYS2 UCRT64 shell, with the packages
+# Builds tplay-windows-x64.zip: tplay with its own FFmpeg, for people who just
+# want to run it. Run it in the MSYS2 UCRT64 shell, with the packages
 # the README lists for building on Windows (section "Prerequisites installation
 # on Windows"). The zip ends up in target/windows/. For a release GitHub runs
 # it, see .github/workflows/windows-zip.yml.
 #
 # FFmpeg is an LGPL build, so that tplay's own MIT license isn't affected.
-# To update, change the URL, checksum, and commit below.
+# The site deletes old builds: to update, change the URL and the checksum, and
+# the commit next to them.
 set -euo pipefail
 
 FFMPEG_URL=https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-23-12-40/ffmpeg-n9.1-56-ge31618adba-win64-lgpl-shared-9.1.zip
@@ -36,7 +37,9 @@ export BINDGEN_EXTRA_CLANG_ARGS="-D__IMMINTRIN_H -D__X86INTRIN_H"
 export RUSTFLAGS="-C target-feature=+crt-static -C strip=symbols"
 cargo build --release --locked --bin tplay
 
-cp "$work/build/release/tplay.exe" "$deps/ffmpeg/bin/"*.dll "$out/"
+# (yt-dlp uses the two programs if it has to put picture and sound together.)
+cp "$work/build/release/tplay.exe" "$deps/ffmpeg/bin/"*.dll \
+    "$deps/ffmpeg/bin/ffmpeg.exe" "$deps/ffmpeg/bin/ffprobe.exe" "$out/"
 
 # Everything it loads has to be in the folder, or be part of Windows.
 missing=$(for file in "$out"/*.exe "$out"/*.dll; do
@@ -59,11 +62,11 @@ python packaging/windows/crate_licenses.py > "$out/licenses/Rust-packages.txt"
     echo "tplay $version (MIT)"
     echo "  https://github.com/maxcurzi/tplay/tree/v$version"
     echo
-    echo "FFmpeg (LGPL 3.0 or later): av*.dll, sw*.dll"
+    echo "FFmpeg (LGPL 3.0 or later): av*.dll, sw*.dll, ffmpeg.exe, ffprobe.exe"
     echo "  source:       https://github.com/FFmpeg/FFmpeg/tree/$FFMPEG_COMMIT"
     echo "  built by:     https://github.com/BtbN/FFmpeg-Builds (what goes into it, and how)"
     echo "  downloaded:   $FFMPEG_URL"
-    echo "  configured:   $("$deps/ffmpeg/bin/ffmpeg.exe" -hide_banner -buildconf | tr -s ' \r\n' ' ')"
+    echo "  configured:   $("$out/ffmpeg.exe" -hide_banner -buildconf | tr -s ' \r\n' ' ')"
     echo
     echo "You may replace the FFmpeg files with your own builds of the same versions."
 } | sed 's/$/\r/' > "$out/licenses/SOURCES.txt"

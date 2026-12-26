@@ -2,11 +2,11 @@
 //! else bars that follow the sound, from the low notes on the left to the high
 //! ones on the right.
 //!
-//! [`crate::audio::ffmpeg_player::FfmpegAudioPlayer`] decodes the sound once and
-//! shares the mono PCM stream here via [`AudioTap`].
-use crate::audio::ffmpeg_player::AudioTap;
-use ffmpeg::format::{context::Input, stream::Disposition};
+//! The audio decoder decodes the sound once and shares the mono PCM stream here
+//! via [`AudioTap`].
+use crate::audio::tap::AudioTap;
 use ffmpeg_next as ffmpeg;
+use ffmpeg_next::format::{context::Input, stream::Disposition};
 use image::{DynamicImage, Rgb, RgbImage};
 use std::f32::consts::PI;
 use std::sync::{Arc, Mutex};
@@ -99,6 +99,13 @@ impl Music {
         self.ended
     }
 
+    /// Whether the sound is over before the next picture is due, and
+    /// [`next_picture`](Self::next_picture) hasn't found that yet.
+    pub fn ends_before_next(&self) -> bool {
+        let tap = self.tap.lock().unwrap_or_else(|e| e.into_inner());
+        !self.ended && self.shown && (tap.ended_at).is_some_and(|end| self.position >= end - 0.05)
+    }
+
     /// The cover's size. Bars have none: they fill the whole area.
     pub fn dimensions(&self) -> Option<(u32, u32)> {
         match &self.picture {
@@ -118,14 +125,15 @@ impl Music {
         let step = 1.0 / self.fps();
         let at = self.position + if self.shown { step } else { 0.0 };
 
-        // Give the audio decoder a brief moment on the very first picture so it isn't blank.
+        // Give the audio decoder a brief moment on the first picture, also after a
+        // seek, so it isn't blank.
         if !self.shown {
             let deadline = Instant::now() + STARTUP_WAIT;
             loop {
                 let ready = self
                     .tap
                     .lock()
-                    .map(|t| t.all || !t.samples.is_empty())
+                    .map(|t| t.ended_at.is_some() || (t.from..t.until()).contains(&at))
                     .unwrap_or(true);
                 if ready || Instant::now() >= deadline {
                     break;
@@ -137,8 +145,8 @@ impl Music {
         let (ended, samples, rate) = {
             let mut tap = self.tap.lock().unwrap_or_else(|e| e.into_inner());
             let over =
-                !self.shown && tap.samples.is_empty() || self.shown && at > tap.until() - 0.05;
-            if tap.all && over {
+                (tap.ended_at).is_some_and(|end| at >= if self.shown { end - 0.05 } else { end });
+            if over {
                 (true, Vec::new(), 0.0)
             } else {
                 let samples = tap.around(at, WINDOW);
@@ -171,18 +179,26 @@ impl Music {
         self.position += pictures as f64 / self.fps();
     }
 
-    /// Continues from a position in seconds. Clears stale tap EOF state so
-    /// looping or seeking backward after EOF never sees the previous end.
+    /// Continues from a position in seconds. The tap is the audio player's to
+    /// reset: it may have got there first, and even have reached the end again.
     pub fn seek_to(&mut self, seconds: f64) -> bool {
-        if let Ok(mut tap) = self.tap.lock() {
-            tap.reset();
-        }
         if let Picture::Bars(bars) = &mut self.picture {
             bars.start_afresh();
         }
         (self.position, self.shown, self.ended) = (seconds.max(0.0), false, false);
         true
     }
+}
+
+/// Decodes and caps an embedded cover image to [`COVER_SIZE`].
+pub(crate) fn normalize_cover(data: &[u8]) -> Option<DynamicImage> {
+    let image = image::load_from_memory(data).ok()?;
+    let image = if image.width().max(image.height()) > COVER_SIZE {
+        image.thumbnail(COVER_SIZE, COVER_SIZE)
+    } else {
+        image
+    };
+    Some(DynamicImage::ImageRgb8(image.into_rgb8()))
 }
 
 /// The cover that comes with the music, if there is one that can be shown.
@@ -202,13 +218,7 @@ fn attached_picture(stream: &ffmpeg::format::stream::Stream) -> Option<DynamicIm
         }
         std::slice::from_raw_parts(packet.data, packet.size as usize)
     };
-    let image = image::load_from_memory(data).ok()?;
-    let image = if image.width().max(image.height()) > COVER_SIZE {
-        image.thumbnail(COVER_SIZE, COVER_SIZE)
-    } else {
-        image
-    };
-    Some(DynamicImage::ImageRgb8(image.into_rgb8()))
+    normalize_cover(data)
 }
 
 /// Bars for how loud the low to the high notes are.
@@ -425,7 +435,7 @@ mod tests {
         {
             let mut t = tap.lock().unwrap();
             t.add(Some(0.0), 44_100.0, tone(440.0));
-            t.all = true;
+            t.ended_at = Some(t.until());
         }
         let mut music = Music::new(None, Some(0.1), false, Arc::clone(&tap));
         assert!(music.next_picture().is_some());
@@ -433,11 +443,34 @@ mod tests {
         while music.next_picture().is_some() {}
         assert!(music.is_at_end());
 
-        // Seeking/looping clears stale tap.all so playback restarts cleanly.
+        // Looping, before the audio player has heard of it.
         assert!(music.seek_to(0.0));
         assert!(!music.is_at_end());
-        assert!(!tap.lock().unwrap().all);
-        tap.lock().unwrap().add(Some(0.0), 44_100.0, tone(440.0));
         assert!(music.next_picture().is_some());
+        // And after it has played to the end again.
+        let end = tap.lock().unwrap().until();
+        assert!(music.seek_to(end - 0.06));
+        while music.next_picture().is_some() {}
+        assert!(music.is_at_end());
+    }
+
+    #[test]
+    fn test_end_heard_of_after_the_last_picture() {
+        let tap = Arc::new(Mutex::new(AudioTap::default()));
+        tap.lock().unwrap().add(Some(0.0), 44_100.0, tone(440.0));
+        let end = tap.lock().unwrap().until();
+        let cover = Some(DynamicImage::new_rgb8(4, 4));
+        let mut music = Music::new(cover, Some(end), false, Arc::clone(&tap));
+        // The last picture is due at 0.1 s, just after the last sound.
+        assert!(music.next_picture().is_some() && music.next_picture().is_some());
+        assert!(music.position_secs() > end && !music.ends_before_next());
+
+        tap.lock().unwrap().ended_at = Some(end);
+        assert!(music.ends_before_next());
+        assert!(music.next_picture().is_none() && music.is_at_end());
+        assert!(!music.ends_before_next());
+        // From the start again, there is more to come.
+        assert!(music.seek_to(0.0) && music.next_picture().is_some());
+        assert!(!music.ends_before_next());
     }
 }
