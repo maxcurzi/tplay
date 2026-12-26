@@ -158,6 +158,8 @@ impl MkvDemuxer {
         let mut cues: Vec<CueEntry> = Vec::new();
         let mut seek_positions: Vec<(u32, u64)> = Vec::new();
         let mut first_cluster_pos: Option<u64> = None;
+        // Where the first cluster ends, if known, while the reader is at its start.
+        let mut in_first_cluster: Option<Option<u64>> = None;
 
         // Parse top-level Segment headers until the first Cluster.
         while segment_end.is_none_or(|end| pos < end) {
@@ -219,6 +221,7 @@ impl MkvDemuxer {
                 }
                 ID_CLUSTER => {
                     first_cluster_pos = Some(elem_start);
+                    in_first_cluster = Some(hdr.size.map(|s| pos.saturating_add(s)));
                     break;
                 }
                 _ => {
@@ -292,12 +295,22 @@ impl MkvDemuxer {
         };
         let codec = map_video_codec(&vt.codec_id).expect("checked above");
         let first_cluster = first_cluster_pos.unwrap_or(segment_data_offset);
-        pos = reader.seek(SeekFrom::Start(first_cluster))?;
+        let mut cluster_end = None;
+        match (
+            reader.seek(SeekFrom::Start(first_cluster)),
+            in_first_cluster,
+        ) {
+            (Ok(start), _) => pos = start,
+            // A server that sends the file only from the start, for example. The
+            // jumps above need seeking, so the reader is still where it was.
+            (Err(_), Some(end)) if !reader.is_seekable() => cluster_end = end,
+            (Err(e), _) => return Err(e.into()),
+        }
 
         let fps = vt
             .default_duration_ns
             .filter(|&ns| ns > 0)
-            .map_or(30.0, |ns| 1_000_000_000.0 / ns as f64);
+            .map_or(0.0, |ns| 1_000_000_000.0 / ns as f64);
         let duration_secs = raw_duration
             .filter(|d| d.is_finite() && *d > 0.0)
             .map(|d| d * timestamp_scale_ns as f64 / 1_000_000_000.0);
@@ -346,7 +359,7 @@ impl MkvDemuxer {
             subtitle_tracks,
             subtitle_map,
             cues,
-            cluster_end: None,
+            cluster_end,
             cluster_ts_ticks: 0,
             pending: VecDeque::new(),
             eof: false,
@@ -455,6 +468,7 @@ impl MkvDemuxer {
         {
             return Ok(self.first_cluster_pos);
         }
+        // Decoding can start only at a cluster whose video starts with a keyframe.
         let mut scan_pos = self.first_cluster_pos;
         let mut best_cluster = self.first_cluster_pos;
         while self.segment_end.is_none_or(|end| scan_pos < end) {
@@ -470,8 +484,10 @@ impl MkvDemuxer {
                 continue;
             }
             let next_cluster = hdr.size.map(|s| scan_pos.saturating_add(s));
-            // Peek the cluster timestamp (usually the very first child).
+            // Peek the cluster timestamp (usually the very first child), and
+            // whether the first video block is a keyframe.
             let mut ts = None;
+            let mut starts_with_keyframe = false;
             let limit = next_cluster.unwrap_or(scan_pos.saturating_add(4096));
             while scan_pos < limit {
                 let Ok(Some(ch)) = read_element_header(&mut self.reader, &mut scan_pos) else {
@@ -481,21 +497,32 @@ impl MkvDemuxer {
                     if let Some(s) = ch.size.filter(|&s| s <= 8) {
                         ts = read_uint(&mut self.reader, &mut scan_pos, s).ok();
                     }
-                    break;
-                }
-                if matches!(ch.id, ID_SIMPLE_BLOCK | ID_BLOCK_GROUP) {
-                    break;
+                    if ts.is_none_or(|t| t > target_ticks) {
+                        break;
+                    }
+                    continue;
                 }
                 let Some(s) = ch.size else { break };
+                if matches!(ch.id, ID_SIMPLE_BLOCK | ID_BLOCK_GROUP) {
+                    let Ok(keyframe) = self.peek_video_keyframe(ch.id, &mut scan_pos, s) else {
+                        break;
+                    };
+                    if let Some(keyframe) = keyframe {
+                        starts_with_keyframe = keyframe;
+                        break;
+                    }
+                    continue;
+                }
                 if skip_bytes(&mut self.reader, &mut scan_pos, s).is_err() {
                     break;
                 }
             }
             if let Some(t) = ts {
-                if t <= target_ticks {
-                    best_cluster = cluster_start;
-                } else {
+                if t > target_ticks {
                     break;
+                }
+                if starts_with_keyframe {
+                    best_cluster = cluster_start;
                 }
             }
             let Some(next) = next_cluster else { break };
@@ -505,6 +532,52 @@ impl MkvDemuxer {
             scan_pos = next;
         }
         Ok(best_cluster)
+    }
+
+    /// Skips a block or block group of `size` bytes. Returns whether it is a
+    /// keyframe if it belongs to the video track.
+    fn peek_video_keyframe(
+        &mut self,
+        id: u32,
+        pos: &mut u64,
+        size: u64,
+    ) -> Result<Option<bool>, MediaError> {
+        // Track number, relative timestamp and flags.
+        const BLOCK_HEADER: u64 = 8 + 3;
+        let end = pos.saturating_add(size);
+        let mut head = Vec::new();
+        let mut has_reference = false;
+        if id == ID_SIMPLE_BLOCK {
+            head = read_exact_vec(&mut self.reader, pos, size.min(BLOCK_HEADER) as usize)?;
+        } else {
+            while *pos < end {
+                let Some(ch) = read_element_header(&mut self.reader, pos)? else {
+                    break;
+                };
+                let Some(s) = ch.size else { break };
+                let ch_end = pos.saturating_add(s);
+                match ch.id {
+                    ID_BLOCK => {
+                        let len = s.min(BLOCK_HEADER) as usize;
+                        head = read_exact_vec(&mut self.reader, pos, len)?;
+                    }
+                    ID_REFERENCE_BLOCK => has_reference = true,
+                    _ => {}
+                }
+                skip_bytes(&mut self.reader, pos, ch_end.saturating_sub(*pos))?;
+            }
+        }
+        skip_bytes(&mut self.reader, pos, end.saturating_sub(*pos))?;
+        let Some((track, len)) = read_vint_slice(&head) else {
+            return Ok(None);
+        };
+        let flagged = head.get(len + 2).is_some_and(|flags| flags & 0x80 != 0);
+        let keyframe = if id == ID_SIMPLE_BLOCK {
+            flagged
+        } else {
+            !has_reference
+        };
+        Ok((track == self.video_info.track_id).then_some(keyframe))
     }
 }
 
@@ -732,7 +805,8 @@ fn skip_bytes<R: Read + Seek>(r: &mut R, pos: &mut u64, mut len: u64) -> Result<
     if len == 0 {
         return Ok(());
     }
-    if let Ok(new_pos) = r.seek(SeekFrom::Current(len as i64)) {
+    let offset = i64::try_from(len).map_err(|_| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+    if let Ok(new_pos) = r.seek(SeekFrom::Current(offset)) {
         *pos = new_pos;
         return Ok(());
     }
@@ -869,11 +943,7 @@ fn parse_laced_frames(payload: &[u8], lacing: u8) -> Option<Vec<Vec<u8>>> {
                 }
                 sizes.push(sz);
             }
-            let used: usize = sizes.iter().copied().sum();
-            let data = body.get(idx..)?;
-            let last = data.len().checked_sub(used)?;
-            sizes.push(last);
-            split_by_sizes(data, &sizes)
+            split_by_sizes(body.get(idx..)?, sizes)
         }
         // Fixed-size lacing
         2 => {
@@ -887,6 +957,7 @@ fn parse_laced_frames(payload: &[u8], lacing: u8) -> Option<Vec<Vec<u8>>> {
             Some(body.chunks_exact(frame_len).map(|c| c.to_vec()).collect())
         }
         // EBML lacing
+        3 if count == 1 => Some(vec![body.to_vec()]),
         3 => {
             let (first, mut idx) = read_vint_slice(body)?;
             let mut sizes = Vec::with_capacity(count);
@@ -898,24 +969,21 @@ fn parse_laced_frames(payload: &[u8], lacing: u8) -> Option<Vec<Vec<u8>>> {
                 prev = prev.checked_add(delta)?;
                 sizes.push(usize::try_from(prev).ok()?);
             }
-            let used: usize = sizes.iter().copied().sum();
-            let data = body.get(idx..)?;
-            let last = data.len().checked_sub(used)?;
-            sizes.push(last);
-            split_by_sizes(data, &sizes)
+            split_by_sizes(body.get(idx..)?, sizes)
         }
         _ => None,
     }
 }
 
-fn split_by_sizes(data: &[u8], sizes: &[usize]) -> Option<Vec<Vec<u8>>> {
-    let mut off = 0usize;
-    let mut out = Vec::with_capacity(sizes.len());
-    for &sz in sizes {
-        let end = off.checked_add(sz)?;
-        out.push(data.get(off..end)?.to_vec());
-        off = end;
+/// Splits `data` into frames of these sizes, and a last one with what is left.
+fn split_by_sizes(mut data: &[u8], sizes: Vec<usize>) -> Option<Vec<Vec<u8>>> {
+    let mut out = Vec::with_capacity(sizes.len() + 1);
+    for size in sizes {
+        let (frame, rest) = data.split_at_checked(size)?;
+        out.push(frame.to_vec());
+        data = rest;
     }
+    out.push(data.to_vec());
     Some(out)
 }
 
@@ -1305,5 +1373,81 @@ mod tests {
             parse_laced_frames(&ebml, 3),
             Some(vec![vec![1, 2], vec![3, 4, 5]])
         );
+
+        // EBML lacing of a single frame, which has no sizes.
+        assert_eq!(parse_laced_frames(&[0, 7, 8], 3), Some(vec![vec![7, 8]]));
+
+        // Sizes that go far beyond the data, or beyond what adds up in 64 bits.
+        let mut huge = vec![248u8, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE];
+        huge.resize(256, 0xFE);
+        assert_eq!(parse_laced_frames(&huge, 3), None);
+        assert_eq!(parse_laced_frames(&[2, 255, 255, 1, 0], 1), None);
+    }
+
+    /// Six seconds with a keyframe every two, in clusters of a fifth of a second and
+    /// without cues, as they come out of a pipe.
+    fn cueless_video() -> Vec<u8> {
+        let out = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=64x64:r=10:d=6",
+            ])
+            .args(["-f", "lavfi", "-i", "sine=d=6"])
+            .args(["-c:v", "libx264", "-g", "20", "-sc_threshold", "0"])
+            .args(["-cluster_time_limit", "200", "-f", "matroska", "-"])
+            .output()
+            .expect("failed to run ffmpeg");
+        assert!(out.status.success(), "ffmpeg failed to make a test video");
+        out.stdout
+    }
+
+    fn never() -> crate::StopFn {
+        std::sync::Arc::new(|| false)
+    }
+
+    #[test]
+    fn test_seek_without_cues_starts_at_a_keyframe() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        io::Write::write_all(&mut file, &cueless_video()).unwrap();
+        let path = file.path().to_str().unwrap();
+        let (input, _) = MediaInput::open_path(path, never()).unwrap();
+        let mut demuxer = MkvDemuxer::probe(input).unwrap().demuxer.unwrap();
+        assert!(demuxer.cues.is_empty());
+        for (target, keyframe) in [(3.5, 2.0), (1.5, 0.0), (6.0, 4.0)] {
+            assert!(demuxer.seek_keyframe(target).unwrap());
+            let packet = demuxer.next_packet().unwrap().unwrap();
+            let at = packet.pts_secs.unwrap();
+            assert!(packet.is_keyframe);
+            assert!((at - keyframe).abs() < 0.3, "{target} s starts at {at} s");
+        }
+    }
+
+    #[test]
+    fn test_plays_from_a_server_that_ignores_ranges() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let video = cueless_video();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v.mkv", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = BufReader::new(&stream).lines().map_while(Result::ok);
+            request.take_while(|line| !line.is_empty()).for_each(drop);
+            let len = video.len();
+            let _ = write!(stream, "HTTP/1.0 200 OK\r\nContent-Length: {len}\r\n\r\n");
+            let _ = stream.write_all(&video);
+        });
+        let (input, _) = MediaInput::open_path(&url, never()).unwrap();
+        assert!(!input.is_seekable());
+        let mut demuxer = MkvDemuxer::probe(input).unwrap().demuxer.unwrap();
+        let mut pictures = 0;
+        while demuxer.next_packet().unwrap().is_some() {
+            pictures += 1;
+        }
+        assert_eq!(pictures, 60);
     }
 }
