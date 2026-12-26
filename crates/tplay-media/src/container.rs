@@ -58,6 +58,7 @@ pub struct VideoTrackInfo {
     pub codec: VideoCodec,
     pub width: u32,
     pub height: u32,
+    /// Pictures per second, or 0 if the container doesn't say.
     pub fps: f64,
     pub duration_secs: Option<f64>,
     pub start_offset_secs: Option<f64>,

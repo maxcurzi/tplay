@@ -6,8 +6,8 @@ use crate::container::{VideoCodec, VideoTrackInfo};
 use crate::convert::{ChromaLayout, DecodedPicture, PlaneSamples, RawVideoFrame};
 use crate::{ERROR_OPENING_VIDEO, MediaError};
 use rust_h265::{
-    DecodeError as HevcError, Decoder as HevcInner, PixelData as HevcPixelData, parse_annex_b,
-    parse_hvcc, parse_nal,
+    DecodeError as HevcError, Decoder as HevcInner, NalUnit, PixelData as HevcPixelData,
+    parse_annex_b, parse_hvcc, parse_nal,
 };
 use rusty_av1d::rust_api::{
     Decoder as Av1Inner, Picture as Av1Picture, PixelLayout as Av1PixelLayout,
@@ -390,6 +390,50 @@ impl Ord for MinPts {
     }
 }
 
+/// Keeps track of the pictures that the H.265 decoder leaves out: those shown before
+/// a keyframe but built on pictures before it, when decoding starts at that keyframe.
+struct SkippedPictures {
+    /// The next keyframe is where decoding starts.
+    starting: bool,
+    skipping: bool,
+}
+
+impl Default for SkippedPictures {
+    fn default() -> Self {
+        Self {
+            starting: true,
+            skipping: false,
+        }
+    }
+}
+
+impl SkippedPictures {
+    /// Whether this starts a picture that will come out of the decoder.
+    fn is_new_picture(&mut self, nal: &NalUnit) -> bool {
+        use rust_h265::NalUnitType::{
+            BlaNLp, BlaWLp, BlaWRadl, Cra, Eos, IdrNLp, IdrWRadl, RaslN, RaslR,
+        };
+
+        // first_slice_segment_in_pic_flag
+        let first_slice = nal.rbsp.first().is_some_and(|byte| byte & 0x80 != 0);
+        if nal.nal_unit_type == Eos {
+            self.starting = true;
+        }
+        if nal.nuh_layer_id > 0 || !nal.nal_unit_type.is_vcl() || !first_slice {
+            return false;
+        }
+        match nal.nal_unit_type {
+            BlaWLp | BlaWRadl | BlaNLp => self.skipping = true,
+            Cra => self.skipping = self.starting,
+            IdrWRadl | IdrNLp => self.skipping = false,
+            RaslN | RaslR => return !self.skipping,
+            _ => return true,
+        }
+        self.starting = false;
+        true
+    }
+}
+
 struct HevcDecoder {
     inner: HevcInner,
     threads: usize,
@@ -397,7 +441,9 @@ struct HevcDecoder {
     is_hvcc: bool,
     param_sets: Vec<Vec<u8>>,
     sent_param_sets: bool,
+    /// The times of the pictures in the decoder, which come out in display order.
     pending_pts: BinaryHeap<MinPts>,
+    skipped: SkippedPictures,
     last_pts: Option<f64>,
 }
 
@@ -420,6 +466,7 @@ impl HevcDecoder {
             param_sets,
             sent_param_sets: false,
             pending_pts: BinaryHeap::new(),
+            skipped: SkippedPictures::default(),
             last_pts: None,
         })
     }
@@ -453,9 +500,6 @@ impl VideoCodecDecoder for HevcDecoder {
         out: &mut Vec<DecodedPicture>,
     ) -> Result<(), MediaError> {
         self.feed_param_sets();
-        if let Some(pts) = pts_secs {
-            self.pending_pts.push(MinPts(pts));
-        }
         let nals =
             if !self.is_hvcc && (data.starts_with(&[0, 0, 0, 1]) || data.starts_with(&[0, 0, 1])) {
                 parse_annex_b(data)
@@ -464,7 +508,17 @@ impl VideoCodecDecoder for HevcDecoder {
             };
         let mut result = Ok(());
         for nal in &nals {
-            if let Err(error) = self.inner.decode_nal(nal) {
+            // Errors in pictures decoded on their own threads, which come out anyway.
+            while let Some(error) = self.inner.next_error() {
+                result = result.and(Err(decode_error("H.265", error)));
+            }
+            let decoded = self.inner.decode_nal(nal);
+            // With threads, an error here means that the picture couldn't start.
+            let started = decoded.is_ok() || self.threads < 2;
+            if self.skipped.is_new_picture(nal) && started {
+                self.pending_pts.extend(pts_secs.map(MinPts));
+            }
+            if let Err(error) = decoded {
                 result = result.and(Err(decode_error("H.265", error)));
             }
             self.drain_outputs(out);
@@ -492,6 +546,7 @@ impl VideoCodecDecoder for HevcDecoder {
             .with_threads(self.threads);
         self.sent_param_sets = false;
         self.pending_pts.clear();
+        self.skipped = SkippedPictures::default();
         self.last_pts = None;
     }
 }

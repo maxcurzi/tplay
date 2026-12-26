@@ -17,6 +17,11 @@ use std::io::{self, Read, Seek, SeekFrom};
 const MAX_BOX_READ: u64 = 32 * 1024 * 1024;
 const MAX_SAMPLE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MP4_TABLE_ENTRIES: usize = 1_000_000;
+/// Samples in all tracks of a `moov` together. A few bytes can declare a million of
+/// one size, so a small file could otherwise take all the memory.
+const MAX_MOOV_SAMPLES: usize = 4 * MAX_MP4_TABLE_ENTRIES;
+/// Bytes of one fragment to hold at a time.
+const MAX_FRAGMENT_BYTES: u64 = 512 * 1024 * 1024;
 
 fn bounded_table_count(declared: usize, len: usize, header: usize, entry_size: usize) -> usize {
     let max_in_buf = len.saturating_sub(header) / entry_size.max(1);
@@ -426,6 +431,7 @@ impl Mp4Demuxer {
             self.reader.read_exact(&mut moof_buf)?;
             let trafs = parse_moof(&moof_buf, box_start, &self.trex);
             let video_id = self.video_info.track_id as u32;
+            let mut room = MAX_FRAGMENT_BYTES;
             for (track_id, samples) in trafs {
                 let stream = if track_id == video_id {
                     PacketStream::Video
@@ -440,9 +446,10 @@ impl Mp4Demuxer {
                 let timescale = self.frag_timescale.get(&track_id).copied().unwrap_or(1000) as f64;
                 let edit = self.frag_edit_offset.get(&track_id).copied().unwrap_or(0.0);
                 for s in samples {
-                    if s.size as u64 > MAX_SAMPLE_BYTES {
+                    if s.size as u64 > MAX_SAMPLE_BYTES.min(room) {
                         continue;
                     }
+                    room -= s.size as u64;
                     let mut data = vec![0u8; s.size as usize];
                     self.reader
                         .seek(SeekFrom::Start(s.offset))
@@ -624,6 +631,7 @@ fn map_video_codec(fourcc: &[u8; 4]) -> Option<VideoCodec> {
     }
 }
 
+/// The average frame rate, or 0 if the tables don't tell, as in a fragmented file.
 fn compute_fps(track: &TrackMeta) -> f64 {
     if !track.samples.is_empty() && track.timescale > 0 {
         let total_dur: u64 = track.samples.iter().map(|s| s.duration as u64).sum();
@@ -634,7 +642,7 @@ fn compute_fps(track: &TrackMeta) -> f64 {
     if track.duration_ticks > 0 && track.timescale > 0 && !track.samples.is_empty() {
         return track.samples.len() as f64 * track.timescale as f64 / track.duration_ticks as f64;
     }
-    30.0
+    0.0
 }
 
 fn read_box_header(
@@ -927,6 +935,7 @@ fn parse_moov(data: &[u8]) -> (u32, u64, HashMap<u32, TrexDefaults>, Vec<TrackMe
     let mut duration = 0u64;
     let mut trex = HashMap::new();
     let mut tracks = Vec::new();
+    let mut room = MAX_MOOV_SAMPLES;
     for (kind, body) in iter_boxes(data) {
         match &kind {
             b"mvhd" => {
@@ -955,7 +964,7 @@ fn parse_moov(data: &[u8]) -> (u32, u64, HashMap<u32, TrexDefaults>, Vec<TrackMe
                 }
             }
             b"trak" => {
-                if let Some(t) = parse_trak(body) {
+                if let Some(t) = parse_trak(body, &mut room) {
                     tracks.push(t);
                 }
             }
@@ -965,7 +974,8 @@ fn parse_moov(data: &[u8]) -> (u32, u64, HashMap<u32, TrexDefaults>, Vec<TrackMe
     (timescale, duration, trex, tracks)
 }
 
-fn parse_trak(data: &[u8]) -> Option<TrackMeta> {
+/// Lists at most `room` samples, and takes them off it.
+fn parse_trak(data: &[u8], room: &mut usize) -> Option<TrackMeta> {
     let mut id = 0u32;
     let mut handler = [0u8; 4];
     let mut timescale = 1000u32;
@@ -1011,6 +1021,18 @@ fn parse_trak(data: &[u8]) -> Option<TrackMeta> {
                 }
             }
             b"mdia" => {
+                if let Some((_, hdlr)) = iter_boxes(body).find(|(kind, _)| kind == b"hdlr") {
+                    if let Some(h) = hdlr.get(8..12) {
+                        handler.copy_from_slice(h);
+                    }
+                }
+                // The samples of a sound track are Symphonia's to read.
+                let mut none = 0;
+                let room = if &handler == b"soun" {
+                    &mut none
+                } else {
+                    &mut *room
+                };
                 for (mk, mb) in iter_boxes(body) {
                     match &mk {
                         b"mdhd" => {
@@ -1028,15 +1050,10 @@ fn parse_trak(data: &[u8]) -> Option<TrackMeta> {
                                 language = decode_iso639_2(code);
                             }
                         }
-                        b"hdlr" => {
-                            if let Some(h) = mb.get(8..12) {
-                                handler.copy_from_slice(h);
-                            }
-                        }
                         b"minf" => {
                             for (ik, ib) in iter_boxes(mb) {
                                 if &ik == b"stbl" {
-                                    let (fcc, w, h, ed, s) = parse_stbl(ib);
+                                    let (fcc, w, h, ed, s) = parse_stbl(ib, room);
                                     codec_fourcc = fcc;
                                     if w > 0 {
                                         width = w;
@@ -1089,7 +1106,7 @@ fn decode_iso639_2(code: u16) -> Option<String> {
     }
 }
 
-fn parse_stbl(data: &[u8]) -> ([u8; 4], u32, u32, Vec<u8>, Vec<SampleEntry>) {
+fn parse_stbl(data: &[u8], room: &mut usize) -> ([u8; 4], u32, u32, Vec<u8>, Vec<SampleEntry>) {
     let mut fourcc = [0u8; 4];
     let mut width = 0u32;
     let mut height = 0u32;
@@ -1197,6 +1214,8 @@ fn parse_stbl(data: &[u8]) -> ([u8; 4], u32, u32, Vec<u8>, Vec<SampleEntry>) {
         }
     }
 
+    let sample_count = sample_count.min(*room);
+    *room -= sample_count;
     let mut samples = Vec::with_capacity(sample_count.min(1024));
     let mut stts_idx = 0usize;
     let mut stts_rem = stts.first().map_or(0, |e| e.0);
@@ -1366,6 +1385,8 @@ fn parse_moof(
     trex: &HashMap<u32, TrexDefaults>,
 ) -> Vec<(u32, Vec<SampleEntry>)> {
     let mut out = Vec::new();
+    // Samples in all runs of all tracks together.
+    let mut room = MAX_MP4_TABLE_ENTRIES;
     for (kind, body) in iter_boxes(data) {
         if &kind != b"traf" {
             continue;
@@ -1460,8 +1481,10 @@ fn parse_moof(
             let count = if per_sample_bytes > 0 {
                 bounded_table_count(declared_count, tb.len(), off, per_sample_bytes)
             } else {
-                declared_count.min(MAX_MP4_TABLE_ENTRIES)
-            };
+                declared_count
+            }
+            .min(room);
+            room -= count;
             for i in 0..count {
                 let dur = if flags & 0x000100 != 0 {
                     let d = u32_be(tb, off).unwrap_or(def_dur);
@@ -1637,6 +1660,45 @@ mod tests {
     }
 
     #[test]
+    fn test_samples_of_all_runs_and_tracks_are_limited_together() {
+        fn make_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            [&(8 + body.len() as u32).to_be_bytes(), &kind[..], body].concat()
+        }
+
+        // Runs without sizes: eight bytes stand for as many samples as they say.
+        let run = make_box(b"trun", &[0, 0, 0, 0, 0, 0x0F, 0, 0]);
+        let runs = make_box(b"traf", &run.repeat(20));
+        let samples: usize = parse_moof(&runs.repeat(20), 0, &HashMap::new())
+            .iter()
+            .map(|(_, samples)| samples.len())
+            .sum();
+        assert_eq!(samples, MAX_MP4_TABLE_ENTRIES);
+
+        // Tracks whose samples all have the same size.
+        let table = |samples: u32| {
+            let sizes = [0, 1, samples].map(u32::to_be_bytes).concat();
+            make_box(b"stbl", &make_box(b"stsz", &sizes))
+        };
+        let track = |kind: &[u8; 4], samples: u32| {
+            let handler = [&[0; 8], &kind[..], &[0; 12]].concat();
+            let media = [
+                make_box(b"minf", &table(samples)),
+                make_box(b"hdlr", &handler),
+            ];
+            make_box(b"mdia", &media.concat())
+        };
+        let mut room = 1000;
+        let mut listed = |kind, samples| {
+            let track = parse_trak(&track(kind, samples), &mut room).unwrap();
+            track.samples.len()
+        };
+        assert_eq!(listed(b"vide", 600), 600);
+        assert_eq!(listed(b"soun", 600), 0);
+        assert_eq!(listed(b"text", 600), 400);
+        assert_eq!(listed(b"text", 600), 0);
+    }
+
+    #[test]
     fn test_mp4_bounded_table_counts_no_oom() {
         let mut stsz_body = vec![0u8; 12];
         stsz_body[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
@@ -1644,7 +1706,7 @@ mod tests {
         stbl.extend_from_slice(&((8 + stsz_body.len()) as u32).to_be_bytes());
         stbl.extend_from_slice(b"stsz");
         stbl.extend_from_slice(&stsz_body);
-        let (_, _, _, _, samples) = parse_stbl(&stbl);
+        let (_, _, _, _, samples) = parse_stbl(&stbl, &mut 1000);
         assert!(samples.is_empty());
 
         let mut trun_body = vec![0u8; 8];
