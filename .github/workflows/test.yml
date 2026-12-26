@@ -76,7 +76,7 @@ jobs:
         with:
           key: ffmpeg-${{ env.FFMPEG }}
       - name: Tests
-        run: cargo test --locked --features ffmpeg
+        run: cargo test --workspace --locked --features ffmpeg
       - name: Library without CLI
         run: cargo check --locked --lib --no-default-features --features ffmpeg
       - name: Documentation

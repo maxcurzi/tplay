@@ -1,6 +1,9 @@
 # Puts a version on crates.io when its GitHub release is published. crates.io
 # trusts this file by name (tplay's settings there, "Trusted Publishing"), so no
 # password is stored anywhere. Renaming the file means changing it there too.
+#
+# tplay-media goes first, as tplay needs it. It has its own version, to raise when
+# it changes, and its own "Trusted Publishing" settings.
 name: crates.io
 
 on:
@@ -21,25 +24,34 @@ jobs:
       id-token: write # to prove to crates.io that this is that workflow
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Check the version
+      - name: Check the versions
         id: version
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          version_in() { sed -n 's/^version = "\(.*\)"/\1/p' "$1" | head -1; }
+          version=$(version_in Cargo.toml)
           [[ $GITHUB_REF_NAME == "v$version" ]] || { echo "::error::tag $GITHUB_REF_NAME, but Cargo.toml has $version"; exit 1; }
-          status=$(curl -sS --retry 3 --max-time 30 -o /dev/null -w '%{http_code}' -A 'release-workflow' "https://crates.io/api/v1/crates/tplay/$version")
-          case $status in
-            404) echo "publish=yes" >> "$GITHUB_OUTPUT" ;;
-            200) echo "::notice::$version is on crates.io already" ;;
-            *) echo "::error::crates.io answered $status"; exit 1 ;;
-          esac
+          packages=
+          for package in "tplay-media $(version_in crates/tplay-media/Cargo.toml)" "tplay $version"; do
+            status=$(curl -sS --retry 3 --max-time 30 -o /dev/null -w '%{http_code}' -A 'release-workflow' "https://crates.io/api/v1/crates/${package/ //}")
+            case $status in
+              404) packages+=" ${package% *}" ;;
+              200) echo "::notice::$package is on crates.io already" ;;
+              *) echo "::error::crates.io answered $status"; exit 1 ;;
+            esac
+          done
+          echo "packages=${packages# }" >> "$GITHUB_OUTPUT"
       - name: Get a token that lasts for this job
-        if: steps.version.outputs.publish == 'yes'
+        if: steps.version.outputs.packages
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
       # Without building it once more: the tests build the package, and this way no
       # other package's code runs while the token is there.
       - name: Publish
-        if: steps.version.outputs.publish == 'yes'
-        run: cargo publish --locked --no-verify
+        if: steps.version.outputs.packages
+        run: |
+          for package in $PACKAGES; do
+            cargo publish --locked --no-verify --package "$package"
+          done
         env:
+          PACKAGES: ${{ steps.version.outputs.packages }}
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
