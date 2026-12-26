@@ -94,5 +94,10 @@
     "why": "jumps past the end in both; which picture was the last one before it is chance",
     "what": ["picture is elsewhere"],
     "cases": ["held-key/14-times/*"]
+  },
+  {
+    "why": "0.14 lands somewhere else each time after a jump in a .ts, with sound and picture up to a second apart",
+    "what": ["picture is elsewhere", "sound is elsewhere", "out of sync"],
+    "cases": ["jumps/h264.ts"]
   }
 ]

@@ -82,8 +82,10 @@ python3 tests/regression/run.py baseline /tmp/old.json
 ```
 
 0.14 played against its own baseline comes out the same, here and on GitHub's computers. A
-case that doesn't always go the same way (jumps in a .ts, or with a slow server) has both ways in the baseline.
-`check` plays what differs up to three times before it reports it.
+case that doesn't always go the same way (jumps with a slow server) has both ways in the
+baseline. Where 0.14 lands after a jump in a .ts is different each time, so that isn't
+compared: only that it plays, with sound. `check` plays what differs up to three times
+before it reports it.
 
 ## What it can't tell
 
