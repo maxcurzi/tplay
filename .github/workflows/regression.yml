@@ -41,7 +41,7 @@ jobs:
       - run: cargo build --locked --release
       - name: Play everything
         # (The system's Python: it has numpy.)
-        run: /usr/bin/python3 tests/regression/run.py check target/release/tplay report.md > log.txt || { tail -5 log.txt; exit 1; }
+        run: /usr/bin/python3 tests/regression/run.py check target/release/tplay report.md
       - name: Report
         if: ${{ !cancelled() }}
         run: test ! -f report.md || head -c 900000 report.md >> "$GITHUB_STEP_SUMMARY"
