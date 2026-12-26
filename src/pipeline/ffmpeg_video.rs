@@ -671,10 +671,12 @@ impl FfmpegVideoDecoder {
         }
     }
 
-    /// Resets playback to the beginning.
-    pub fn reset(&mut self) {
+    /// Resets playback to the beginning. Returns false if it can't.
+    pub fn reset(&mut self) -> bool {
         // Seek to the very beginning
-        let _ = self.input_ctx.seek(0, ..i64::MAX);
+        if self.input_ctx.seek(0, ..i64::MAX).is_err() {
+            return false;
+        }
         self.decoder.flush();
         for track in &mut self.subtitle_decoders {
             track.decoder.flush();
@@ -688,6 +690,7 @@ impl FfmpegVideoDecoder {
         self.pts_offset_secs = self.start_offset;
         self.eof = false;
         self.draining = false;
+        true
     }
 
     /// Returns whether the decoder has reached the end of the stream.

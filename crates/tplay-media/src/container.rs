@@ -61,7 +61,6 @@ pub struct VideoTrackInfo {
     /// Pictures per second, or 0 if the container doesn't say.
     pub fps: f64,
     pub duration_secs: Option<f64>,
-    pub start_offset_secs: Option<f64>,
     /// Container codec private data (`avcC`, `hvcC`, `vpcC`, `av1C`, etc.).
     pub extra_data: Vec<u8>,
 }
@@ -118,6 +117,6 @@ pub trait VideoDemuxer: Send {
     fn next_packet(&mut self) -> Result<Option<DemuxPacket>, MediaError>;
     /// Seeks to a keyframe at or before `target_abs_secs`.
     fn seek_keyframe(&mut self, target_abs_secs: f64) -> Result<bool, MediaError>;
-    /// Rewinds to the start of the media.
+    /// Rewinds to the start of the media. After an error it is still where it was.
     fn reset(&mut self) -> Result<(), MediaError>;
 }

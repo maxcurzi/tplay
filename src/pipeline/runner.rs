@@ -720,8 +720,8 @@ impl Runner {
                 );
                 return (true, 0);
             }
-            // Just wait for audio to catch up
-            return (false, 0);
+            // Just wait for audio to catch up, if there is more to come.
+            return (self.media.ends_before_next(), 0);
         }
 
         // Video is BEHIND Audio (frame_diff > 0)
@@ -862,12 +862,10 @@ impl Runner {
         }
     }
 
-    /// Replays the pipeline
-    ///
-    /// # Returns
-    ///
+    /// Replays the pipeline. What can't be started over can't loop either: that
+    /// would ask for a replay forever.
     fn replay_pipeline(&mut self) {
-        self.media.reset();
+        self.runner_options.loop_playback &= self.media.reset();
         self.last_synced_frame = -1;
     }
 

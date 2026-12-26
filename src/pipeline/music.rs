@@ -101,6 +101,13 @@ impl Music {
         self.ended
     }
 
+    /// Whether the sound is over before the next picture is due, and
+    /// [`next_picture`](Self::next_picture) hasn't found that yet.
+    pub fn ends_before_next(&self) -> bool {
+        let tap = self.tap.lock().unwrap_or_else(|e| e.into_inner());
+        !self.ended && self.shown && (tap.ended_at).is_some_and(|end| self.position >= end - 0.05)
+    }
+
     /// The cover's size. Bars have none: they fill the whole area.
     pub fn dimensions(&self) -> Option<(u32, u32)> {
         match &self.picture {
@@ -449,5 +456,25 @@ mod tests {
         assert!(music.seek_to(end - 0.06));
         while music.next_picture().is_some() {}
         assert!(music.is_at_end());
+    }
+
+    #[test]
+    fn test_end_heard_of_after_the_last_picture() {
+        let tap = Arc::new(Mutex::new(AudioTap::default()));
+        tap.lock().unwrap().add(Some(0.0), 44_100.0, tone(440.0));
+        let end = tap.lock().unwrap().until();
+        let cover = Some(DynamicImage::new_rgb8(4, 4));
+        let mut music = Music::new(cover, Some(end), false, Arc::clone(&tap));
+        // The last picture is due at 0.1 s, just after the last sound.
+        assert!(music.next_picture().is_some() && music.next_picture().is_some());
+        assert!(music.position_secs() > end && !music.ends_before_next());
+
+        tap.lock().unwrap().ended_at = Some(end);
+        assert!(music.ends_before_next());
+        assert!(music.next_picture().is_none() && music.is_at_end());
+        assert!(!music.ends_before_next());
+        // From the start again, there is more to come.
+        assert!(music.seek_to(0.0) && music.next_picture().is_some());
+        assert!(!music.ends_before_next());
     }
 }

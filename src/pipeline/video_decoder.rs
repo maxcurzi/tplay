@@ -233,13 +233,13 @@ impl VideoDecoder {
         let cancel_stop = cancel.clone();
         let stop: tplay_media::StopFn = Arc::new(move || cancel_stop.is_cancelled());
         let open_file = || {
-            let (input, is_streaming) = MediaInput::open_path(path, stop)?;
+            let (input, is_streaming) = MediaInput::open_path(path, stop.clone())?;
             let (decoder, subtitles) = try_open_pure_video(input, is_streaming)?;
             Ok(Self::from_pure(decoder, subtitles))
         };
         #[cfg(target_os = "linux")]
         let opened = if V4l2Capture::is_device_path(path) {
-            V4l2Capture::open(path)
+            V4l2Capture::open(path, &stop)
                 .map(Self::from_v4l2)
                 .map_err(|e| OpenError::Other(MyError::from(e)))
         } else {
@@ -356,11 +356,12 @@ impl VideoDecoder {
         }
     }
 
-    pub fn reset(&mut self) {
+    /// Starts over. Returns false if it can't.
+    pub fn reset(&mut self) -> bool {
         match &mut self.0 {
             VideoBackend::Pure(d, _) => d.reset(),
             #[cfg(target_os = "linux")]
-            VideoBackend::V4l2(_) => {}
+            VideoBackend::V4l2(_) => true,
             #[cfg(feature = "ffmpeg")]
             VideoBackend::Ffmpeg(d) => d.reset(),
         }

@@ -353,7 +353,6 @@ impl MkvDemuxer {
                 height,
                 fps,
                 duration_secs,
-                start_offset_secs: None,
                 extra_data: vt.codec_private,
             },
             subtitle_tracks,
@@ -723,8 +722,11 @@ impl VideoDemuxer for MkvDemuxer {
     }
 
     fn reset(&mut self) -> Result<(), MediaError> {
-        let _ = self.seek_keyframe(0.0)?;
-        Ok(())
+        if self.seek_keyframe(0.0)? {
+            Ok(())
+        } else {
+            Err(MediaError::Open("this stream can't be rewound".into()))
+        }
     }
 }
 
@@ -1342,7 +1344,7 @@ fn parse_cues<R: Read + Seek>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1426,8 +1428,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_plays_from_a_server_that_ignores_ranges() {
+    /// The video from a server that ignores ranges, so that it can't be seeked.
+    pub(crate) fn unseekable_video() -> MkvDemuxer {
         use std::io::{BufRead, BufReader, Write};
 
         let video = cueless_video();
@@ -1443,7 +1445,12 @@ mod tests {
         });
         let (input, _) = MediaInput::open_path(&url, never()).unwrap();
         assert!(!input.is_seekable());
-        let mut demuxer = MkvDemuxer::probe(input).unwrap().demuxer.unwrap();
+        MkvDemuxer::probe(input).unwrap().demuxer.unwrap()
+    }
+
+    #[test]
+    fn test_plays_from_a_server_that_ignores_ranges() {
+        let mut demuxer = unseekable_video();
         let mut pictures = 0;
         while demuxer.next_packet().unwrap().is_some() {
             pictures += 1;

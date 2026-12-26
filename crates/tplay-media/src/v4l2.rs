@@ -2,10 +2,17 @@
 //! Zero `bindgen` or `libv4l` C library dependencies.
 
 use crate::convert::FrameConverter;
-use crate::{ERROR_OPENING_VIDEO, MediaError};
+use crate::{ERROR_OPENING_VIDEO, MediaError, StopFn};
 use image::DynamicImage;
 use std::ffi::CString;
 use std::ptr;
+use std::time::{Duration, Instant};
+
+/// How long a camera may take until its first picture.
+const FIRST_PICTURE_WAIT: Duration = Duration::from_secs(10);
+/// How long to wait for the next one before showing the last one again, so that a
+/// camera that stalls doesn't hold up the controls.
+const PICTURE_WAIT: Duration = Duration::from_millis(200);
 
 const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
 const V4L2_MEMORY_MMAP: u32 = 1;
@@ -173,11 +180,12 @@ impl V4l2Capture {
         path.starts_with("/dev/video")
     }
 
-    pub fn open(path: &str) -> Result<Self, MediaError> {
+    /// Opens a camera and waits for its first picture, until `stop` says to give up.
+    pub fn open(path: &str, stop: &StopFn) -> Result<Self, MediaError> {
         let c_path = CString::new(path)
             .map_err(|e| MediaError::Open(format!("{ERROR_OPENING_VIDEO}: {path} ({e})")))?;
         // SAFETY: `c_path` is a valid NUL-terminated string.
-        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR) };
+        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
         if fd < 0 {
             return Err(MediaError::Open(format!(
                 "{ERROR_OPENING_VIDEO}: {path} ({})",
@@ -282,7 +290,7 @@ impl V4l2Capture {
             )));
         }
 
-        Ok(Self {
+        let mut capture = Self {
             fd,
             buffers,
             width: pix.width,
@@ -299,7 +307,19 @@ impl V4l2Capture {
             last_frame: None,
             frame_index: 0,
             fps: 30.0,
-        })
+        };
+        let started = Instant::now();
+        while capture.last_frame.is_none() {
+            if stop() || started.elapsed() > FIRST_PICTURE_WAIT {
+                return Err(MediaError::Open(format!(
+                    "{ERROR_OPENING_VIDEO}: {path} (no picture from the camera)"
+                )));
+            }
+            capture
+                .capture(PICTURE_WAIT)
+                .map_err(|e| MediaError::Open(format!("{ERROR_OPENING_VIDEO}: {path} ({e})")))?;
+        }
+        Ok(capture)
     }
 
     pub fn fps(&self) -> f64 {
@@ -317,17 +337,27 @@ impl V4l2Capture {
         self.smooth = smooth;
     }
 
+    /// The next picture, or the last one again if the camera has nothing new or
+    /// sends a damaged one. `None` once the camera is gone.
     pub fn next_frame(&mut self) -> Option<DynamicImage> {
+        match self.capture(PICTURE_WAIT) {
+            Ok(Some(image)) => Some(image),
+            Ok(None) => self.reconvert_last(),
+            Err(_) => None,
+        }
+    }
+
+    /// Takes a picture from the camera, if it has one within `wait`.
+    fn capture(&mut self, wait: Duration) -> std::io::Result<Option<DynamicImage>> {
+        if !wait_readable(self.fd, wait)? {
+            return Ok(None);
+        }
         let mut buf: V4l2Buffer = unsafe { std::mem::zeroed() };
         buf.buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         buf.memory = V4L2_MEMORY_MMAP;
-        loop {
-            if unsafe { libc::ioctl(self.fd, VIDIOC_DQBUF, &mut buf) } >= 0 {
-                break;
-            }
-            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                return None;
-            }
+        // SAFETY: valid fd and properly initialized `V4l2Buffer`.
+        if unsafe { libc::ioctl(self.fd, VIDIOC_DQBUF, &mut buf) } < 0 {
+            return none_if_interrupted();
         }
         let source = self.buffers.get(buf.index as usize).map(|mb| {
             let used = (buf.bytesused as usize).min(mb.len);
@@ -335,11 +365,15 @@ impl V4l2Capture {
             unsafe { std::slice::from_raw_parts(mb.ptr as *const u8, used) }.to_vec()
         });
         let _ = unsafe { libc::ioctl(self.fd, VIDIOC_QBUF, &mut buf) };
-        let source = source?;
-        let image = self.convert(&source)?;
-        self.last_frame = Some(source);
-        self.frame_index += 1;
-        Some(image)
+        let Some(source) = source else {
+            return Ok(None);
+        };
+        let image = self.convert(&source);
+        if image.is_some() {
+            self.last_frame = Some(source);
+            self.frame_index += 1;
+        }
+        Ok(image)
     }
 
     /// The last picture again, at the current output size.
@@ -386,6 +420,30 @@ impl V4l2Capture {
     }
 }
 
+/// Waits until there is something to read, or an error to hear of. False if there
+/// is nothing after `wait`.
+fn wait_readable(fd: libc::c_int, wait: Duration) -> std::io::Result<bool> {
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `poll` is one valid `pollfd`.
+    match unsafe { libc::poll(&mut poll, 1, wait.as_millis() as libc::c_int) } {
+        n if n < 0 => none_if_interrupted::<()>().map(|_| false),
+        n => Ok(n > 0),
+    }
+}
+
+/// The error of the last system call, unless it only says to try again.
+fn none_if_interrupted<T>() -> std::io::Result<Option<T>> {
+    let error = std::io::Error::last_os_error();
+    match error.kind() {
+        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock => Ok(None),
+        _ => Err(error),
+    }
+}
+
 fn cleanup_v4l2(fd: libc::c_int, buffers: &[MmapBuffer]) {
     let mut buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE as i32;
     // SAFETY: best-effort stream stop, unmap, and close on owned handles.
@@ -407,6 +465,37 @@ impl Drop for V4l2Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_stalled_camera_does_not_hold_up_the_controls() {
+        let mut ends = [0; 2];
+        // SAFETY: `ends` has room for both ends. A pipe in which nothing is written
+        // stands in for a camera; `capture` closes the end it reads.
+        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+        let mut capture = V4l2Capture {
+            fd: ends[0],
+            buffers: Vec::new(),
+            width: 2,
+            height: 2,
+            bytesperline: 4,
+            pixelformat: V4L2_PIX_FMT_YUYV,
+            converter: FrameConverter::default(),
+            output_size: None,
+            smooth: false,
+            last_frame: Some(vec![128; 8]),
+            frame_index: 1,
+            fps: 30.0,
+        };
+        let started = Instant::now();
+        assert!(capture.next_frame().is_some());
+        assert!(started.elapsed() < PICTURE_WAIT * 5);
+        assert_eq!(capture.get_position_frames(), 1);
+
+        // Once it is gone, there are no more pictures.
+        // SAFETY: the end to write to is still open, and used nowhere else.
+        unsafe { libc::close(ends[1]) };
+        assert!(capture.next_frame().is_none());
+    }
 
     #[test]
     fn test_last_picture_again_at_another_size() {

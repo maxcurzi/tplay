@@ -136,21 +136,25 @@ impl FrameIterator {
         }
     }
 
-    pub fn reset(&mut self) {
+    /// Starts over. Returns false if it can't, as with a stream that can't be
+    /// rewound.
+    pub fn reset(&mut self) -> bool {
         match self {
-            FrameIterator::Image(_) => {
-                // For a single image, reset is a no-op, since there's only one frame
-            }
-            FrameIterator::Video(video) => {
-                video.reset();
-            }
-            FrameIterator::Music(music) => {
-                music.seek_to(0.0);
-            }
+            // For a single image, reset is a no-op, since there's only one frame
+            FrameIterator::Image(_) => true,
+            FrameIterator::Video(video) => video.reset(),
+            FrameIterator::Music(music) => music.seek_to(0.0),
             FrameIterator::AnimatedImage { current_frame, .. } => {
                 *current_frame = 0;
+                true
             }
         }
+    }
+
+    /// Whether the sound is over before the next picture is due: a clock that
+    /// follows the sound never gets there.
+    pub fn ends_before_next(&self) -> bool {
+        matches!(self, FrameIterator::Music(music) if music.ends_before_next())
     }
 
     /// Checks if the media has reached the end (no more frames available).
@@ -572,8 +576,8 @@ fn cancel_stop(cancel: &Cancel) -> StopFn {
 fn open_pure_playable(path: &str, cancel: &Cancel) -> Result<MediaData, OpenError> {
     #[cfg(target_os = "linux")]
     if tplay_media::V4l2Capture::is_device_path(path) {
-        let capture =
-            tplay_media::V4l2Capture::open(path).map_err(|e| OpenError::Other(MyError::from(e)))?;
+        let capture = tplay_media::V4l2Capture::open(path, &cancel_stop(cancel))
+            .map_err(|e| OpenError::Other(MyError::from(e)))?;
         let frame_iter = FrameIterator::Video(VideoDecoder::from_v4l2(capture));
         let fps = frame_iter.source_fps();
         return Ok(MediaData {

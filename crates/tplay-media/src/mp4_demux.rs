@@ -345,7 +345,6 @@ impl Mp4Demuxer {
                 height: vt.height,
                 fps,
                 duration_secs,
-                start_offset_secs: None,
                 extra_data: vt.extra_data,
             },
             subtitle_tracks,

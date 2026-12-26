@@ -44,8 +44,11 @@ pub struct PureVideoDecoder {
     eof: bool,
     draining: bool,
     is_streaming: bool,
-    pts_offset_secs: Option<f64>,
-    start_offset: Option<f64>,
+    /// Time of the first picture in the file: 0 seconds for the viewer. Known once
+    /// that picture is decoded.
+    origin_secs: Option<f64>,
+    /// Subtitles that came before the origin was known.
+    early_subtitles: Vec<DemuxPacket>,
 }
 
 impl PureVideoDecoder {
@@ -79,8 +82,8 @@ impl PureVideoDecoder {
             eof: false,
             draining: false,
             is_streaming,
-            pts_offset_secs: info.start_offset_secs,
-            start_offset: info.start_offset_secs,
+            origin_secs: None,
+            early_subtitles: Vec::new(),
         };
         if !(decoder.fps.is_finite() && decoder.fps > 0.0) {
             decoder.fps = decoder.measure_fps().unwrap_or(DEFAULT_FPS);
@@ -130,7 +133,44 @@ impl PureVideoDecoder {
                 MediaError::Decode("there is no picture in this video".into())
             }));
         }
+        if self.origin_secs.is_none() {
+            let first = self.ready.iter().find_map(|pic| pic.pts_secs());
+            self.origin_secs = Some(first.unwrap_or(0.0));
+            for packet in std::mem::take(&mut self.early_subtitles) {
+                self.pass_on_subtitle(packet);
+            }
+        }
         Ok(())
+    }
+
+    /// Hands a subtitle packet to the sink, or keeps it until its time can be told.
+    fn pass_on_subtitle(&mut self, packet: DemuxPacket) {
+        let PacketStream::Subtitle {
+            store_track_idx,
+            format,
+        } = packet.stream
+        else {
+            return;
+        };
+        let Some(sink) = &self.subtitles else {
+            return;
+        };
+        let Some(origin) = self.origin_secs else {
+            self.early_subtitles.push(packet);
+            return;
+        };
+        let start = packet.pts_secs.map(|secs| secs - origin);
+        sink.push_packet(
+            store_track_idx,
+            format,
+            &packet.data,
+            start.unwrap_or(self.current_secs),
+            packet.duration_secs,
+        );
+    }
+
+    fn origin(&self) -> f64 {
+        self.origin_secs.unwrap_or(0.0)
     }
 
     pub fn fps(&self) -> f64 {
@@ -214,8 +254,7 @@ impl PureVideoDecoder {
             self.dimensions = (w, h);
         }
         if let Some(secs) = pic.pts_secs() {
-            let offset = *self.pts_offset_secs.get_or_insert(secs);
-            self.current_secs = (secs - offset).max(0.0);
+            self.current_secs = (secs - self.origin()).max(0.0);
             self.current_frame = (self.current_secs * self.fps).round() as i64;
         } else {
             self.current_frame += 1;
@@ -226,25 +265,10 @@ impl PureVideoDecoder {
 
     fn next_video_packet(&mut self) -> Result<Option<VideoPacket>, MediaError> {
         while let Some(pkt) = self.next_packet()? {
-            match pkt.stream {
-                PacketStream::Video => return Ok(Some((pkt.data, pkt.pts_secs))),
-                PacketStream::Subtitle {
-                    store_track_idx,
-                    format,
-                } => {
-                    if let Some(sink) = &self.subtitles {
-                        let offset = self.pts_offset_secs.or(self.start_offset).unwrap_or(0.0);
-                        let raw_start = pkt.pts_secs.unwrap_or(self.current_secs + offset);
-                        sink.push_packet(
-                            store_track_idx,
-                            format,
-                            &pkt.data,
-                            raw_start - offset,
-                            pkt.duration_secs,
-                        );
-                    }
-                }
+            if pkt.stream == PacketStream::Video {
+                return Ok(Some((pkt.data, pkt.pts_secs)));
             }
+            self.pass_on_subtitle(pkt);
         }
         Ok(None)
     }
@@ -257,8 +281,12 @@ impl PureVideoDecoder {
         }
     }
 
-    pub fn reset(&mut self) {
-        let _ = self.demuxer.reset();
+    /// Starts over. Returns false if it can't, as with a stream that can't be
+    /// rewound: it then stays where it is, or ends.
+    pub fn reset(&mut self) -> bool {
+        if self.demuxer.reset().is_err() {
+            return false;
+        }
         self.peeked.clear();
         self.codec.reset();
         if let Some(sink) = &self.subtitles {
@@ -268,9 +296,9 @@ impl PureVideoDecoder {
         self.ready.clear();
         self.current_frame = 0;
         self.current_secs = 0.0;
-        self.pts_offset_secs = self.start_offset;
-        self.eof = false;
         self.draining = false;
+        self.eof = self.decode_first_picture().is_err();
+        !self.eof
     }
 
     pub fn is_at_end(&self) -> bool {
@@ -287,10 +315,7 @@ impl PureVideoDecoder {
     }
 
     fn seek_to_seconds(&mut self, target_secs: f64) -> bool {
-        if target_secs > 0.0 && self.pts_offset_secs.is_none() {
-            self.pts_offset_secs = Some(self.start_offset.unwrap_or(0.0));
-        }
-        let abs_secs = target_secs + self.pts_offset_secs.unwrap_or(0.0);
+        let abs_secs = target_secs + self.origin();
         let ok = self.demuxer.seek_keyframe(abs_secs).unwrap_or(false);
         if ok {
             self.peeked.clear();
@@ -336,8 +361,7 @@ impl PureVideoDecoder {
             while let Some(pic) = self.ready.front() {
                 let pts = pic.pts_secs().unwrap_or(0.0);
                 span = Some((span.map_or(pts, |(f, _)| f), pts));
-                let offset = *self.pts_offset_secs.get_or_insert(pts);
-                self.current_secs = (pts - offset).max(0.0);
+                self.current_secs = (pts - self.origin()).max(0.0);
                 self.current_frame = (self.current_secs * self.fps).round() as i64;
                 if pts >= target_abs_secs {
                     // Leave the target frame at the front so the next `next_frame()` shows it.
@@ -409,7 +433,84 @@ mod tests {
         } else {
             Box::new(Mp4Demuxer::probe(input)?.demuxer.unwrap())
         };
-        PureVideoDecoder::new(demuxer, false, None)
+        PureVideoDecoder::new(demuxer, false, Some(Arc::new(Cues::default())))
+    }
+
+    /// Notes when subtitles start.
+    #[derive(Default)]
+    struct Cues(std::sync::Mutex<Vec<f64>>);
+
+    impl SubtitleSink for Cues {
+        fn push_packet(
+            &self,
+            _: usize,
+            _: crate::SubtitleFormat,
+            _: &[u8],
+            start_secs: f64,
+            _: Option<f64>,
+        ) {
+            self.0.lock().unwrap().push(start_secs);
+        }
+
+        fn clear(&self) {
+            self.0.lock().unwrap().clear();
+        }
+    }
+
+    /// A video whose first picture is at 5 seconds, with a subtitle 0.2 s later.
+    fn late_start() -> (PureVideoDecoder, Arc<Cues>) {
+        let mut srt = tempfile::Builder::new().suffix(".srt").tempfile().unwrap();
+        let cue = "1\n00:00:00,200 --> 00:00:01,000\nHello\n";
+        std::io::Write::write_all(&mut srt, cue.as_bytes()).unwrap();
+        let options = [
+            &["-i", srt.path().to_str().unwrap()][..],
+            &["-c:v", "libx264", "-g", "10", "-output_ts_offset", "5"],
+        ];
+        let mut decoder = open(".mkv", "testsrc2=s=64x64:r=10:d=3", &options.concat()).unwrap();
+        // Open it again with a sink to look into.
+        let cues = Arc::new(Cues::default());
+        assert!(decoder.demuxer.reset().is_ok());
+        let decoder = PureVideoDecoder::new(decoder.demuxer, false, Some(cues.clone())).unwrap();
+        (decoder, cues)
+    }
+
+    #[test]
+    fn test_subtitles_of_a_video_that_starts_late() {
+        let (mut decoder, cues) = late_start();
+        for _ in 0..2 {
+            while decoder.next_frame().is_some() {}
+            let starts = cues.0.lock().unwrap().clone();
+            assert_eq!(starts.len(), 1);
+            assert!((starts[0] - 0.2).abs() < 0.01, "at {} s", starts[0]);
+            assert!(decoder.reset());
+        }
+    }
+
+    #[test]
+    fn test_seek_before_the_first_picture_of_a_video_that_starts_late() {
+        let (mut decoder, _) = late_start();
+        assert!(decoder.seek_to_seconds_abs(1.0));
+        assert!(decoder.next_frame().is_some());
+        let at = decoder.position_secs();
+        assert!((at - 1.0).abs() < 0.01, "at {at} s");
+    }
+
+    #[test]
+    fn test_starting_over() {
+        let mut decoder = open(".mkv", "testsrc2=s=64x64:r=10:d=1", &[]).unwrap();
+        for _ in 0..2 {
+            assert_eq!(std::iter::from_fn(|| decoder.next_frame()).count(), 10);
+            assert!(decoder.is_at_end());
+            assert!(decoder.reset() && !decoder.is_at_end());
+        }
+
+        // Halfway, a stream that can't be rewound goes on, and it stays at its end.
+        let demuxer = Box::new(crate::mkv_demux::tests::unseekable_video());
+        let mut decoder = PureVideoDecoder::new(demuxer, true, None).unwrap();
+        decoder.skip_frames(20);
+        assert!(!decoder.reset());
+        assert_eq!(std::iter::from_fn(|| decoder.next_frame()).count(), 40);
+        assert!(!decoder.reset() && decoder.is_at_end());
     }
 
     #[test]

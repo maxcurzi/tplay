@@ -201,54 +201,26 @@ impl Wsola {
             return;
         }
 
-        // Drain as many full aligned hops as remain by relaxing the search radius near EOF.
+        // What is left lasts this long at the active speed. The last hop is cut
+        // there, also if it used up the input before this.
         let chs = self.channels;
-        while self.mono_buf.len() >= self.window_len {
-            let center = self.exact_pos.round().max(0.0) as usize;
-            let max_offset = self.mono_buf.len() - self.window_len;
-            if center > max_offset {
-                break;
-            }
-            let search_start = center.saturating_sub(self.search_radius).min(max_offset);
-            let search_end = (center + self.search_radius).min(max_offset);
+        let input_len = self.mono_buf.len();
+        let left = (input_len as f64 - self.exact_pos).max(0.0) / self.speed;
+        let end = out.len() + left.round() as usize * chs;
+
+        // The windows may reach past the input, but what is heard of them doesn't.
+        self.in_buf.resize((input_len + self.window_len) * chs, 0.0);
+        self.mono_buf.resize(input_len + self.window_len, 0.0);
+        while out.len() < end {
+            let heard = ((end - out.len()) / chs).min(self.window_len);
+            let last = input_len.saturating_sub(heard);
+            let center = (self.exact_pos.round() as usize).min(last);
+            let search_start = center.saturating_sub(self.search_radius);
+            let search_end = (center + self.search_radius).min(last);
             let best_offset = self.find_best_offset(search_start, search_end, center);
             self.emit_hop(best_offset, out);
             self.save_overlap_and_template(best_offset);
             self.exact_pos += self.hop_len as f64 * self.speed;
-        }
-
-        // What is left lasts this long at the active speed. The overlap may reach
-        // past it, as it does when a hop has just used up the input.
-        let left = (self.mono_buf.len() as f64 - self.exact_pos).max(0.0) / self.speed;
-        let end = out.len() + left.round() as usize * chs;
-
-        // Blend the final overlap with remaining input frames if available so
-        // the clip finishes smoothly instead of dropping the tail.
-        let center = self.exact_pos.round().max(0.0) as usize;
-        if self.mono_buf.len() > center && !self.overlap.is_empty() {
-            let avail = (self.mono_buf.len() - center).min(self.hop_len);
-            let base = center * chs;
-            out.reserve(self.hop_len * chs);
-            for i in 0..self.hop_len {
-                let ov_row = i * chs;
-                if i < avail {
-                    let w = self.hann[i];
-                    let in_row = base + i * chs;
-                    for ch in 0..chs {
-                        out.push(self.overlap[ov_row + ch] + self.in_buf[in_row + ch] * w);
-                    }
-                } else {
-                    for ch in 0..chs {
-                        out.push(self.overlap[ov_row + ch]);
-                    }
-                }
-            }
-            let tail_start = (center + avail) * chs;
-            if tail_start < self.in_buf.len() {
-                out.extend_from_slice(&self.in_buf[tail_start..]);
-            }
-        } else if !self.overlap.is_empty() {
-            out.extend_from_slice(&self.overlap);
         }
         out.truncate(end);
         self.reset();
@@ -501,6 +473,31 @@ mod tests {
         wsola.push(&stereo_sine(48_000, 440.0, 0.04), &mut out);
         wsola.flush(&mut out);
         assert_eq!(out.len(), 960 * 2);
+    }
+
+    #[test]
+    fn test_flush_plays_the_whole_tail_at_any_speed() {
+        for frames in [1919, 1920, 2500, 4801] {
+            let input = stereo_sine(48_000, 440.0, 1.0)[..frames * 2].to_vec();
+            for speed in [0.5, 0.75, 1.5, 2.0] {
+                let mut wsola = Wsola::new(48_000, 2);
+                wsola.set_speed(speed);
+                let mut out = Vec::new();
+                wsola.push(&input, &mut out);
+                wsola.flush(&mut out);
+                let expected = frames as f64 / speed;
+                let got = out.len() as f64 / 2.0;
+                assert!(
+                    (got - expected).abs() <= 2.0,
+                    "{frames} frames at {speed}: got {got}, expected {expected}"
+                );
+                // It is as loud up to the end (a period is 109 frames).
+                for part in out.chunks_exact(240 * 2) {
+                    let peak = part.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
+                    assert!((0.3..0.6).contains(&peak), "{frames} at {speed}: {peak}");
+                }
+            }
+        }
     }
 
     #[test]
