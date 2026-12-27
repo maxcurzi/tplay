@@ -146,7 +146,7 @@ def differences(case, old, new):
 
     late_before, late_now = lateness(a, grid), lateness(b, grid)
     if late_before is not None and late_now is not None and abs(late_now) > abs(late_before) + 0.1:
-        add("out of sync", f"the sound is {late_now * 1000:+.0f} ms late, before {late_before * 1000:+.0f} ms")
+        add("out of sync", f"the sound is {beside(late_now)}, before {beside(late_before)}")
 
     # What the picture looks like.
     def counterpart(at, told):
@@ -220,6 +220,10 @@ def ends(seen, last):
     """When each line of the subtitles goes."""
     times = [at for at, _ in seen["subtitles"]][1:] + [last]
     return [round(until, 2) for (_, text), until in zip(seen["subtitles"], times) if text]
+
+
+def beside(late):
+    return f"{abs(late) * 1000:.0f} ms {'ahead' if late < 0 else 'behind'}"
 
 
 def lateness(timeline, grid):

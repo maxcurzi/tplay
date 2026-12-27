@@ -1,0 +1,86 @@
+[
+  {
+    "how": "worse",
+    "why": "the sound is about a quarter of a second ahead of the picture in this odd kind of file. FFmpeg misreads its times, so both versions also play it at almost twice the speed",
+    "cases": ["container/mp4-fragmented-each-frame.mp4"]
+  },
+  {
+    "how": "better",
+    "why": "picture and sound stay together, and tplay ends when the file does. Before, the picture stuttered and fell behind, and tplay never ended",
+    "cases": ["sound/tta.mkv"]
+  },
+  {
+    "how": "better",
+    "why": "jumps by a share of the length (% ( and !) land at the right place in a file without an index",
+    "cases": ["jumps/h264-no-cues.mkv", "pauses-and-end/h264-no-cues.mkv"]
+  },
+  {
+    "how": "better",
+    "why": "after a jump in a .ts file, the picture is at the same place as the sound. Before, it was often several seconds off",
+    "cases": ["jumps/h264.ts", "pauses-and-end/h264.ts"]
+  },
+  {
+    "how": "better",
+    "why": "goes on with the loop; it stood still before",
+    "cases": ["loop/container/transport.ts"]
+  },
+  {
+    "how": "same",
+    "why": "jumps past the end in both. Which picture was the last one before that is chance",
+    "cases": ["held-key/14-times/*"]
+  },
+  {
+    "how": "better",
+    "why": "keeps the time before the first picture. Before, the picture ran ahead of the sound by more than three seconds, and the end was missing",
+    "cases": ["time/starts-late.mp4"]
+  },
+  {
+    "how": "better",
+    "why": "picture and sound stay closer together after a jump at double speed",
+    "cases": ["speed/jump-at-double-speed"]
+  },
+  {
+    "how": "better",
+    "why": "plays now; it showed nothing before",
+    "cases": ["image/webp-moving.webp", "http-no-ranges/music/aac.m4a", "named-pipe/subtitles/srt.mkv"]
+  },
+  {
+    "how": "better",
+    "why": "over a slow link, picture and sound go on together after each jump. The picture stood still while the sound played on before",
+    "cases": ["http-slow-jumps/h264.mp4"]
+  },
+  {
+    "how": "better",
+    "why": "over a slow link, the first picture comes once the film can play, and jumps work from then on. Before, a still picture was shown for more than ten seconds, and jumps did nothing until then",
+    "cases": ["http-slow-jumps/h264-fragmented.mp4"]
+  },
+  {
+    "how": "mixed",
+    "why": "over a slow link, picture and sound wait for each other after a jump, for about a second. Before, the sound jumped at once and the picture stood still",
+    "cases": ["http-slow-jumps/h264.mkv"]
+  },
+  {
+    "how": "mixed",
+    "why": "about as bad in both: with jump after jump over a slow link, this file's picture mostly stands still",
+    "cases": ["http-slow-jumps/vp9.webm"]
+  },
+  {
+    "how": "both",
+    "why": "damaged files, a file that isn't a video and a link to nothing: an error is right",
+    "cases": ["broken/cut-off-without-index.mp4", "broken/empty.mp4", "broken/text.mkv", "broken/random.mp4", "http-404/*"]
+  },
+  {
+    "how": "both",
+    "why": "live links that take one connection only: both versions open a link more than once",
+    "cases": ["live/udp", "live/tcp", "live/srt", "live/rtmp"]
+  },
+  {
+    "how": "both",
+    "why": "AVIF images aren't supported",
+    "cases": ["image/avif.avif"]
+  },
+  {
+    "why": "a line of text over the old version's picture is a message from the sound system of the test machine. The new version keeps such messages off the screen",
+    "cases": ["mode/*", "option/*", "key/*", "terminal/*"]
+  }
+]

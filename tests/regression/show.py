@@ -71,7 +71,7 @@ def draw(cells):
     from PIL import Image, ImageDraw, ImageFont
 
     font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf", 13)
-    image = Image.new("RGB", (WIDTH * 2, HEIGHT * 2))
+    image = Image.new("RGB", (max(map(len, cells)) * 8, len(cells) * 18))
     pen = ImageDraw.Draw(image)
     for y, row in enumerate(cells):
         for x, (character, fg, bg) in enumerate(row):
@@ -82,44 +82,64 @@ def draw(cells):
     return np.asarray(image)
 
 
-def film(seen, seconds, channel, out):
-    """Both versions in one video: the old one left, the new one right, and so is their sound."""
-    text = any(isinstance(kept["pictures"][0], list) for _, kept in seen if kept.get("pictures"))
-    width, height = (WIDTH * 2, HEIGHT * 2) if text else (WIDTH, HEIGHT)
-    sound = np.zeros((int(seconds * pattern.RATE), 2), np.float32)
+def is_text(seen):
+    return any(isinstance(kept["pictures"][0], list) for _, kept in seen if kept.get("pictures"))
+
+
+def both_sounds(seen, seconds, channel):
+    """The sound of the old version left, and that of the new one right."""
+    sound = np.zeros((round(seconds * pattern.RATE), 2), np.float32)
     for side, (_, kept) in enumerate(seen):
         starts, samples = kept["sound"]
         first = round(starts * pattern.RATE)
         samples = samples[max(-first, 0) :, channel][: len(sound) - max(first, 0)]
         sound[max(first, 0) :][: len(samples), side] = samples
-    raw = out.with_suffix(".raw")
-    sound.tofile(raw)
-    encoder = subprocess.Popen(
-        ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width * 2}x{height}", "-r", str(FPS),
-         "-i", "-", "-f", "f32le", "-ar", str(pattern.RATE), "-ac", "2", "-i", raw, "-c:v", "libx264", "-preset", "slow",
-         "-crf", "36" if text else "30", "-g", "12", "-bf", "0", "-pix_fmt", "yuv420p", "-c:a", "libmp3lame", "-b:a", "64k", "-movflags",
-         "+faststart", "-shortest", out], stdin=subprocess.PIPE)  # fmt: skip
+    return sound
+
+
+def both_pictures(seen, seconds, width, height):
+    """What the old version shows left and the new one right, FPS times a second."""
     black = np.zeros((height, width, 3), np.uint8)
     shown, index = [black, black], [-1, -1]
-    for number in range(int(seconds * FPS)):
+    for number in range(int(seconds * FPS + 0.001)):
         for side, (told, kept) in enumerate(seen):
             times, i = told["pictures"], index[side]
             while i + 1 < len(times) and times[i + 1][0] <= number / FPS + 0.001:
                 i += 1
             if i != index[side]:
                 index[side], picture = i, kept["pictures"][i]
-                shown[side] = draw(picture) if isinstance(picture, list) else fitted(picture, width, height)
+                shown[side] = fitted(draw(picture) if isinstance(picture, list) else picture, width, height)
             if told["exit"] is not None and number / FPS > told["ended"]:
                 shown[side] = black
-        encoder.stdin.write(np.concatenate(shown, 1).tobytes())
+        yield np.concatenate(shown, 1).tobytes()
+
+
+def film(seen, seconds, channel, out):
+    """Both versions in one video: the old one left, the new one right, and so is their sound."""
+    text = is_text(seen)
+    width, height = (WIDTH * 2, HEIGHT * 2) if text else (WIDTH, HEIGHT)
+    raw = out.with_suffix(".raw")
+    both_sounds(seen, seconds, channel).tofile(raw)
+    encoder = subprocess.Popen(
+        ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width * 2}x{height}", "-r", str(FPS),
+         "-i", "-", "-f", "f32le", "-ar", str(pattern.RATE), "-ac", "2", "-i", raw, "-c:v", "libx264", "-preset", "slow",
+         "-crf", "36" if text else "30", "-g", "12", "-bf", "0", "-pix_fmt", "yuv420p", "-c:a", "libmp3lame", "-b:a", "64k", "-movflags",
+         "+faststart", "-shortest", out], stdin=subprocess.PIPE)  # fmt: skip
+    for picture in both_pictures(seen, seconds, width, height):
+        encoder.stdin.write(picture)
     encoder.stdin.close()
     if encoder.wait():
         raise RuntimeError(f"FFmpeg could not make {out}")
 
 
 def fitted(picture, width, height):
-    rows = np.arange(height) * picture.shape[0] // height
-    return picture[rows][:, np.arange(width) * picture.shape[1] // width]
+    """The picture as large as it fits, with black around it."""
+    scale = min(width / picture.shape[1], height / picture.shape[0])
+    w, h = (max(round(side * scale), 1) for side in (picture.shape[1], picture.shape[0]))
+    x, y = (width - w) // 2, (height - h) // 2
+    out = np.zeros((height, width, 3), np.uint8)
+    out[y : y + h, x : x + w] = picture[np.arange(h) * picture.shape[0] // h][:, np.arange(w) * picture.shape[1] // w]
+    return out
 
 
 def told(seen):

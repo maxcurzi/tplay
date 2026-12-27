@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Makes a page with a recording and measurements of every case, for two versions of tplay.
+
+    python3 tests/regression/gallery.py record OLD_TPLAY NEW_TPLAY FOLDER [PART...]
+    python3 tests/regression/gallery.py page FOLDER REPORT --title "..." [--old-name ...]
+        [--new-name ...] [--note ...] [--notes NOTES.json]
+
+`record` plays every case with both versions, one right after the other, and keeps in
+FOLDER what they showed and played. What differs is played again, up to two more times:
+only what stays different counts. It takes about 50 minutes, and goes on where it was if
+FOLDER has recordings already; with PARTs (as for `run.py play`), it records those again.
+
+`page` makes the folder REPORT: index.html, cases.json, and in media/ the recordings of
+about 25 cases per file, which the page loads when one of them is opened. The page must
+be served (`python3 -m http.server`), as browsers don't let it load files from a disk.
+NOTES.json is a list of {"cases", "why", "how"}: what a person found out about cases, and
+the result if it is another one than the measurements say (see pr-91.json). "mixed" is
+for what is different, but neither better nor worse.
+"""
+
+import argparse
+import concurrent.futures
+import html
+import json
+import pathlib
+import re
+import shutil
+import statistics
+import subprocess
+import threading
+
+import cases
+import compare
+import corpus
+import numpy as np
+import pattern
+import run
+import show
+import sources
+import watch
+
+HERE = pathlib.Path(__file__).parent
+WORKERS = 6
+PER_FILE = 25  # cases in one video
+ENCODER = threading.Semaphore(1)
+WHO = "old", "new"
+
+
+def slug(name):
+    """The name of a case for its files. (FFmpeg's lists don't take every character.)"""
+    return re.sub(r"[^\w.-]", "+", name)
+
+
+def play_both(case, clip, players, server):
+    seen = []
+    for player in players:
+        kept = {}
+        with sources.offer(case.source, clip) as (what, piped, env):
+            one = watch.watch(player, [*case.arguments, *what], server, keys=case.keys, seconds=case.seconds,
+                              length=case.clip.length, piped=piped, env=env, keep=kept,
+                              pattern_shown=not case.clip.about.get("look") if case.clip.kind == "image"
+                              else case.clip.kind != "music" or case.clip.about.get("cover", False), **case.watching)  # fmt: skip
+        one["message"] = one["message"].replace(f"{run.FOLDER.absolute()}/", "")
+        seen.append((one, kept))
+    return seen
+
+
+def save(case, seen, folder):
+    """The recording: a video without sound, the sound, and what was measured."""
+    last = [entry[0] for one, _ in seen for entry in one["pictures"]]
+    ends = [one["ended"] if one["ended"] is not None else min(case.seconds, max(last, default=0) + 1) for one, _ in seen]
+    frames = max(int(max(*ends, 1) * show.FPS), show.FPS)
+    seconds = frames / show.FPS
+    big = show.area(case.name) == "Text modes and options"
+    width, height = (show.WIDTH * 2, show.HEIGHT * 2) if big else (show.WIDTH, show.HEIGHT)
+    file = folder / slug(case.name)
+    channel = 0 if any((kept["sound"][1][:, 0] ** 2).mean() > 1e-6 for _, kept in seen if len(kept["sound"][1])) else 1
+    sound = show.both_sounds(seen, seconds, channel)
+    (np.clip(sound, -1, 1) * 32767).astype(np.int16).tofile(file.with_name(file.name + ".pcm"))
+    with ENCODER:
+        encoder = subprocess.Popen(
+            ["nice", "-n", "19", "ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width * 2}x{height}",
+             "-r", str(show.FPS), "-i", "-", "-c:v", "libx264", "-preset", "medium", "-crf", "36" if big else "31", "-g", "25",
+             "-bf", "0", "-pix_fmt", "yuv420p", "-threads", "1", file.with_name(file.name + ".mp4")], stdin=subprocess.PIPE)  # fmt: skip
+        for picture in show.both_pictures(seen, seconds, width, height):
+            encoder.stdin.write(picture)
+        encoder.stdin.close()
+        if encoder.wait():
+            raise RuntimeError(f"FFmpeg could not record {case.name}")
+    data = {"frames": frames, **{who: one for who, (one, _) in zip(WHO, seen)}}
+    file.with_name(file.name + ".json").write_text(json.dumps(data, default=float))
+    return data
+
+
+def verdict(case, data, baseline):
+    """How the new version did, compared with the old one's run right before it, or with the
+    one of the baseline that is the closest, as some cases don't always go the same way.
+    (Both are taken to have FFmpeg.)"""
+    entries = compare.accepted(ffmpeg=True)
+    number = next(i for i in range(1, 99) if i == 1 or f"{case.name}~{i}" not in baseline)
+    runs = {name: seen for name, seen in baseline.items() if name.split("~")[0] == case.name}
+    runs[f"{case.name}~{number}" if case.name in runs else case.name] = data["old"]
+    x, problems = compare.closest(case, runs, {case.name: data["new"]}, entries)
+    here = compare.differences(case, data["old"], data["new"])
+    unknown = [sum(compare.known(entries, case.name, what) is None for what, _ in found) for found in (here, problems)]
+    if unknown[0] <= unknown[1]:
+        x, problems = data["old"], here
+    how, said = show.result(x, data["new"], problems, case, ffmpeg=True)
+    why = next((entry["why"] for what, _ in problems if (entry := compare.known(entries, case.name, what))), "")
+    return how, [line for line in said if line.lower() != why.lower()], why, x is not data["old"]
+
+
+def record(players, folder, parts):
+    folder.mkdir(parents=True, exist_ok=True)
+    baseline = compare.load(run.BASELINE)
+    chosen = run.selected(parts)
+    paths, problems = corpus.make(run.FOLDER.absolute(), sorted({case.clip.name for case in chosen}))
+    for name, why in problems.items():
+        print(f"not made: {name}: {why}")
+    chosen = [case for case in chosen if case.clip.name in paths]
+    server = watch.SoundServer()
+
+    def done(case):
+        file = folder / f"{slug(case.name)}.json"
+        return json.loads(file.read_text()) if file.exists() else None
+
+    def one(case):
+        for attempt in range(3):
+            try:
+                seen = play_both(case, paths[case.clip.name], players, server)
+                break
+            except Exception as error:  # noqa: BLE001  (a port was taken, or such)
+                print(f"{case.name}: {error!r}", flush=True)
+        else:
+            return
+        data = save(case, seen, folder)
+        print(f"{case.name}: {verdict(case, data, baseline)[0]}", flush=True)
+
+    def several(some, workers):
+        with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+            list(pool.map(one, some))
+
+    try:
+        left = [case for case in chosen if parts or not done(case)]
+        several([case for case in left if not case.alone], WORKERS)
+        several([case for case in left if case.alone], 1)
+        if not parts:
+            for _ in range(2):  # what differs only once was the computer being busy
+                again = [case for case in chosen if verdict(case, done(case), baseline)[0] == "worse"]
+                print(f"again: {len(again)} cases")
+                for case in again:
+                    before = {file: file.read_bytes() for file in folder.glob(f"{slug(case.name)}.*") if file.stem == slug(case.name)}
+                    one(case)
+                    if verdict(case, done(case), baseline)[0] == "worse":
+                        for file, content in before.items():
+                            file.write_bytes(content)
+    finally:
+        server.close()
+
+
+def measured(case, seen):
+    """What the page shows about one version in a case."""
+    line = compare.Timeline(seen)
+    end = seen["ended"] or case.seconds
+    grid = [i * 0.25 for i in range(2, int(max(end - 0.3, 0) / 0.25))]
+    grid = [at for at in grid if not any(at - compare.SETTLES < key <= at for key, _ in case.keys)]
+    late = compare.lateness(line, grid)
+    sharp = [look[2] for look in seen["looks"] if look[2] is not None]
+    levels = [level for entry in seen["sound"] if (level := max(entry[3:])) > -55]
+    size = next((look[4:6] for look in seen["looks"]), None)
+    return {
+        "late": None if late is None else round(late * 1000), "sharp": round(statistics.median(sharp), 1) if sharp else None,
+        "loud": round(statistics.median(levels), 1) if levels else None, "shown": len(seen["pictures"]),
+        "different": len({where for _, where in seen["pictures"] if where is not None}), "size": size,
+        "starts": seen["opened"], "ends": seen["ended"], "exit": seen["exit"], "cpu": seen["cpu"], "message": seen["message"],
+        "words": sum(bool(text) for _, text in seen["subtitles"]),
+    }  # fmt: skip
+
+
+def thinned(seen):
+    """The course of a run, small enough for a page: [ms, place in ms or null] for
+    pictures, [ms, place in ms or null, dB] for the sound."""
+
+    def ms(value):
+        return None if value is None else round(value * 1000)
+
+    # (Where the sound begins and ends, a window is only partly full, and its pitch is wrong.)
+    levels = [max(entry[3:]) for entry in seen["sound"] if max(entry[3:]) > -55]
+    least = statistics.median(levels) - 10 if levels else 0
+    pictures = seen["pictures"][:: len(seen["pictures"]) // 150 + 1]
+    return {"pictures": [[ms(at), ms(where)] for at, where in pictures],
+            "sound": [[ms(at), ms(where) if max(left, right) > least else None, round(max(left, right))] for at, where, _, left, right in seen["sound"][::2] if at > -0.2],
+            "subtitles": [[ms(at), text] for at, text in seen["subtitles"]]}  # fmt: skip
+
+
+def frames_in(video):
+    asked = ["ffprobe", "-v", "error", "-show_entries", "stream=nb_frames", "-select_streams", "v", "-of", "csv=p=0", video]
+    return int(subprocess.run(asked, check=True, capture_output=True, text=True).stdout)
+
+
+def join(some, folder, out):
+    """Many recordings as one video. Returns when each starts."""
+    starts, at, sound = [], 0, []
+    listing, raw = out.with_suffix(".txt"), out.with_suffix(".raw")
+    for case, _ in some:
+        file = folder / slug(case.name)
+        starts.append(at / show.FPS)
+        frames = frames_in(file.with_name(file.name + ".mp4"))
+        samples = np.fromfile(file.with_name(file.name + ".pcm"), np.int16).reshape(-1, 2)
+        whole = np.zeros((frames * pattern.RATE // show.FPS, 2), np.int16)
+        whole[: len(samples)] = samples[: len(whole)]
+        sound.append(whole)
+        at += frames
+    listing.write_text("".join(f"file '{folder.absolute()}/{slug(case.name)}.mp4'\n" for case, _ in some))
+    np.concatenate(sound).tofile(raw)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", listing, "-f", "s16le", "-ar", str(pattern.RATE),
+                    "-ac", "2", "-i", raw, "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "libmp3lame", "-joint_stereo", "0",
+                    "-ar", "24000", "-b:a", "40k", "-movflags", "+faststart", out], check=True)  # fmt: skip
+    listing.unlink()
+    raw.unlink()
+    if frames_in(out) != at:
+        raise RuntimeError(f"{out} has {frames_in(out)} pictures instead of {at}")
+    return starts
+
+
+def page(folder, report, asked):
+    baseline = compare.load(run.BASELINE)
+    notes = json.loads(pathlib.Path(asked.notes).read_text()) if asked.notes else []
+    recorded = [(case, json.loads(file.read_text())) for case in cases.all_cases()
+                if (file := folder / f"{slug(case.name)}.json").exists()]  # fmt: skip
+    if report.exists():
+        shutil.rmtree(report)
+    (report / "media").mkdir(parents=True)
+    out, number = {}, 0
+    for title in dict.fromkeys(show.area(case.name) for case, _ in recorded):
+        group = [(case, data) for case, data in recorded if show.area(case.name) == title]
+        parts = -(-len(group) // PER_FILE)
+        for some in (group[len(group) * i // parts : len(group) * (i + 1) // parts] for i in range(parts)):
+            number += 1
+            starts = join(some, folder, report / "media" / f"{number}.mp4")
+            course = {}
+            for (case, data), start in zip(some, starts):
+                how, said, why, varies = verdict(case, data, baseline)
+                entry = compare.known(notes, case.name, None) or {}
+                out[case.name] = {
+                    "name": case.name, "area": title, "how": entry.get("how", how), "said": said, "why": entry.get("why", why), "varies": varies, "file": number, "start": start,
+                    "seconds": data["frames"] / show.FPS, "command": " ".join(["tplay", *map(str, case.arguments), case.clip.name.split("/")[-1]]),
+                    "keys": [[at, "resize" if isinstance(key, tuple) else key.decode("latin1")] for at, key in case.keys],
+                    "video": case.clip.kind != "music", "sync": not case.keys and case.source == "file" and case.clip.kind != "music",
+                    **{who: measured(case, data[who]) for who in WHO},
+                }  # fmt: skip
+                course[case.name] = {who: thinned(data[who]) for who in WHO}
+            (report / "media" / f"{number}.json").write_text(json.dumps(course, ensure_ascii=False, separators=(",", ":")))
+    rows = [json.dumps(out[case.name], ensure_ascii=False, separators=(",", ":"), default=float) for case, _ in recorded]
+    (report / "cases.json").write_text("[\n" + ",\n".join(rows) + "\n]\n")
+    text = (HERE / "gallery.html").read_text()
+    text = text.replace("{{title}}", html.escape(asked.title)).replace("{{note}}", html.escape(asked.note))
+    text = text.replace("{{names}}", json.dumps({"old": asked.old_name, "new": asked.new_name}).replace("<", "\\u003c"))
+    (report / "index.html").write_text(text)
+    counts = {how: sum(entry["how"] == how for entry in out.values()) for how in (*show.RESULTS, "mixed")}
+    size = sum(file.stat().st_size for file in report.rglob("*") if file.is_file())
+    print(f"{report}: {len(out)} cases, {counts}, {size / 1e6:.0f} MB")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    recording = commands.add_parser("record")
+    for name in ("old_tplay", "new_tplay", "folder"):
+        recording.add_argument(name)
+    recording.add_argument("parts", nargs="*")
+    paging = commands.add_parser("page")
+    for name in ("folder", "report"):
+        paging.add_argument(name)
+    paging.add_argument("--title", default="tplay, old and new")
+    paging.add_argument("--old-name", default="old")
+    paging.add_argument("--new-name", default="new")
+    paging.add_argument("--note", default="")
+    paging.add_argument("--notes")
+    asked = parser.parse_args()
+    folder = pathlib.Path(asked.folder)
+    if asked.command == "record":
+        record([pathlib.Path(player).resolve() for player in (asked.old_tplay, asked.new_tplay)], folder, asked.parts)
+    else:
+        page(folder, pathlib.Path(asked.report), asked)
+
+
+if __name__ == "__main__":
+    main()
