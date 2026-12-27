@@ -52,13 +52,9 @@ pub fn get_streaming_url(
     browser: Option<&str>,
     cancel: &Cancel,
 ) -> Result<StreamUrls, MyError> {
-    let mut cmd = Command::new("yt-dlp");
-    cmd.arg("-g").arg("-f").arg(STREAM_FORMAT);
-    if let Some(browser) = browser {
-        cmd.arg("--cookies-from-browser").arg(browser);
-    }
     let mut stdout = tempfile::tempfile()?;
-    let (status, stderr) = run(cmd.arg(url), stdout.try_clone()?, cancel)?;
+    let arguments = ["-g", "-f", STREAM_FORMAT, url];
+    let (status, stderr) = yt_dlp(&arguments, browser, &stdout, cancel)?;
     if !status.success() {
         return Err(MyError::Application(format!(
             "yt-dlp failed to extract URL: {}",
@@ -111,13 +107,8 @@ pub fn download_video(
         .suffix(".webm")
         .tempfile()?;
 
-    let mut cmd = Command::new("yt-dlp");
-    cmd.arg(url);
-    if let Some(browser) = browser {
-        cmd.arg("--cookies-from-browser").arg(browser);
-    }
-    cmd.arg("-o").arg("-");
-    let (status, stderr) = run(&mut cmd, temp_file.as_file().try_clone()?, cancel)?;
+    let arguments = [url, "-o", "-"];
+    let (status, stderr) = yt_dlp(&arguments, browser, temp_file.as_file(), cancel)?;
 
     if status.success() {
         // Flush the buffer to ensure that all the data is written to disk
@@ -139,14 +130,50 @@ pub fn download_video(
     }
 }
 
+/// Runs yt-dlp with the cookies of `browser`, or without them when it can't read
+/// them: most videos need none. (See `run` for the rest.)
+fn yt_dlp(
+    arguments: &[&str],
+    browser: Option<&str>,
+    stdout: &File,
+    cancel: &Cancel,
+) -> Result<(ExitStatus, String), MyError> {
+    let command = || {
+        let mut command = Command::new("yt-dlp");
+        command.args(arguments);
+        command
+    };
+    let mut without_cookies = String::new();
+    if let Some(browser) = browser {
+        let mut command = command();
+        command.args(["--cookies-from-browser", browser]);
+        let (status, stderr) = run(&mut command, stdout.try_clone()?, cancel)?;
+        if status.success() || !cookies_failed(&stderr) {
+            return Ok((status, stderr));
+        }
+        without_cookies = stderr;
+    }
+    let (status, stderr) = run(&mut command(), stdout.try_clone()?, cancel)?;
+    Ok((status, without_cookies + &stderr))
+}
+
+/// Whether yt-dlp gave up because it couldn't read the browser's cookies.
+fn cookies_failed(stderr: &str) -> bool {
+    let reason = reason(stderr).to_lowercase();
+    !reason.contains(UNKNOWN_BROWSER) && (reason.contains("cookie") || reason.contains("decrypt"))
+}
+
+/// In yt-dlp's error for a browser that it has never heard of.
+const UNKNOWN_BROWSER: &str = "unsupported browser";
+
 /// Why yt-dlp failed, out of all that it wrote to stderr: its last error, without
 /// the advice about its own options.
 fn reason(stderr: &str) -> &str {
     let lines = || stderr.lines().map(str::trim).filter(|l| !l.is_empty());
     let line = lines()
         .filter_map(|line| line.strip_prefix("ERROR: "))
-        .last()
-        .or_else(|| lines().last())
+        .next_back()
+        .or_else(|| lines().next_back())
         .unwrap_or("nothing");
     ["; please report this issue", " Use --"]
         .iter()
@@ -163,13 +190,8 @@ fn advice(stderr: &str, version: Option<&str>, today: u64) -> String {
                           https://github.com/yt-dlp/yt-dlp/wiki/Installation";
 
     let reason = reason(stderr).to_lowercase();
-    if ["cookie", "decrypt", "unsupported browser"]
-        .iter()
-        .any(|word| reason.contains(word))
-    {
-        return "It couldn't read the browser's cookies. Try without them: -b none, or name \
-                another browser, such as -b edge"
-            .to_string();
+    if reason.contains(UNKNOWN_BROWSER) {
+        return "Name another browser with -b, or none: -b none".to_string();
     }
     if let Some(version) = version
         && let Some(date) = days(version)
@@ -178,6 +200,9 @@ fn advice(stderr: &str, version: Option<&str>, today: u64) -> String {
         return format!(
             "Your yt-dlp is from {version}, probably too old for YouTube. Update it: {UPDATE}"
         );
+    }
+    if reason.contains("sign in") {
+        return "Name a browser that is signed in to YouTube, such as: -b chrome".to_string();
     }
     if stderr.contains("JavaScript runtime") {
         return "yt-dlp needs Deno for YouTube. Install it: https://deno.com".to_string();
@@ -311,11 +336,23 @@ ERROR: [youtube] x: Requested format is not available. Use --list-formats for a 
         }
         let no_deno = format!("WARNING: No supported JavaScript runtime could be found.\n{FORMAT}");
         assert!(advice(&no_deno, Some("2026.12.12")).contains("Deno"));
-        let cookies = "ERROR: could not find firefox cookies database in 'x'";
-        assert!(advice(cookies, Some("2023.03.04")).contains("-b none"));
-        // Here the cookies are only yt-dlp's own advice.
         let sign_in = "ERROR: [youtube] x: Sign in. Use --cookies-from-browser or --cookies";
-        assert!(!advice(sign_in, Some("2026.12.12")).contains("-b none"));
+        assert!(advice(sign_in, Some("2026.12.12")).contains("-b chrome"));
+        assert!(advice(UNKNOWN, Some("2023.03.04")).contains("-b none"));
+    }
+
+    const UNKNOWN: &str = "yt-dlp: error: unsupported browser specified for cookies: \"x\"";
+
+    #[test]
+    fn test_only_unreadable_cookies_are_done_without() {
+        assert!(cookies_failed(
+            "Extracting cookies from firefox\nERROR: could not find firefox cookies database in 'x'"
+        ));
+        assert!(cookies_failed("ERROR: Failed to decrypt with DPAPI"));
+        // Here the cookies are only yt-dlp's own advice.
+        assert!(!cookies_failed("ERROR: x: Sign in. Use --cookies"));
+        assert!(!cookies_failed(UNKNOWN));
+        assert!(!cookies_failed(FORMAT));
     }
 }
 

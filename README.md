@@ -293,7 +293,7 @@ it out (see [Use as a library](#use-as-a-library)).
 | `-s`, `--stretch` | Stretch video to fill terminal (ignore aspect ratio) |
 | `--smooth` | Smoother scaling (bicubic) |
 | `--exact-colors` | Send every change of color to the terminal. By default, changes too small to see (up to 4 of 255) are left out, which about halves the output: good for slow terminals and over SSH. |
-| `-b`, `--browser` | Browser passed to yt-dlp `cookies-from-browser` for YouTube (default: `firefox`; use `none` to disable). Supported browsers are: brave, chrome, chromium, edge, firefox, opera, safari, vivaldi, whale |
+| `-b`, `--browser` | Browser whose cookies yt-dlp uses for YouTube, for videos that need you to be signed in (default: `firefox`; use `none` to disable). If they can't be read, the video is opened without them. Supported browsers are: brave, chrome, chromium, edge, firefox, opera, safari, vivaldi, whale |
 
 Substitute `tplay` with `cargo run --release --` if you plan to run from source.
 

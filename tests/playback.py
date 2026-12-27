@@ -560,6 +560,28 @@ def quits_while_opening_youtube():
 
 
 @check
+def youtube_without_the_browsers_cookies():
+    if WINDOWS:
+        raise Skipped("needs a program to stand in for yt-dlp")
+    folder = pathlib.Path(tempfile.mkdtemp(dir=FOLDER))
+    fake = folder / "yt-dlp"
+    fake.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        "*--cookies-from-browser*)\n"
+        '    echo "ERROR: could not find firefox cookies database in \'/x\'" >&2; exit 1;;\n'
+        "-g*) exit 1;;\n"  # so that tplay downloads it
+        f"*) cat '{CLIP}';;\n"
+        "esac\n"
+    )
+    fake.chmod(0o755)
+    path = f"{folder}{os.pathsep}{os.environ['PATH']}"
+    run = Run(["https://www.youtube.com/watch?v=x"], [(5, b"q")], 8, from_start=True, env={"PATH": path})
+    assert run.exit == 0, f"exit code {run.exit}, said {run.text()[-300:]!r}"
+    assert run.drawn(0) > 100_000, "nothing was played"
+
+
+@check
 def says_that_yt_dlp_is_old():
     if WINDOWS:
         raise Skipped("needs a program to stand in for yt-dlp")
