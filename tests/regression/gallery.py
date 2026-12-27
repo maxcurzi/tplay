@@ -29,6 +29,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 
 import cases
@@ -91,7 +92,8 @@ def save(case, seen, folder):
         if encoder.wait():
             raise RuntimeError(f"FFmpeg could not record {case.name}")
     data = {"frames": frames, **{who: one for who, (one, _) in zip(WHO, seen)}}
-    file.with_name(file.name + ".json").write_text(json.dumps(data, default=float))
+    with corpus.whole(file.with_name(file.name + ".json")) as part:
+        part.write_text(json.dumps(data, default=float))
     return data
 
 
@@ -119,7 +121,8 @@ def same_players(players, folder):
     file = folder / "players.txt"
     if any(folder.glob("*.json")) and (not file.exists() or file.read_text() != now):
         sys.exit(f"{folder} has recordings of other builds. Take another folder.")
-    file.write_text(now)
+    with corpus.whole(file) as part:
+        part.write_text(now)
 
 
 def record(players, folder, parts):
@@ -167,10 +170,12 @@ def record(players, folder, parts):
                 print(f"again: {len(again)} cases")
                 for case in again:
                     before = {file: file.read_bytes() for file in folder.glob(f"{slug(case.name)}.*") if file.stem == slug(case.name)}
-                    one(case)
-                    if done(case) is None or is_worse(case):
-                        for file, content in before.items():
-                            file.write_bytes(content)
+                    try:
+                        one(case)
+                    finally:
+                        if done(case) is None or is_worse(case):
+                            for file, content in sorted(before.items(), key=lambda pair: pair[0].suffix == ".json"):
+                                file.write_bytes(content)
     finally:
         server.close()
     if missing := [case.name for case in chosen if not done(case)]:
@@ -250,8 +255,9 @@ def page(folder, finished, asked):
     notes = json.loads(pathlib.Path(asked.notes).read_text()) if asked.notes else []
     recorded = [(case, json.loads(file.read_text())) for case in cases.all_cases()
                 if (file := folder / f"{slug(case.name)}.json").exists()]  # fmt: skip
-    report = finished.with_name(f"partial {finished.name}")  # until it is complete
-    shutil.rmtree(report, ignore_errors=True)
+    finished.parent.mkdir(parents=True, exist_ok=True)
+    report = pathlib.Path(tempfile.mkdtemp(prefix=f"{finished.name}-", dir=finished.parent))  # until it is complete
+    report.chmod(0o755)
     (report / "media").mkdir(parents=True)
     out, number = {}, 0
     for title in dict.fromkeys(show.area(case.name) for case, _ in recorded):

@@ -276,7 +276,16 @@ def watch(tplay, arguments, server, *, keys=(), seconds=9.0, length=6.0, pixels=
 
     # What the characters on the screen say, after each frame.
     subtitles, last = [], None
+    still = [at + 0.95 for at in pressed]  # when a key has had its effect, though no frame may follow (while paused)
+
+    def saw_still(until):
+        while still and still[0] <= until:
+            then = still.pop(0)
+            if not pixels and pictures and pictures[-1][0] < then - 0.5:
+                saw(then, *cells_as_picture(screen))
+
     for at, data in text:
+        saw_still(at - zero_)
         while len(sizes) > 1 and at >= sizes[1][0]:
             sizes.pop(0)
             screen = playback.Screen(*sizes[0][1:])
@@ -290,6 +299,7 @@ def watch(tplay, arguments, server, *, keys=(), seconds=9.0, length=6.0, pixels=
         if line != last and (line or subtitles):
             subtitles.append([round(at - zero_, 2), line])
             last = line
+    saw_still((ended[0] - zero_ if ended else seconds) - 0.05)
     everything = b"".join(data for _, data in text)
     everything = GRAPHICS.sub(b"", everything)  # (what came in two parts)
     plain = re.sub(rb"\x1b\[[?0-9;]*[A-Za-z]|\x1b\][^\x07]*\x07", b"", everything).decode("utf-8", "replace")

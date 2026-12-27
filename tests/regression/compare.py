@@ -195,10 +195,11 @@ def differences(case, old, new):
         # (Spaces and line breaks aside.)
         if [text for _, text in x] != [text for _, text in y]:
             add("subtitles are different", f"{[f'{at:.1f} {t}' for at, t in y]}, before {[f'{at:.1f} {t}' for at, t in x]}")
-        elif any(abs(p[0] - q[0]) > 0.35 for p, q in zip(x, y)):
-            add("subtitles come at other times", f"{[p[0] for p in y]}, before {[p[0] for p in x]}")
-        elif any(abs(p - q) > 0.35 for p, q in zip(ends(old, a.end), ends(new, b.end))):
-            add("subtitles go at other times", f"{ends(new, b.end)}, before {ends(old, a.end)}")
+        else:
+            if any(abs(p[0] - q[0]) > 0.35 for p, q in zip(x, y)):
+                add("subtitles come at other times", f"{[p[0] for p in y]}, before {[p[0] for p in x]}")
+            if any(abs(p - q) > 0.35 for p, q in zip(ends(old, a.end), ends(new, b.end))):
+                add("subtitles go at other times", f"{ends(new, b.end)}, before {ends(old, a.end)}")
 
     if (old["exit"] is None) != (new["exit"] is None):
         add("ends differently", f"{'goes on' if new['exit'] is None else f'exits after {b.end:.1f} s'}, before: "

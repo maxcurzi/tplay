@@ -14,7 +14,7 @@
   },
   {
     "why": "another subtitle track shows at once while paused, not only when it plays on",
-    "what": ["subtitles come at other times"],
+    "what": ["subtitles come at other times", "subtitles go at other times"],
     "cases": ["subtitles-and-jumps/*"]
   },
   {
