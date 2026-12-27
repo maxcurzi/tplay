@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Plays hundreds of files with tplay, and compares what is seen and heard with an older version.
 
-    python3 tests/regression/run.py check TPLAY [REPORT.md] [--ffmpeg]
+    python3 tests/regression/run.py check TPLAY [REPORT.md] [--ffmpeg] [--without=PART]
     python3 tests/regression/run.py play TPLAY RESULTS.json [case ...]
     python3 tests/regression/run.py compare OLD.json NEW.json [REPORT.md] [--ffmpeg]
     python3 tests/regression/run.py baseline RESULTS.json [MORE.json ...]
@@ -9,7 +9,8 @@
 
 `check` plays everything, plays what differs from baseline.json.xz again, and fails if
 it is still worse in a way that accepted.json doesn't name. `--ffmpeg` is for a tplay
-that has FFmpeg built in. `baseline` replaces baseline.json.xz. MORE.json are other runs
+that has FFmpeg built in. It also fails if a case of the baseline could not be played as
+its clip could not be made, unless PART chooses the case (like `case`). `baseline` replaces baseline.json.xz. MORE.json are other runs
 of the same version: where one went differently, both ways count as right. `case` is a part of a name, or a pattern with `*`.
 See README.md in this folder.
 """
@@ -31,10 +32,11 @@ BASELINE = HERE / "baseline.json.xz"
 FOLDER = pathlib.Path(os.environ.get("TPLAY_CORPUS", HERE.parent.parent / "target" / "corpus"))
 
 
-def selected(parts):
-    def fits(name, part):
-        return fnmatch.fnmatchcase(name, part) if "*" in part else part in name
+def fits(name, part):
+    return fnmatch.fnmatchcase(name, part) if "*" in part else part in name
 
+
+def selected(parts):
     return [case for case in cases.all_cases() if not parts or any(fits(case.name, part) for part in parts)]
 
 
@@ -94,7 +96,7 @@ def play(tplay, results_file, parts=(), names=None, workers=None):
     return results
 
 
-def check(tplay, report=None, ffmpeg=False):
+def check(tplay, report=None, ffmpeg=False, without=()):
     import compare
 
     old, results_file = compare.load(BASELINE), FOLDER.parent / "regression.json"
@@ -111,7 +113,9 @@ def check(tplay, report=None, ffmpeg=False):
         still = set(compare.unexpected(old, again, ffmpeg))
         new = again | {name: first[name] for name in still & set(first)}
     results_file.write_text(json.dumps(new, default=float))
-    return compare.main(old, new, report, ffmpeg)
+    missing = [case.name for case in cases.all_cases() if case.name in old and case.name not in new]
+    missing = [name for name in missing if not any(fits(name, part) for part in without)]
+    return compare.main(old, new, report, ffmpeg, missing)
 
 
 def baseline(results, more):
@@ -128,15 +132,20 @@ def baseline(results, more):
             number = next(i for i in range(2, 9) if f"{name}~{i}" not in kept)
             kept[f"{name}~{number}"] = other[name]
             print(f"goes more than one way: {name}")
+    if BASELINE.exists() and (lost := [name for name in compare.load(BASELINE) if name in names and name not in kept]):
+        sys.exit(f"The baseline has these, and the new one would not: {', '.join(lost)}")
+    if unknown := sorted(names - set(kept)):
+        print(f"without a result: {', '.join(unknown)}")
     data = json.dumps(kept, separators=(",", ":"), default=float).encode()
     BASELINE.write_bytes(lzma.compress(data, preset=9 | lzma.PRESET_EXTREME))
 
 
 if __name__ == "__main__":
     with_ffmpeg = "--ffmpeg" in sys.argv
-    match [argument for argument in sys.argv[1:] if argument != "--ffmpeg"]:
+    left_out = [argument.removeprefix("--without=") for argument in sys.argv[1:] if argument.startswith("--without=")]
+    match [argument for argument in sys.argv[1:] if argument != "--ffmpeg" and not argument.startswith("--without=")]:
         case ["check", tplay, *report]:
-            sys.exit(check(tplay, *report, ffmpeg=with_ffmpeg))
+            sys.exit(check(tplay, *report, ffmpeg=with_ffmpeg, without=left_out))
         case ["play", tplay, results, *parts]:
             if not parts:  # (Parts are added to what is there.)
                 pathlib.Path(results).unlink(missing_ok=True)

@@ -318,12 +318,13 @@ def summary(report, asked):
     def numbers(some):
         return " | ".join(str(sum(case["how"] == how for case in some)) for how, _ in results)
 
-    def middle(measure, some, digits=0):
+    def middle(measure, some):
         both = [case for case in some if all(case[who][measure] is not None for who in WHO)]
-        return [f"{statistics.median(case[who][measure] for case in both):.{digits}f}" for who in WHO]
+        return [statistics.median(case[who][measure] for case in both) for who in WHO] if both else []
 
-    def beside(late):
-        return f"{abs(int(late))} ms {'behind' if int(late) > 0 else 'ahead'}"
+    def row(name, values, text):
+        if values:  # (Nothing to say if no case was measured in both.)
+            print(f"| {name} | " + " | ".join(map(text, values)) + " |")
 
     print(f"# {asked.title}\n")
     if asked.note:
@@ -332,9 +333,10 @@ def summary(report, asked):
     for how, name in results:
         print(f"| {name} | {sum(case['how'] == how for case in everything)} |")
     print(f"\n| | {asked.old_name} | {asked.new_name} |\n| --- | --- | --- |")
-    print("| Sound against picture, median | " + " | ".join(map(beside, middle("late", [case for case in everything if case["sync"]]))) + " |")
-    print("| Sharpness (PSNR), median | " + " | ".join(f"{value} dB" for value in middle("sharp", everything, 1)) + " |")
-    print("| Loudness, median | " + " | ".join(f"{value} dB" for value in middle("loud", everything, 1)) + " |")
+    row("Sound against picture, median", middle("late", [case for case in everything if case["sync"]]),
+        lambda late: f"{abs(late):.0f} ms {'behind' if late > 0 else 'ahead'}")  # fmt: skip
+    row("Sharpness (PSNR), median", middle("sharp", everything), "{:.1f} dB".format)
+    row("Loudness, median", middle("loud", everything), "{:.1f} dB".format)
     print("| Processor time, all cases | " + " | ".join(f"{sum(case[who]['cpu'] or 0 for case in everything):.0f} s" for who in WHO) + " |")
     print("\n## By format\n\n| | Cases | " + " | ".join(name for _, name in results) + " |\n" + "| --- " * (len(results) + 2) + "|")
     for area in dict.fromkeys(case["area"] for case in everything):

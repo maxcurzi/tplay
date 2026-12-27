@@ -6,7 +6,7 @@ someone who watches and listens?
 
 ```bash
 cargo build --release
-python3 tests/regression/run.py check target/release/tplay report.md --ffmpeg
+python3 tests/regression/run.py check target/release/tplay report.md --ffmpeg --without=he-aac
 ```
 
 `--ffmpeg` says that this tplay has FFmpeg built in, so every format has to play. `report.md` lists every case that differs, and how. The first run makes the clips
@@ -31,8 +31,9 @@ sudo apt-get install -y ffmpeg pulseaudio pulseaudio-utils libasound2-plugins py
     gpac mencoder mjpegtools fdkaac webp libavif-bin libjxl-tools imagemagick lame vorbis-tools opus-tools flac
 ```
 
-A clip whose program is missing is left out, and the run says so. The HE-AAC clips
-need an fdk-aac that can make them; Ubuntu's can't.
+`check` fails if a clip can't be made, as its cases would go unnoticed otherwise. Where that
+is to be expected, name them: the HE-AAC clips need an fdk-aac that can make them, and Ubuntu's
+can't, so there it takes `--without=he-aac`.
 
 ## How it knows
 

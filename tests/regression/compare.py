@@ -312,10 +312,13 @@ SECTIONS = {"new": "Worse or different", "ffmpeg": "Missing: plays only with FFm
             "accepted": "Different on purpose", "better": "Better", "both": "Fail in both"}  # fmt: skip
 
 
-def main(old, new, report_file=None, ffmpeg=False):
+def main(old, new, report_file=None, ffmpeg=False, missing=()):
+    """Prints how two runs compare, and returns the exit code. `missing` are cases that
+    should have been played, but weren't."""
     entries = accepted(ffmpeg)
     out, same, compared, left = {key: [] for key in SECTIONS}, 0, 0, []
     late, cpu = [], []
+    out["new"] += [(name, "wasn't played", "its clip could not be made", None) for name in missing]
     for case in cases.all_cases():
         if unplayed(new, case):
             out["new"].append((case.name, "could not be checked", unplayed(new, case), None))
