@@ -559,6 +559,29 @@ def quits_while_opening_youtube():
         assert not left, f"{key!r}: what yt-dlp started is still running"
 
 
+@check
+def says_that_yt_dlp_is_old():
+    if WINDOWS:
+        raise Skipped("needs a program to stand in for yt-dlp")
+    folder = pathlib.Path(tempfile.mkdtemp(dir=FOLDER))
+    fake = folder / "yt-dlp"
+    fake.write_text(
+        "#!/bin/sh\n"
+        '[ "$1" = --version ] && echo 2023.03.04 && exit\n'
+        "echo 'WARNING: [youtube] HTTP Error 400: Bad Request. Retrying (1/3)...' >&2\n"
+        "echo 'ERROR: [youtube] x: Requested format is not available. Use --list-formats' >&2\n"
+        "exit 1\n"
+    )
+    fake.chmod(0o755)
+    path = f"{folder}{os.pathsep}{os.environ['PATH']}"
+    run = Run(["https://www.youtube.com/watch?v=x"], seconds=10, from_start=True, env={"PATH": path})
+    said = re.sub(r"\s+", " ", run.text())
+    assert run.exit == 1, f"exit code {run.exit}"
+    assert "Requested format is not available." in said, f"said {said[-300:]!r}"
+    assert "from 2023.03.04, probably too old for YouTube. Update it: yt-dlp -U" in said, f"said {said[-300:]!r}"
+    assert "Retrying" not in said, f"said {said[-300:]!r}"
+
+
 # ---------------------------------------------------------------------- running
 
 

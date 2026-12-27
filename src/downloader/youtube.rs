@@ -9,7 +9,7 @@ use crate::common::{errors::MyError, sync::Cancel};
 use std::fs::File;
 use std::io::{ErrorKind, Read, Seek};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::{self, TempPath};
 
 /// Direct URLs for a YouTube video, as returned by `yt-dlp -g`.
@@ -61,7 +61,8 @@ pub fn get_streaming_url(
     let (status, stderr) = run(cmd.arg(url), stdout.try_clone()?, cancel)?;
     if !status.success() {
         return Err(MyError::Application(format!(
-            "yt-dlp failed to extract URL: {stderr}"
+            "yt-dlp failed to extract URL: {}",
+            reason(&stderr)
         )));
     }
 
@@ -131,9 +132,78 @@ pub fn download_video(
         Ok(temp_file_path)
     } else {
         Err(MyError::Application(format!(
-            "Error downloading video: {stderr}"
+            "can't open this YouTube video.\nyt-dlp says: {}\n{}",
+            reason(&stderr),
+            advice(&stderr, version(cancel).as_deref(), days_since_1970())
         )))
     }
+}
+
+/// Why yt-dlp failed, out of all that it wrote to stderr: its last error, without
+/// the advice about its own options.
+fn reason(stderr: &str) -> &str {
+    let lines = || stderr.lines().map(str::trim).filter(|l| !l.is_empty());
+    let line = lines()
+        .filter_map(|line| line.strip_prefix("ERROR: "))
+        .last()
+        .or_else(|| lines().last())
+        .unwrap_or("nothing");
+    ["; please report this issue", " Use --"]
+        .iter()
+        .fold(line, |line, tail| line.split(tail).next().unwrap_or(line))
+}
+
+/// What the user can do about it. `version` is yt-dlp's, which is its date.
+fn advice(stderr: &str, version: Option<&str>, today: u64) -> String {
+    /// yt-dlp itself starts to warn at this age.
+    const OLD: u64 = 90;
+    /// (It refuses when a package manager installed it, and those are often behind.)
+    const UPDATE: &str = "yt-dlp -U\n\
+                          If that refuses, get the current one: \
+                          https://github.com/yt-dlp/yt-dlp/wiki/Installation";
+
+    let reason = reason(stderr).to_lowercase();
+    if ["cookie", "decrypt", "unsupported browser"]
+        .iter()
+        .any(|word| reason.contains(word))
+    {
+        return "It couldn't read the browser's cookies. Try without them: -b none, or name \
+                another browser, such as -b edge"
+            .to_string();
+    }
+    if let Some(version) = version
+        && let Some(date) = days(version)
+        && today.saturating_sub(date) > OLD
+    {
+        return format!(
+            "Your yt-dlp is from {version}, probably too old for YouTube. Update it: {UPDATE}"
+        );
+    }
+    if stderr.contains("JavaScript runtime") {
+        return "yt-dlp needs Deno for YouTube. Install it: https://deno.com".to_string();
+    }
+    format!("If other videos fail too, update yt-dlp: {UPDATE}")
+}
+
+/// yt-dlp's version, such as `2026.12.12`.
+fn version(cancel: &Cancel) -> Option<String> {
+    let mut stdout = tempfile::tempfile().ok()?;
+    let mut command = Command::new("yt-dlp");
+    let (status, _) = run(command.arg("--version"), stdout.try_clone().ok()?, cancel).ok()?;
+    let version = read_back(&mut stdout).ok()?;
+    status.success().then(|| version.trim().to_string())
+}
+
+/// The days from 1970 to a version of yt-dlp, give or take a few.
+fn days(version: &str) -> Option<u64> {
+    let mut parts = version.split('.').map(|part| part.parse::<u64>().ok());
+    let (year, month, day) = (parts.next()??, parts.next()??, parts.next()??);
+    Some(year.checked_sub(1970)? * 1461 / 4 + month.checked_sub(1)? * 61 / 2 + day)
+}
+
+fn days_since_1970() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |now| now.as_secs() / 86400)
 }
 
 /// Runs yt-dlp to its end, with its output going to `stdout`; returns how it
@@ -157,9 +227,8 @@ fn run(
     std::os::unix::process::CommandExt::process_group(command, 0);
     let mut child = command.spawn().map_err(|e| match e.kind() {
         ErrorKind::NotFound => MyError::Application(
-            "yt-dlp is not installed.
-To view YouTube videos Please install it and try again.
-See https://github.com/yt-dlp/yt-dlp/wiki/Installation"
+            "YouTube links need yt-dlp, which is not installed.\n\
+             See https://github.com/yt-dlp/yt-dlp/wiki/Installation"
                 .to_string(),
         ),
         _ => MyError::Application(format!("Failed to run yt-dlp: {e}")),
@@ -200,6 +269,54 @@ fn read_back(file: &mut File) -> Result<String, MyError> {
     file.rewind()?;
     file.read_to_end(&mut bytes)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(test)]
+mod advice_tests {
+    use super::*;
+
+    const TODAY: u64 = 20_814; // 2026-12-27
+    const FORMAT: &str = "\
+[youtube] x: Downloading webpage
+WARNING: [youtube] YouTube said: ERROR - Precondition check failed.
+WARNING: [youtube] Unable to download API page: HTTP Error 400: Bad Request; please report this
+ERROR: [youtube] x: Requested format is not available. Use --list-formats for a list of formats
+";
+
+    #[test]
+    fn test_reason_is_the_error_alone() {
+        assert_eq!(
+            reason(FORMAT),
+            "[youtube] x: Requested format is not available."
+        );
+        assert_eq!(
+            reason("ERROR: no signature; please report this issue on x"),
+            "no signature"
+        );
+        assert_eq!(reason("Traceback\nKeyError: 1\n"), "KeyError: 1");
+        assert_eq!(reason(""), "nothing");
+    }
+
+    #[test]
+    fn test_advice_fits_the_cause() {
+        let advice = |stderr, version| advice(stderr, version, TODAY);
+        assert!(advice(FORMAT, Some("2023.03.04")).contains("from 2023.03.04, probably too old"));
+        for version in [
+            Some("2026.12.12"),
+            Some("2026.12.12.232323"),
+            Some("?"),
+            None,
+        ] {
+            assert!(advice(FORMAT, version).starts_with("If other videos fail too"));
+        }
+        let no_deno = format!("WARNING: No supported JavaScript runtime could be found.\n{FORMAT}");
+        assert!(advice(&no_deno, Some("2026.12.12")).contains("Deno"));
+        let cookies = "ERROR: could not find firefox cookies database in 'x'";
+        assert!(advice(cookies, Some("2023.03.04")).contains("-b none"));
+        // Here the cookies are only yt-dlp's own advice.
+        let sign_in = "ERROR: [youtube] x: Sign in. Use --cookies-from-browser or --cookies";
+        assert!(!advice(sign_in, Some("2026.12.12")).contains("-b none"));
+    }
 }
 
 #[cfg(all(test, unix))]

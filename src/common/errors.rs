@@ -30,6 +30,18 @@ pub enum MyError {
     Audio(String),
 }
 
+impl MyError {
+    /// What went wrong, without the kind of error in front.
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Application(message)
+            | Self::Pipeline(message)
+            | Self::Terminal(message)
+            | Self::Audio(message) => message,
+        }
+    }
+}
+
 impl From<MyError> for io::Error {
     fn from(error: MyError) -> Self {
         io::Error::new(io::ErrorKind::Other, error.to_string())
