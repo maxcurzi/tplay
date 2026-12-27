@@ -829,11 +829,10 @@ def make(folder, names=None, workers=os.cpu_count()):
             return
         out.parent.mkdir(parents=True, exist_ok=True)
         # Under another name until it is complete.
-        partial = out.parent / f"partial {out.name}" if out.suffix else out
+        partial = out.parent / f"partial {out.name}"
         try:
             CLIPS[name].make(maker, partial.absolute())
-            if partial != out:
-                partial.rename(out)
+            partial.rename(out)
         except (subprocess.CalledProcessError, OSError) as error:
             partial.unlink(missing_ok=True)
             said = getattr(error, "stderr", None) or str(error).encode()

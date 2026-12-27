@@ -178,7 +178,7 @@ def differences(case, old, new):
             if statistics.mean(off) > (40 if told is None and case.clip.kind != "image" else 6):
                 colors.append((settled, f"by {statistics.mean(off):.0f} on average, {max(off)} at most (of 255)"))
         x, y = "".join(same[4:]), "".join(rest[4:])
-        if told is not None and apart < 0.01 and x and len(x) == len(y) and (other := sum(map(unlike, x, y)) / len(x)) > 0.35:
+        if apart < (0.01 if told is not None else 0.05) and x and len(x) == len(y) and (other := sum(map(unlike, x, y)) / len(x)) > 0.35:
             characters.append(other)
     if characters:
         add("characters are different", f"{statistics.median(characters):.0%} of them")
@@ -270,7 +270,11 @@ def closest(case, old, new, entries):
     `entries` accept counts only between runs that are equal otherwise."""
     runs = [old[case.name], *(old[name] for i in range(2, 9) if (name := f"{case.name}~{i}") in old)]
     found = [(run, differences(case, run, new[case.name])) for run in runs]
-    return min(found, key=lambda pair: (sum(known(entries, case.name, what) is None for what, _ in pair[1]), len(pair[1])))
+
+    def failures(problems):
+        return sum(not (entry := known(entries, case.name, what)) or bool(entry.get("needs ffmpeg")) for what, _ in problems)
+
+    return min(found, key=lambda pair: (failures(pair[1]), len(pair[1])))
 
 
 def gains(case, old, new, problems):

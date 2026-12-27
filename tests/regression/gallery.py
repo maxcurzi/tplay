@@ -20,6 +20,7 @@ for what is different, but neither better nor worse.
 
 import argparse
 import concurrent.futures
+import hashlib
 import html
 import json
 import pathlib
@@ -27,6 +28,7 @@ import re
 import shutil
 import statistics
 import subprocess
+import sys
 import threading
 
 import cases
@@ -74,6 +76,7 @@ def save(case, seen, folder):
     big = show.area(case.name) == "Text modes and options"
     width, height = (show.WIDTH * 2, show.HEIGHT * 2) if big else (show.WIDTH, show.HEIGHT)
     file = folder / slug(case.name)
+    file.with_name(file.name + ".json").unlink(missing_ok=True)  # (Written last: without it, there is no recording.)
     channel = 0 if any((kept["sound"][1][:, 0] ** 2).mean() > 1e-6 for _, kept in seen if len(kept["sound"][1])) else 1
     sound = show.both_sounds(seen, seconds, channel)
     (np.clip(sound, -1, 1) * 32767).astype(np.int16).tofile(file.with_name(file.name + ".pcm"))
@@ -110,8 +113,18 @@ def verdict(case, data, baseline):
     return how, [line for line in said if line.lower() != why.lower()], why, x is not data["old"]
 
 
+def same_players(players, folder):
+    """Stops when the folder has recordings of other builds."""
+    now = "".join(f"{hashlib.sha256(player.read_bytes()).hexdigest()}\n" for player in players)
+    file = folder / "players.txt"
+    if any(folder.glob("*.json")) and (not file.exists() or file.read_text() != now):
+        sys.exit(f"{folder} has recordings of other builds. Take another folder.")
+    file.write_text(now)
+
+
 def record(players, folder, parts):
     folder.mkdir(parents=True, exist_ok=True)
+    same_players(players, folder)
     baseline = compare.load(run.BASELINE)
     chosen = run.selected(parts)
     paths, problems = corpus.make(run.FOLDER.absolute(), sorted({case.clip.name for case in chosen}))
@@ -123,6 +136,10 @@ def record(players, folder, parts):
     def done(case):
         file = folder / f"{slug(case.name)}.json"
         return json.loads(file.read_text()) if file.exists() else None
+
+    def is_worse(case):
+        data = done(case)
+        return data is not None and verdict(case, data, baseline)[0] == "worse"
 
     def one(case):
         for attempt in range(3):
@@ -146,16 +163,18 @@ def record(players, folder, parts):
         several([case for case in left if case.alone], 1)
         if not parts:
             for _ in range(2):  # what differs only once was the computer being busy
-                again = [case for case in chosen if verdict(case, done(case), baseline)[0] == "worse"]
+                again = [case for case in chosen if is_worse(case)]
                 print(f"again: {len(again)} cases")
                 for case in again:
                     before = {file: file.read_bytes() for file in folder.glob(f"{slug(case.name)}.*") if file.stem == slug(case.name)}
                     one(case)
-                    if verdict(case, done(case), baseline)[0] == "worse":
+                    if done(case) is None or is_worse(case):
                         for file, content in before.items():
                             file.write_bytes(content)
     finally:
         server.close()
+    if missing := [case.name for case in chosen if not done(case)]:
+        print(f"not recorded, run this again: {', '.join(missing)}")
 
 
 def measured(case, seen):
@@ -211,7 +230,8 @@ def join(some, folder, out):
         whole[: len(samples)] = samples[: len(whole)]
         sound.append(whole)
         at += frames
-    listing.write_text("".join(f"file '{folder.absolute()}/{slug(case.name)}.mp4'\n" for case, _ in some))
+    quoted = str(folder.absolute()).replace("'", "'\\''")
+    listing.write_text("".join(f"file '{quoted}/{slug(case.name)}.mp4'\n" for case, _ in some))
     np.concatenate(sound).tofile(raw)
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", listing, "-f", "s16le", "-ar", str(pattern.RATE),
                     "-ac", "2", "-i", raw, "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "libmp3lame", "-joint_stereo", "0",
@@ -223,13 +243,15 @@ def join(some, folder, out):
     return starts
 
 
-def page(folder, report, asked):
+def page(folder, finished, asked):
+    if folder.resolve().is_relative_to(finished.resolve()):
+        sys.exit("The page can't take the place of the recordings.")
     baseline = compare.load(run.BASELINE)
     notes = json.loads(pathlib.Path(asked.notes).read_text()) if asked.notes else []
     recorded = [(case, json.loads(file.read_text())) for case in cases.all_cases()
                 if (file := folder / f"{slug(case.name)}.json").exists()]  # fmt: skip
-    if report.exists():
-        shutil.rmtree(report)
+    report = finished.with_name(f"partial {finished.name}")  # until it is complete
+    shutil.rmtree(report, ignore_errors=True)
     (report / "media").mkdir(parents=True)
     out, number = {}, 0
     for title in dict.fromkeys(show.area(case.name) for case, _ in recorded):
@@ -259,7 +281,10 @@ def page(folder, report, asked):
     (report / "index.html").write_text(text)
     counts = {how: sum(entry["how"] == how for entry in out.values()) for how in (*show.RESULTS, "mixed")}
     size = sum(file.stat().st_size for file in report.rglob("*") if file.is_file())
-    print(f"{report}: {len(out)} cases, {counts}, {size / 1e6:.0f} MB")
+    if finished.exists():
+        shutil.rmtree(finished)
+    report.rename(finished)
+    print(f"{finished}: {len(out)} cases, {counts}, {size / 1e6:.0f} MB")
 
 
 def main():
