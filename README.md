@@ -104,7 +104,7 @@ Being a Rust crate, you will need to have Rust 1.88 or later installed on your s
 
 The following dependencies are also required:
 - [FFmpeg](https://ffmpeg.org/download.html) (development libraries) — Tested with FFmpeg 6.1, 7.1 and 8.x (Linux) and 9.x (macOS/Homebrew, Windows/MSYS2). YouTube videos play without stalling in fast-motion scenes with FFmpeg 8.1 or later; older versions play them, but YouTube's throttling can pause playback in places
-- Optional dependency for YouTube playback support: [yt-dlp](https://github.com/yt-dlp/yt-dlp/wiki/installation). Keep it up to date: YouTube changes often, and an old version stops working
+- Optional dependency for YouTube playback support: [yt-dlp](https://github.com/yt-dlp/yt-dlp/wiki/installation), which itself needs [Deno](https://docs.deno.com/runtime/getting_started/installation/) for YouTube. Keep it up to date: YouTube changes often, and an old version stops working
 
 They can all be installed with a package manager; see below for Ubuntu, macOS and Windows.
 
@@ -215,7 +215,7 @@ Download **[tplay-windows-x64.zip](https://github.com/maxcurzi/tplay/releases/la
 .\tplay.exe <media> [options]
 ```
 
-It brings its own FFmpeg, so there is nothing else to install. For YouTube, put [yt-dlp.exe](https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe) in the same folder. Windows may warn that it doesn't know the publisher (the program isn't signed): choose "More info", then "Run anyway".
+It brings its own FFmpeg, so there is nothing else to install. For YouTube, put [yt-dlp.exe](https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe) in the same folder, and `deno.exe` from [this zip](https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip), which yt-dlp needs. Windows may warn that it doesn't know the publisher (the program isn't signed): choose "More info", then "Run anyway".
 
 ### Arch Linux
 
@@ -396,11 +396,11 @@ Press a key to switch, or start in one with `--mode`.
 | `6` | Shaded blocks (`░▒▓█`) |
 | `7`, `8` | Black and white, in blocks or in dots |
 | `9` | Braille patterns |
-| `v` | Real pixels, whatever the size of the font (experimental; `--mode 10`). Needs a terminal with the kitty graphics protocol: kitty, Ghostty or WezTerm |
+| `v` | Real pixels, whatever the size of the font (experimental; `--mode 10`). Needs a terminal with the kitty graphics protocol: kitty, Ghostty or WezTerm (not Windows Terminal) |
 
 The smaller the font, the finer the picture. In mode `5` and with small characters it comes close to real video.
 
-Real pixels reach the terminal through shared memory, or over ssh through the connection, which is slower. To choose yourself, set `TPLAY_PIXELS_VIA` to `shm`, `file` (a temporary file) or `direct` (through the connection).
+Real pixels reach the terminal through shared memory, or over ssh through the connection, which is slower. To choose yourself, set `TPLAY_PIXELS_VIA` to `shm`, `file` (a temporary file) or `direct` (through the connection). On Windows, that also skips asking whether the terminal can show them.
 
 # Sound
 On Linux, sound goes to ALSA's default device. That is also how it gets to PipeWire and PulseAudio: if there is no sound, check that `pipewire-alsa` (or `pulseaudio-alsa`, or on Debian and Ubuntu `libasound2-plugins`) is installed, as it is on most desktops. Without any sound device, tplay plays on in silence.

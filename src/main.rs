@@ -201,7 +201,11 @@ fn take_piped_input() -> std::io::Result<Box<dyn Read + Send>> {
 }
 
 /// Said when the terminal can't show real pixels, and for how long.
-const NO_PIXELS: &str = " No real pixels in this terminal: they need kitty, Ghostty or WezTerm ";
+const NO_PIXELS: &str = if cfg!(windows) {
+    " No real pixels: this terminal can't show them. The sharpest here is 5 "
+} else {
+    " No real pixels in this terminal: they need kitty, Ghostty or WezTerm "
+};
 const NOTICE_TIME: Duration = Duration::from_secs(4);
 
 /// What the keys have set, as far as the player doesn't keep track of it.

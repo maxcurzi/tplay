@@ -236,7 +236,8 @@ class Run:
                 at, data = output.get(timeout=0.01)
                 self.chunks.append([at, data])
                 received += len(data)
-                if answer and b"\x1b[c" in data:
+                # (Windows' console answers the last request itself, and doesn't pass it on.)
+                if answer and (b"\x1b_Gi=2" if WINDOWS else b"\x1b[c") in data:
                     terminal.write(answer)
                 if zero is None and received > 1500:  # more than preparing the screen takes
                     zero = at
@@ -408,8 +409,6 @@ def pictures_sent(run, start, end=1e9):
 
 @check
 def real_pixels():
-    if WINDOWS:
-        raise Skipped("the terminal can't be asked there")
     # As over ssh: it can't open what is on this computer, but shows pictures.
     remote = b"\x1b_Gi=1;EBADF:no\x1b\\\x1b_Gi=2;OK\x1b\\\x1b[?62;c"
     run = Run([CLIP], [(1, b"v"), (3, b"5")], 5, answer=remote)
@@ -423,8 +422,6 @@ def real_pixels():
 
 @check
 def no_real_pixels():
-    if WINDOWS:
-        raise Skipped("the terminal can't be asked there")
     run = Run([CLIP], [(1, b"v")], 7, answer=b"\x1b[?62;c")
     assert pictures_sent(run, 0) == 0, "sent pictures to a terminal that can't show them"
     assert "No real pixels" in run.screen(3).row(0), "doesn't say why there are no pictures"

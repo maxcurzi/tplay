@@ -12,6 +12,8 @@ Choose "More info", then "Run anyway".
 YOUTUBE
 Download yt-dlp.exe and put it in this folder, next to tplay.exe:
    https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe
+It needs deno.exe. Unpack this zip into the same folder:
+   https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip
 Then:   .\tplay.exe https://www.youtube.com/watch?v=aqz-KE-bpKQ
 If YouTube stops working one day, download a newer yt-dlp.exe.
 
