@@ -123,6 +123,7 @@ def clip(name, options="", kind="video", length=SECONDS, sound=True, video=None,
     Clip(name, make, kind, length, **about)
 
 
+RECIPE = "2"  # one more whenever a clip that exists is made in another way (and its cases go into the baseline again)
 H264 = "-c:v libx264 -preset veryfast -pix_fmt yuv420p"
 H265 = "-c:v libx265 -preset ultrafast -x265-params log-level=error -pix_fmt yuv420p"
 VP9 = "-c:v libvpx-vp9 -deadline realtime -cpu-used 8 -b:v 1M -pix_fmt yuv420p"
@@ -814,7 +815,11 @@ CLIPS["size/changes-midway.ts"].make = make_changing
 
 def make(folder, names=None, workers=os.cpu_count()):
     """Makes the clips that aren't there yet. Returns the paths by name, and what went wrong."""
+    marker, there = pathlib.Path(folder) / "recipe.txt", pathlib.Path(folder) / "masters"
+    if there.exists() and (not marker.exists() or marker.read_text() != RECIPE):
+        sys.exit(f"The clips in {folder} were made in another way than the baseline's. Delete that folder.")
     maker = Maker(folder)
+    marker.write_text(RECIPE)
     names = list(CLIPS) if names is None else names
     # (First, so that no two clips make the same one.)
     for length, dimensions in ((6, {}), (LONG, long_video), (30, {}), (2, dict(fps=10))):

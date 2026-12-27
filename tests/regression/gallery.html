@@ -175,7 +175,7 @@ function numbers(){
   $('#numbers').innerHTML='<thead><tr><th></th><th>Old</th><th>New</th></tr></thead><tbody>'+rows.map(([n,k,f])=>[n,...WHO.map(w=>f(now[w][k]))]).filter(r=>r[1]||r[2]).map(r=>`<tr>${r.map(v=>`<td>${esc(v||'none')}</td>`).join('')}</tr>`).join('')+'</tbody>'
 }
 // The measurements of all cases, as dots.
-const median=l=>{l=l.toSorted?l.toSorted((a,b)=>a-b):[...l].sort((a,b)=>a-b);return l.length?l[l.length>>1]:null}
+const median=l=>{l=l.toSorted?l.toSorted((a,b)=>a-b):[...l].sort((a,b)=>a-b);const h=l.length>>1;return l.length?(l.length%2?l[h]:(l[h-1]+l[h])/2):null}
 const both=c=>c.how!=='both'&&WHO.every(w=>c[w].exit===null||c[w].exit===0)
 const METRICS={
   late:{name:'Sound against picture',from:-400,to:400,ticks:[-400,-200,0,200,400],tick:v=>v?`${Math.abs(v)} ms ${v<0?'early':'late'}`:'in sync',f:late,use:c=>c.sync,say:'How far the sound is from the picture while a file plays from start to end. At the line in the middle they are together. The virtual sound device adds the same delay to both versions.'},

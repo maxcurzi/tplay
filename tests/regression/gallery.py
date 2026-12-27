@@ -110,12 +110,14 @@ def save(case, seen, folder):
 def verdict(case, data, baseline):
     """How the new version did, compared with the old one's run right before it, or with the
     one of the baseline that is the closest, as some cases don't always go the same way.
-    (Both are taken to have FFmpeg.)"""
+    That is only asked if the old version here does what the baseline's did: it may be another
+    one. (Both are taken to have FFmpeg.)"""
     entries = compare.accepted(ffmpeg=True)
     number = next(i for i in range(1, 99) if i == 1 or f"{case.name}~{i}" not in baseline)
     runs = {name: seen for name, seen in baseline.items() if name.split("~")[0] == case.name}
     runs[f"{case.name}~{number}" if case.name in runs else case.name] = data["old"]
-    x, problems = compare.closest(case, runs, {case.name: data["new"]}, entries)
+    alike = case.name in baseline and not compare.closest(case, baseline, {case.name: data["old"]}, [])[1]
+    x, problems = compare.closest(case, runs if alike else {case.name: data["old"]}, {case.name: data["new"]}, entries)
     here = compare.differences(case, data["old"], data["new"])
     unknown = [sum(compare.known(entries, case.name, what) is None for what, _ in found) for found in (here, problems)]
     if unknown[0] <= unknown[1]:

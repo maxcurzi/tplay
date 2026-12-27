@@ -99,8 +99,10 @@ def play(tplay, results_file, parts=(), names=None, workers=None):
 def check(tplay, report=None, ffmpeg=False, without=()):
     import compare
 
-    old, results_file = compare.load(BASELINE), FOLDER.parent / "regression.json"
-    results_file.unlink(missing_ok=True)
+    old = compare.load(BASELINE)
+    FOLDER.parent.mkdir(parents=True, exist_ok=True)
+    # (Its own while it runs: another check may be playing another tplay.)
+    results_file = FOLDER.parent / f"regression-{os.getpid()}.json"
     new = play(tplay, results_file)
     # What differs only once was the computer being busy.
     for _ in range(2):
@@ -113,6 +115,7 @@ def check(tplay, report=None, ffmpeg=False, without=()):
         still = set(compare.unexpected(old, again, ffmpeg))
         new = again | {name: first[name] for name in still & set(first)}
     results_file.write_text(json.dumps(new, default=float))
+    results_file.replace(FOLDER.parent / "regression.json")
     missing = [case.name for case in cases.all_cases() if case.name in old and case.name not in new]
     missing = [name for name in missing if not any(fits(name, part) for part in without)]
     return compare.main(old, new, report, ffmpeg, missing)
