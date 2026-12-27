@@ -5,9 +5,11 @@ goes to a PulseAudio device of its own that is recorded. No sound card is needed
 """
 
 import base64
+import contextlib
 import os
 import pathlib
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -37,7 +39,8 @@ class SoundServer:
         self.folder = pathlib.Path(tempfile.mkdtemp(prefix="tplay-sound-"))
         self.address = f"unix:{self.folder}/socket"
         self.env = {**os.environ, "PULSE_SERVER": self.address, "HOME": str(self.folder),
-                    "XDG_RUNTIME_DIR": str(self.folder), "PULSE_STATE_PATH": str(self.folder)}  # fmt: skip
+                    "XDG_RUNTIME_DIR": str(self.folder), "PULSE_STATE_PATH": str(self.folder),
+                    "PIPEWIRE_DEBUG": "0"}  # fmt: skip  (mpv tries PipeWire first, which writes its errors on the screen)
         self.process = subprocess.Popen(
             ["pulseaudio", "-n", "--daemonize=no", "--exit-idle-time=-1", "--use-pid-file=no", "--disable-shm=yes",
              "-L", f"module-native-protocol-unix socket={self.folder}/socket auth-anonymous=1"],
@@ -47,6 +50,7 @@ class SoundServer:
                 break
             time.sleep(0.1)
         else:
+            self.close()
             raise RuntimeError("PulseAudio doesn't start")
         # Programs that use ALSA play through it, too.
         self.alsa = self.folder / "alsa.conf"
@@ -56,6 +60,7 @@ class SoundServer:
     def close(self):
         self.process.terminate()
         self.process.wait()
+        shutil.rmtree(self.folder, ignore_errors=True)
 
 
 class Recording:
@@ -115,6 +120,28 @@ def take_picture(keys, payload):
     return data[: width * height * 3].reshape(height, width, 3)
 
 
+def without_bars(rgb):
+    """A picture without the black bars around it. (Nothing in the pattern is quite black over its whole width.)"""
+    lit = rgb.any(2)
+    rows, columns = np.flatnonzero(lit.any(1)), np.flatnonzero(lit.any(0))
+    return rgb[rows[0] : rows[-1] + 1, columns[0] : columns[-1] + 1] if len(rows) else rgb
+
+
+def kill(pid, feeds):
+    """Ends a program that goes on. Returns what it used of the processor. If it `feeds`
+    tplay, tplay goes first: then it ends by itself, and what tplay used counts as its own."""
+    with contextlib.suppress(OSError):
+        for child in pathlib.Path(f"/proc/{pid}/task/{pid}/children").read_text().split() if feeds else ():
+            os.kill(int(child), signal.SIGKILL)
+        for _ in range(100 if feeds else 0):
+            if (ended := os.wait4(pid, os.WNOHANG))[0]:
+                return ended[2]
+            time.sleep(0.01)
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(pid, signal.SIGKILL)
+    return os.wait4(pid, 0)[2]
+
+
 def stage(pressed, at):
     """How many keys have had their effect at a time (None: one is just having it)."""
     return None if any(0 <= at - key <= 0.4 for key in pressed) else sum(key < at for key in pressed)
@@ -124,8 +151,9 @@ EMPTY = (" ", None, None)
 
 
 def cells_as_picture(screen):
-    """The colors of the characters on a screen, two rows of pixels per character, without
-    the empty space around them. And the characters, row by row."""
+    """The colors of the characters on a screen, two rows of pixels per character, and
+    the characters, row by row. First without the empty space around them, then with it:
+    in some modes, what is dark in the picture is empty, too."""
     black = (0, 0, 0)
     used = [(x, y) for y, row in enumerate(screen.cells) for x, cell in enumerate(row) if cell != EMPTY]
     left, right = (min(x for x, _ in used), max(x for x, _ in used) + 1) if used else (0, screen.width)
@@ -140,8 +168,8 @@ def cells_as_picture(screen):
                 out[y * 2, x], out[y * 2 + 1, x] = bg, fg
             else:
                 out[y * 2 : y * 2 + 2, x] = bg if character == " " else fg
-    characters = ["".join(character for character, *_ in row[left:right]) for row in screen.cells[top:bottom]]
-    return out[top * 2 : bottom * 2, left:right], characters
+    return [(out[y0 * 2 : y1 * 2, x0:x1], ["".join(character for character, *_ in row[x0:x1]) for row in screen.cells[y0:y1]])
+            for x0, x1, y0, y1 in ((left, right, top, bottom), (0, screen.width, 0, screen.height))]  # fmt: skip
 
 
 def closeness(rgb, seconds):
@@ -201,7 +229,8 @@ def watch(tplay, arguments, server, *, keys=(), seconds=9.0, length=6.0, pixels=
             output.append((time.monotonic(), data))
         ended.append(time.monotonic())
 
-    threading.Thread(target=read, daemon=True).start()
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
     launched = time.monotonic() + 0.3
     zero, asked, taken, rest, question = None, False, 0, b"", b""
     text, pictures, shown_seconds = [], [], set()
@@ -209,9 +238,14 @@ def watch(tplay, arguments, server, *, keys=(), seconds=9.0, length=6.0, pixels=
     pressed = [at for at, _ in keys]
     state = {"exit": None}
 
-    def saw(at, rgb, characters=()):
-        """Notes what a picture says."""
+    def saw(at, *ways):
+        """Notes what a picture says. `ways` are ways to look at it, and the first that can be read counts."""
+        rgb, characters = next((way for way in ways if pattern_shown and pattern.read_picture(way[0])[0] is not None), ways[0])
         told, colors = pattern.read_picture(rgb) if pattern_shown else (None, None)
+        if pattern_shown and told is None and characters:
+            told, colors = pattern.read_picture(rgb := without_bars(rgb))
+        if not pattern_shown:
+            lit.append([round(at, 2), round(float((rgb.max(2) > 60).mean() * 100), 1)])
         entry = [at, None if told is None else round(told, 2)]
         # Once a second, and after each key, how good it is.
         key = int(told + 0.02) if told is not None else -1 - int(at), stage(pressed, at)
@@ -227,7 +261,7 @@ def watch(tplay, arguments, server, *, keys=(), seconds=9.0, length=6.0, pixels=
         if keep is not None:
             keep.setdefault("pictures", []).append([list(row) for row in screen.cells] if characters else rgb.copy())
 
-    looks = []
+    looks, lit = [], []
     screen = playback.Screen(*size)
     cells_from = [0]
     while True:
@@ -241,15 +275,17 @@ def watch(tplay, arguments, server, *, keys=(), seconds=9.0, length=6.0, pixels=
             question = (question + data)[-2:]
             data, rest = rest + data, b""
             # Keep a picture's sequence that isn't complete for the next time.
-            start = len(data) - 1 if data.endswith(b"\x1b") and b"\x1b_" not in data else data.rfind(b"\x1b_")
-            if start >= 0 and b"\x1b\\" not in data[start:]:
+            start = data.rfind(b"\x1b_")
+            if start < 0 or b"\x1b\\" in data[start:]:
+                start = len(data) - 1 if data.endswith(b"\x1b") else -1
+            if start >= 0:
                 data, rest = data[:start], data[start:]
             for keys_, payload in PICTURE.findall(data):
                 rgb = take_picture(keys_, payload)
                 if rgb is not None:
                     zero = zero or at
-                    saw(at - zero, rgb)
-            if not pixels and zero is None and data.count(b"\x1b[") > 20:
+                    saw(at - zero, (rgb, ()))
+            if not pixels and zero is None and FRAME_END in data:
                 zero = at
             text.append((at, GRAPHICS.sub(b"", data)))
         if zero is None and now - launched > patience:
@@ -266,8 +302,8 @@ def watch(tplay, arguments, server, *, keys=(), seconds=9.0, length=6.0, pixels=
         _, status, usage = os.wait4(pid, 0)
         state["exit"] = os.waitstatus_to_exitcode(status)
     else:
-        os.kill(pid, signal.SIGKILL)
-        _, _, usage = os.wait4(pid, 0)
+        usage = kill(pid, feeds=bool(piped))
+    reader.join(5)  # (Until it has read the rest, and said when it ended.)
     os.close(fd)
     began, samples = sound.finish()
     zero_ = zero or launched
@@ -305,8 +341,8 @@ def watch(tplay, arguments, server, *, keys=(), seconds=9.0, length=6.0, pixels=
     plain = re.sub(rb"\x1b\[[?0-9;]*[A-Za-z]|\x1b\][^\x07]*\x07", b"", everything).decode("utf-8", "replace")
     message = re.search(r"(No sound:|Error|thread '.*panicked).*", plain, re.S)
     heard = [[round(at + began - zero_, 2), None if where is None else round(where, 3),
-              None if steady is None else round(steady), round(left, 1), round(right, 1)]
-             for at, where, steady, left, right in pattern.read_sound(samples, length)]  # fmt: skip
+              None if steady is None else round(steady), round(left, 1), round(right, 1), None if apart is None else round(apart)]
+             for at, where, steady, left, right, apart in pattern.read_sound(samples, length)]  # fmt: skip
     return {
         "exit": state["exit"],
         "ended": round(ended[0] - zero_, 2) if ended else None,
@@ -314,6 +350,7 @@ def watch(tplay, arguments, server, *, keys=(), seconds=9.0, length=6.0, pixels=
         "message": " ".join(message[0].split())[:300] if message else "",
         "pictures": [[round(at, 3), told] for at, told in pictures],
         "looks": looks,
+        "lit": lit,
         "sound": heard,
         "subtitles": subtitles,
         "cpu": round(usage.ru_utime + usage.ru_stime, 2),

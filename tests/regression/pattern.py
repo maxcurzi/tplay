@@ -109,7 +109,8 @@ def read_picture(rgb):
 def read_sound(samples, seconds, rate=RATE, window=4800, step=2400):
     """What stereo samples (n x 2, floats) say, 20 times a second: a list of
     (time in the recording, time in the media or None, steady pitch or None,
-    level left, level right), levels in dB."""
+    level left, level right, how much louder the rising tone is on the left than on
+    the right), levels in dB."""
     out = []
     shape = np.hanning(window)
     size = window * 4
@@ -127,15 +128,15 @@ def read_sound(samples, seconds, rate=RATE, window=4800, step=2400):
     for start in range(0, len(samples) - window + 1, step):
         part = samples[start : start + window]
         level = 20 * np.log10(np.sqrt((part**2).mean(0)) + 1e-6)
-        position = steady = None
+        position = steady = apart = None
         if level.max() > -60:
-            spectrum = np.abs(np.fft.rfft(part * shape[:, None], size, axis=0)).sum(1)
-            total = spectrum.max()
-            pitch, strength = peak(spectrum, low, high)
-            if strength > 0.1 * total:
+            left, right = np.abs(np.fft.rfft(part * shape[:, None], size, axis=0)).T
+            pitch, strength = peak(left, low, high)
+            if strength > 0.1 * max(left.max(), right.max()):
                 position = (pitch - LOW) * seconds / SPAN
-            pitch, strength = peak(spectrum, steady_low, steady_high)
-            if strength > 0.1 * total:
+                apart = float(20 * np.log10(strength / (right[round(pitch / hz)] + 1e-3)))
+            pitch, strength = peak(right, steady_low, steady_high)
+            if strength > 0.1 * max(left.max(), right.max()):
                 steady = pitch
-        out.append(((start + window / 2) / rate, position, steady, float(level[0]), float(level[1])))
+        out.append(((start + window / 2) / rate, position, steady, float(level[0]), float(level[1]), apart))
     return out

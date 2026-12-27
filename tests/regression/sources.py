@@ -121,7 +121,11 @@ def offer(source, file):
                     pipe.write_bytes(file.read_bytes())
 
             threading.Thread(target=feed, daemon=True).start()
-            yield [pipe], None, {}
+            try:
+                yield [pipe], None, {}
+            finally:
+                # If nobody has opened it, `feed` still waits for that.
+                os.close(os.open(pipe, os.O_RDONLY | os.O_NONBLOCK))
             return
         if source in ("udp", "tcp", "srt", "rtmp"):
             yield from stream(source, file)

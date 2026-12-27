@@ -5,13 +5,17 @@
     python3 tests/regression/run.py play TPLAY RESULTS.json [case ...]
     python3 tests/regression/run.py compare OLD.json NEW.json [REPORT.md] [--ffmpeg]
     python3 tests/regression/run.py baseline RESULTS.json [MORE.json ...]
+    python3 tests/regression/run.py accept RESULTS.json "why" case ...
     python3 tests/regression/run.py list [case ...]
 
 `check` plays everything, plays what differs from baseline.json.xz again, and fails if
 it is still worse in a way that accepted.json doesn't name. `--ffmpeg` is for a tplay
-that has FFmpeg built in. It also fails if a case of the baseline could not be played as
-its clip could not be made, unless PART chooses the case (like `case`). `baseline` replaces baseline.json.xz. MORE.json are other runs
-of the same version: where one went differently, both ways count as right. `case` is a part of a name, or a pattern with `*`.
+that has FFmpeg built in. It also fails if a case could not be played as its clip could
+not be made, unless PART chooses the case (like `case`). `baseline` replaces
+baseline.json.xz. MORE.json are other runs of the same version: where one went
+differently, both ways count as right. `accept` is for differences that are meant: what
+the cases did in RESULTS.json counts as right from then on, next to what the old version
+did. `case` is a part of a name, or a pattern with `*`.
 See README.md in this folder.
 """
 
@@ -22,6 +26,7 @@ import lzma
 import os
 import pathlib
 import sys
+import tempfile
 import time
 
 import cases
@@ -37,7 +42,9 @@ def fits(name, part):
 
 
 def selected(parts):
-    return [case for case in cases.all_cases() if not parts or any(fits(case.name, part) for part in parts)]
+    every = cases.all_cases()
+    names = {case.name for case in every}  # (A whole name chooses only that one.)
+    return [case for case in every if not parts or any(case.name == part if part in names else fits(case.name, part) for part in parts)]
 
 
 def play(tplay, results_file, parts=(), names=None, workers=None):
@@ -101,24 +108,64 @@ def check(tplay, report=None, ffmpeg=False, without=()):
 
     old = compare.load(BASELINE)
     FOLDER.parent.mkdir(parents=True, exist_ok=True)
+    by_name = {case.name: case for case in cases.all_cases()}
+    once = []
     # (Its own while it runs: another check may be playing another tplay.)
-    results_file = FOLDER.parent / f"regression-{os.getpid()}.json"
-    new = play(tplay, results_file)
-    # What differs only once was the computer being busy.
-    for _ in range(2):
-        suspects = compare.unexpected(old, new, ffmpeg)
-        if not suspects:
-            break
-        print(f"again, on their own: {len(suspects)} cases")
-        first = {name: new[name] for name in suspects}
-        again = play(tplay, results_file, names=suspects, workers=2)
-        still = set(compare.unexpected(old, again, ffmpeg))
-        new = again | {name: first[name] for name in still & set(first)}
-    results_file.write_text(json.dumps(new, default=float))
-    results_file.replace(FOLDER.parent / "regression.json")
-    missing = [case.name for case in cases.all_cases() if case.name in old and case.name not in new]
-    missing = [name for name in missing if not any(fits(name, part) for part in without)]
-    return compare.main(old, new, report, ffmpeg, missing)
+    with tempfile.TemporaryDirectory(prefix="regression-", dir=FOLDER.parent) as folder:
+        results_file = pathlib.Path(folder) / "regression.json"
+        new = play(tplay, results_file)
+        # What differs only once was the computer being busy. (But that is no reason to crash.)
+        for _ in range(2):
+            suspects = [name for name in compare.unexpected(old, new, ffmpeg) if not compare.crashed(new[name])]
+            if not suspects:
+                break
+            print(f"again, on their own: {len(suspects)} cases")
+            first = {name: new[name] for name in suspects}
+            again = play(tplay, results_file, names=suspects, workers=2)
+            still = set(compare.unexpected(old, again, ffmpeg))
+            new = again | {name: first[name] for name in still & set(first) if not compare.crashed(again[name])}
+            for name in suspects:
+                if name not in still:
+                    once += [(name, finding) for finding in compare.failures(by_name[name], old, first, ffmpeg)]
+        results_file.write_text(json.dumps(new, default=float))
+        results_file.replace(FOLDER.parent / "regression.json")
+    missing = [name for name in by_name if name not in new and not any(fits(name, part) for part in without)]
+    return compare.main(old, new, report, ffmpeg, missing, once)
+
+
+def save_baseline(kept):
+    data = json.dumps(kept, separators=(",", ":"), default=float).encode()
+    with corpus.whole(BASELINE) as part:
+        part.write_bytes(lzma.compress(data, preset=9 | lzma.PRESET_EXTREME))
+
+
+def accept(results, why, parts):
+    import compare
+
+    old, new, entries = compare.load(BASELINE), compare.load(results), json.loads(compare.ACCEPTED.read_text())
+    names = [case.name for case in selected(parts) if case.name in new]
+    if not parts or not names:
+        sys.exit("Which cases?")
+    for name in names:
+        if "harness" in new[name] or compare.failed(new[name]):
+            sys.exit(f"{name} did not play")
+        old[f"{name}~accepted"] = new[name]
+    for entry in entries:
+        if "recorded" in entry:
+            entry["recorded"] = [name for name in entry["recorded"] if name not in names]
+    entries = [entry for entry in entries if entry.get("recorded") != []]
+    same = next((entry for entry in entries if entry["why"] == why and "recorded" in entry), None)
+    if same:
+        same["recorded"] = sorted({*same["recorded"], *names})
+    else:
+        entries.append({"why": why, "recorded": names})
+    save_baseline(old)
+    # (One line for each part of an entry.)
+    parts = [
+        ",\n".join(f"    {json.dumps(key)}: {json.dumps(value, ensure_ascii=False)}" for key, value in entry.items()) for entry in entries
+    ]
+    compare.ACCEPTED.write_text("[\n" + ",\n".join(f"  {{\n{part}\n  }}" for part in parts) + "\n]\n")
+    print(f"accepted: {', '.join(names)}")
 
 
 def baseline(results, more):
@@ -135,12 +182,13 @@ def baseline(results, more):
             number = next(i for i in range(2, 9) if f"{name}~{i}" not in kept)
             kept[f"{name}~{number}"] = other[name]
             print(f"goes more than one way: {name}")
-    if BASELINE.exists() and (lost := [name for name in compare.load(BASELINE) if name in names and name not in kept]):
+    before = compare.load(BASELINE) if BASELINE.exists() else {}
+    if lost := [name for name in before if name in names and name not in kept]:
         sys.exit(f"The baseline has these, and the new one would not: {', '.join(lost)}")
+    kept |= {name: seen for name, seen in before.items() if name.endswith("~accepted") and name.split("~")[0] in names}
     if unknown := sorted(names - set(kept)):
         print(f"without a result: {', '.join(unknown)}")
-    data = json.dumps(kept, separators=(",", ":"), default=float).encode()
-    BASELINE.write_bytes(lzma.compress(data, preset=9 | lzma.PRESET_EXTREME))
+    save_baseline(kept)
 
 
 if __name__ == "__main__":
@@ -159,6 +207,8 @@ if __name__ == "__main__":
             sys.exit(compare.main(compare.load(old), compare.load(new), *report, ffmpeg=with_ffmpeg))
         case ["baseline", results, *more]:
             baseline(results, more)
+        case ["accept", results, why, *parts]:
+            accept(results, why, parts)
         case ["list", *parts]:
             for case_ in selected(parts):
                 print(case_.name)

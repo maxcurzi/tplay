@@ -116,14 +116,12 @@ def verdict(case, data, baseline):
     number = next(i for i in range(1, 99) if i == 1 or f"{case.name}~{i}" not in baseline)
     runs = {name: seen for name, seen in baseline.items() if name.split("~")[0] == case.name}
     runs[f"{case.name}~{number}" if case.name in runs else case.name] = data["old"]
+    here = {name: seen for name, seen in baseline.items() if name == f"{case.name}~accepted"} | {case.name: data["old"]}
     alike = case.name in baseline and not compare.closest(case, baseline, {case.name: data["old"]}, [])[1]
-    x, problems = compare.closest(case, runs if alike else {case.name: data["old"]}, {case.name: data["new"]}, entries)
-    here = compare.differences(case, data["old"], data["new"])
-    unknown = [sum(compare.known(entries, case.name, what) is None for what, _ in found) for found in (here, problems)]
-    if unknown[0] <= unknown[1]:
-        x, problems = data["old"], here
+    found = [compare.closest(case, some, {case.name: data["new"]}, entries) for some in ([here, runs] if alike else [here])]
+    x, problems = min(found, key=lambda pair: sum(compare.reason(entries, case.name, finding) is None for finding in pair[1]))
     how, said = show.result(x, data["new"], problems, case, ffmpeg=True)
-    why = next((entry["why"] for what, _ in problems if (entry := compare.known(entries, case.name, what))), "")
+    why = next((why for finding in problems if (why := compare.reason(entries, case.name, finding))), "")
     return how, [line for line in said if line.lower() != why.lower()], why, x is not data["old"]
 
 
@@ -205,7 +203,7 @@ def measured(case, seen):
     grid = [at for at in grid if not any(at - compare.SETTLES < key <= at for key, _ in case.keys)]
     late = compare.lateness(line, grid)
     sharp = [look[2] for look in seen["looks"] if look[2] is not None]
-    levels = [level for entry in seen["sound"] if (level := max(entry[3:])) > -55]
+    levels = [level for entry in seen["sound"] if (level := max(entry[3:5])) > -55]
     size = next((look[4:6] for look in seen["looks"]), None)
     return {
         "late": None if late is None else round(late * 1000), "sharp": round(statistics.median(sharp), 1) if sharp else None,
@@ -224,11 +222,11 @@ def thinned(seen):
         return None if value is None else round(value * 1000)
 
     # (Where the sound begins and ends, a window is only partly full, and its pitch is wrong.)
-    levels = [max(entry[3:]) for entry in seen["sound"] if max(entry[3:]) > -55]
+    levels = [max(entry[3:5]) for entry in seen["sound"] if max(entry[3:5]) > -55]
     least = statistics.median(levels) - 10 if levels else 0
     pictures = seen["pictures"][:: len(seen["pictures"]) // 150 + 1]
     return {"pictures": [[ms(at), ms(where)] for at, where in pictures],
-            "sound": [[ms(at), ms(where) if max(left, right) > least else None, round(max(left, right))] for at, where, _, left, right in seen["sound"][::2] if at > -0.2],
+            "sound": [[ms(at), ms(where) if max(left, right) > least else None, round(max(left, right))] for at, where, _, left, right, *_ in seen["sound"][::2] if at > -0.2],
             "subtitles": [[ms(at), text] for at, text in seen["subtitles"]]}  # fmt: skip
 
 

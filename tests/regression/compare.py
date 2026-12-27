@@ -4,8 +4,10 @@ import bisect
 import fnmatch
 import json
 import lzma
+import math
 import pathlib
 import statistics
+import typing
 
 import cases
 import watch
@@ -31,6 +33,15 @@ def unlike(a, b):
     return a != b and not any(a in ramp and b in ramp and abs(ramp[a] - ramp[b]) < 0.11 for ramp in RAMPS)
 
 
+class Finding(typing.NamedTuple):
+    """Something that the new version does differently."""
+
+    what: str
+    details: str
+    amount: float = 0  # how far apart: in seconds (positions), in dB (sharpness)
+    why: str = ""  # it is known and accepted, if there is a reason
+
+
 class Timeline:
     """Where picture and sound are at a time."""
 
@@ -39,20 +50,24 @@ class Timeline:
         told = [(at, where) for at, where in seen["pictures"] if where is not None]
         self.times, self.places = [at for at, _ in told], [where for _, where in told]
         self.sound_times = [entry[0] for entry in seen["sound"]]
-        self.end = seen["ended"] or 0
+        self.end = seen["ended"] or max([entry[0] for entry in seen["pictures"] + seen["sound"]], default=0)
 
     def picture(self, at):
         i = bisect.bisect_right(self.times, at)
         return self.places[i - 1] if i else None
 
     def sound(self, at):
-        """(position, steady pitch, left, right), the last two in dB."""
+        """(position, steady pitch, left, right, how far left and right are apart), the last three in dB."""
         i = bisect.bisect_left(self.sound_times, at)
-        return self.seen["sound"][i][1:] if i < len(self.sound_times) else (None, None, -120.0, -120.0)
+        return self.seen["sound"][i][1:] if i < len(self.sound_times) else (None, None, -120.0, -120.0, None)
 
 
 def plays(seen):
     return len(seen["pictures"]) > 1 or any(entry[1] is not None for entry in seen["sound"])
+
+
+def crashed(seen):
+    return "harness" not in seen and ("panicked" in seen["message"] or (seen["exit"] or 0) < 0)
 
 
 def failed(seen):
@@ -70,20 +85,25 @@ def spans(times):
     return ", ".join(f"{a:.1f}-{b:.1f} s" for a, b in out if b > a) or f"{times[0]:.1f} s"
 
 
+def is_gray(colors):
+    return all(max(color) - min(color) < 12 for color in colors)
+
+
 def differences(case, old, new):
-    """What the new version does differently: a list of (what, details)."""
+    """What the new version does differently: a list of findings."""
     found = []
 
-    def add(what, details):
-        found.append((what, details))
+    def add(what, details, amount=0):
+        found.append(Finding(what, details, amount))
 
-    if "panicked" in new["message"] or (new["exit"] or 0) < 0:
+    if crashed(new):
         add("crashes", f"exit {new['exit']}: {new['message']}")
     if failed(new):
         if not failed(old):
             add("doesn't play", new["message"] or f"exit {new['exit']}, no picture within the time")
-        return found
-    if failed(old):
+    if failed(old) and old["exit"] is not None and new["exit"] is None and len(new["pictures"]) < 2 * len(old["pictures"]) + 2:
+        add("hangs", f"goes on, but shows nothing; before, it stopped: {old['message']}")
+    if failed(old) or failed(new):
         return found
     if new["message"] and not old["message"]:
         add("says", new["message"])
@@ -104,7 +124,11 @@ def differences(case, old, new):
         apart = abs(now - before)
         if "-l" in case.arguments:  # the start comes right after the end
             apart = min(apart, abs(case.clip.length - apart))
-        return apart > tolerance and (keys or "-l" in case.arguments or abs(now - at) > abs(before - at))
+        right = at + case.clip.about.get("begins", 0)
+        return apart > tolerance and (keys or "-l" in case.arguments or abs(now - right) > abs(before - right))
+
+    def farthest(apart):
+        return max(abs(x - y) for _, x, y in apart)
 
     # The picture: is it there, does it move, at the right time?
     frames = max(len(set(a.places)), 1)
@@ -113,32 +137,42 @@ def differences(case, old, new):
             add("shows fewer pictures", f"{len(set(b.places))} instead of {frames}")
     elif len(new["pictures"]) < 0.6 * len(old["pictures"]) - 2:
         add("shows fewer pictures", f"{len(new['pictures'])} instead of {len(old['pictures'])}")
+    # What moves to the music, and pictures without the pattern: how much of them is lit.
+    x, y = ([share for at, share in seen["lit"] if at <= min(a.end, b.end)] for seen in (old, new))
+    if len(x) > 2 and y:
+        if statistics.mean(y) < statistics.mean(x) / 3:
+            add("is dark", f"{statistics.mean(y):.1f} % is lit, before {statistics.mean(x):.1f} %")
+        elif len(set(y)) < len(set(x)) / 4:
+            add("stands still", f"{len(set(y))} different pictures, before {len(set(x))}")
     places = [(at, a.picture(at), b.picture(at)) for at in grid]
     apart = [(at, x, y) for at, x, y in places if x is not None and y is not None and is_off(at, x, y)]
     if len(apart) >= 3:
         at, x, y = apart[len(apart) // 2]
-        add("picture is elsewhere", f"at {spans([at for at, *_ in apart])}; at {at:.1f} s: {y:.1f} s, before {x:.1f} s")
+        add("picture is elsewhere", f"at {spans([at for at, *_ in apart])}; at {at:.1f} s: {y:.1f} s, before {x:.1f} s", farthest(apart))
 
     # The sound.
     heard = [(at, a.sound(at), b.sound(at)) for at in grid]
     audible = -55
-    lost = [at for at, x, y in heard if max(x[2:]) > audible and max(y[2:]) < audible]
-    extra = [at for at, x, y in heard if max(x[2:]) < audible and max(y[2:]) > audible]
+    lost = [at for at, x, y in heard if max(x[2:4]) > audible and max(y[2:4]) < audible]
+    extra = [at for at, x, y in heard if max(x[2:4]) < audible and max(y[2:4]) > audible]
     if len(lost) >= 3:
         add("is silent", f"at {spans(lost)}")
     if len(extra) >= 3:
         add("isn't silent", f"at {spans(extra)}")
-    both = [(at, x, y) for at, x, y in heard if min(max(x[2:]), max(y[2:])) > audible]
+    both = [(at, x, y) for at, x, y in heard if min(max(x[2:4]), max(y[2:4])) > audible]
     apart = [(at, x[0], y[0]) for at, x, y in both if None not in (x[0], y[0]) and is_off(at, x[0], y[0])]
     if len(apart) >= 3:
         at, x, y = apart[len(apart) // 2]
-        add("sound is elsewhere", f"at {spans([at for at, *_ in apart])}; at {at:.1f} s: {y:.1f} s, before {x:.1f} s")
+        add("sound is elsewhere", f"at {spans([at for at, *_ in apart])}; at {at:.1f} s: {y:.1f} s, before {x:.1f} s", farthest(apart))
     pitch = [(at, x[1], y[1]) for at, x, y in both if x[1] and y[1] and abs(x[1] - y[1]) > 25]
     if len(pitch) >= 3:
         add("sound has another pitch", f"at {spans([p[0] for p in pitch])}: {pitch[0][2]} Hz, before {pitch[0][1]} Hz")
     garbled = [at for at, x, y in both if x[0] is not None and y[0] is None]
     if len(garbled) >= 3:
         add("sound is garbled", f"at {spans(garbled)}")
+    mixed = [at for at, x, y in both if None not in (x[4], y[4]) and x[4] > 12 and y[4] < 6]
+    if len(mixed) >= 3:
+        add("left and right are mixed", f"at {spans(mixed)}")
     louder = [(at, max(((y[i] - x[i]) for i in (2, 3) if max(x[i], y[i]) > audible), key=abs, default=0)) for at, x, y in both]
     loud = [(at, by) for at, by in louder if abs(by) > 2]
     if len(loud) >= 3:
@@ -167,27 +201,25 @@ def differences(case, old, new):
             continue
         settled = not any(0 <= at - key <= SETTLES for key in keys)
         if same[2:4] != rest[2:4]:
-            sizes.append(f"{rest[2]}x{rest[3]}, before {same[2]}x{same[3]}")
+            sizes.append((settled, f"{rest[2]}x{rest[3]}, before {same[2]}x{same[3]}"))
         coarse = 5 if same[4:] else 1.5 if (same[0] or 0) > 28 else 3  # (Characters are.)
         if same[0] is not None and rest[0] is not None and rest[0] < same[0] - coarse:
-            worse.append((settled, f"{rest[0]:.0f} dB, before {same[0]:.0f} dB"))
+            worse.append((settled, f"{rest[0]:.0f} dB, before {same[0]:.0f} dB", same[0] - rest[0]))
         closer = None not in (same[0], rest[0]) and rest[0] >= same[0]  # to the original
-        if len(same[1]) == len(rest[1]) and same[1] and not closer:
+        if len(same[1]) == len(rest[1]) and same[1] and (not closer or is_gray(same[1]) != is_gray(rest[1])):
             off = [max(abs(p - q) for p, q in zip(x, y)) for x, y in zip(same[1], rest[1])]
             # (The bars that show music move all the time.)
             if statistics.mean(off) > (40 if told is None and case.clip.kind != "image" else 6):
                 colors.append((settled, f"by {statistics.mean(off):.0f} on average, {max(off)} at most (of 255)"))
         x, y = "".join(same[4:]), "".join(rest[4:])
-        if apart < (0.01 if told is not None else 0.05) and x and len(x) == len(y) and (other := sum(map(unlike, x, y)) / len(x)) > 0.35:
+        # (Up to two pictures apart. Only a part of the picture moves.)
+        if x and len(x) == len(y) and (other := sum(map(unlike, x, y)) / len(x)) > 0.35:
             characters.append(other)
     if characters:
         add("characters are different", f"{statistics.median(characters):.0%} of them")
-    if len(sizes) > len(new["looks"]) / 2:
-        add("picture has another size", sizes[0])
-    for what, seen in (("colors are different", colors), ("picture is less exact", worse)):
-        if len(seen) >= 2 or any(settled for settled, _ in seen):
-            add(what, seen[len(seen) // 2][1])
-            break
+    for what, seen in (("picture has another size", sizes), ("colors are different", colors), ("picture is less exact", worse)):
+        if len(seen) >= 2 or any(settled for settled, *_ in seen):
+            add(what, seen[len(seen) // 2][1], max((by for *_, by in seen), default=0) if seen is worse else 0)
 
     # The subtitles.
     if old["subtitles"] or new["subtitles"]:
@@ -201,14 +233,13 @@ def differences(case, old, new):
             if any(abs(p - q) > 0.35 for p, q in zip(ends(old, a.end), ends(new, b.end))):
                 add("subtitles go at other times", f"{ends(new, b.end)}, before {ends(old, a.end)}")
 
+    whole = case.clip.about.get("plays", case.clip.length)
     if (old["exit"] is None) != (new["exit"] is None):
         add("ends differently", f"{'goes on' if new['exit'] is None else f'exits after {b.end:.1f} s'}, before: "
                                 f"{'went on' if old['exit'] is None else f'exited after {a.end:.1f} s'}")  # fmt: skip
-    elif old["exit"] is not None and abs(b.end - a.end) > 0.7 and (
-        keys or abs(b.end - case.clip.length) > abs(a.end - case.clip.length)
-    ):
+    elif old["exit"] is not None and abs(b.end - a.end) > 0.7 and (keys or abs(b.end - whole) > abs(a.end - whole)):
         add("ends at another time", f"after {b.end:.1f} s, before {a.end:.1f} s")
-    if new["opened"] - old["opened"] > 1.5:
+    if None not in (old["opened"], new["opened"]) and new["opened"] - old["opened"] > 1.5:
         add("starts later", f"after {new['opened']:.1f} s, before {old['opened']:.1f} s")
     return found
 
@@ -239,26 +270,41 @@ def lateness(timeline, grid):
 
 
 def accepted(ffmpeg=False):
-    """What is known to be different, and why: a list of {cases, what, why}. Without
-    `what` it is all of it. With "needs ffmpeg", it is only for a tplay without FFmpeg."""
+    """What is known to be different, and why: a list of entries with a "why" and
+
+    - "recorded": these cases may also go as they did in the run that `run.py accept` has
+      added to the baseline. Anything else is still found.
+    - or "cases" and "what": these differences don't count, for what is chance. "up to" says
+      how many seconds the positions may be apart, or by how many dB the picture may be less exact. With "needs ffmpeg", it is only for a
+      tplay without FFmpeg."""
     entries = json.loads(ACCEPTED.read_text()) if ACCEPTED.exists() else []
     return [entry for entry in entries if not (ffmpeg and entry.get("needs ffmpeg"))]
 
 
-def known(entries, name, what):
+def known(entries, name, what, amount=0):
     for entry in entries:
-        if any(fnmatch.fnmatchcase(name, pattern) for pattern in entry["cases"]):
-            if not entry.get("what") or what in entry["what"]:
+        if any(fnmatch.fnmatchcase(name, pattern) for pattern in entry.get("cases", ())):
+            if (not entry.get("what") or what in entry["what"]) and amount <= entry.get("up to", math.inf):
                 return entry
     return None
+
+
+def reason(entries, name, finding):
+    """Why a difference is accepted (None: it isn't)."""
+    entry = known(entries, name, finding.what, finding.amount)
+    return finding.why or (entry["why"] if entry and not entry.get("needs ffmpeg") else None)
 
 
 def judged(entries, name, problems, new):
     """Each problem with the section of the report that it belongs in, and why."""
     out = []
-    for what, details in problems:
-        entry = known(entries, name, what)
-        out.append((what, details, "new" if not entry else "ffmpeg" if entry.get("needs ffmpeg") else "accepted", entry and entry["why"]))
+    for finding in problems:
+        what, details, amount, _ = finding
+        if why := reason(entries, name, finding):
+            out.append((what, details, "accepted", why))
+        else:
+            entry = known(entries, name, what, amount)
+            out.append((what, details, "ffmpeg" if entry else "new", entry and entry["why"]))
     lost = any(section == "ffmpeg" and what in ("doesn't play", "is silent") for what, _, section, _ in out)
     if lost and "ffmpeg" not in new["message"].lower():
         out.append(("doesn't say that it needs FFmpeg", new["message"] or "no message", "new", None))
@@ -273,17 +319,36 @@ def closest(case, old, new, entries):
     found = [(run, differences(case, run, new[case.name])) for run in runs]
 
     def failures(problems):
-        return sum(not (entry := known(entries, case.name, what)) or bool(entry.get("needs ffmpeg")) for what, _ in problems)
+        return sum(reason(entries, case.name, finding) is None for finding in problems)
 
-    return min(found, key=lambda pair: (failures(pair[1]), len(pair[1])))
+    run, problems = min(found, key=lambda pair: (failures(pair[1]), len(pair[1])))
+    why = next((entry["why"] for entry in entries if case.name in entry.get("recorded", ())), None)
+    if why and failures(problems):
+        # It differs from the old version. Does it do what was accepted instead?
+        other = old[f"{case.name}~accepted"]
+        still = differences(case, other, new[case.name])
+        if not failures(still):
+            return run, [finding._replace(why=why) for finding in problems]
+        if failures(still) < failures(problems):
+            return other, still
+    return run, problems
 
 
 def gains(case, old, new, problems):
     """What is better than before, though both play."""
     if failed(old) or failed(new):
         return []
-    worse = [what for what, _ in problems]
-    return [(what, details.replace("before", "now")) for what, details in differences(case, new, old) if what in GAINS and what not in worse]
+    worse = [finding.what for finding in problems]
+    return [(finding.what, finding.details.replace("before", "now")) for finding in differences(case, new, old)
+            if finding.what in GAINS and finding.what not in worse]  # fmt: skip
+
+
+def failures(case, old, new, ffmpeg=False):
+    """What makes `main` fail in a case."""
+    if unplayed(new, case):
+        return [Finding("could not be checked", unplayed(new, case))]
+    entries = accepted(ffmpeg)
+    return [finding for finding in closest(case, old, new, entries)[1] if reason(entries, case.name, finding) is None]
 
 
 def unexpected(old, new, ffmpeg=False):
@@ -309,15 +374,18 @@ def load(file):
 
 
 SECTIONS = {"new": "Worse or different", "ffmpeg": "Missing: plays only with FFmpeg built in",
-            "accepted": "Different on purpose", "better": "Better", "both": "Fail in both"}  # fmt: skip
+            "accepted": "Different on purpose", "better": "Better", "both": "Fail in both",
+            "once": "Different only once (a busy computer, or it doesn't always work)"}  # fmt: skip
 
 
-def main(old, new, report_file=None, ffmpeg=False, missing=()):
+def main(old, new, report_file=None, ffmpeg=False, missing=(), once=()):
     """Prints how two runs compare, and returns the exit code. `missing` are cases that
-    should have been played, but weren't."""
+    should have been played, but weren't. `once` is what was only different at first:
+    pairs of a case's name and a finding."""
     entries = accepted(ffmpeg)
     out, same, compared, left = {key: [] for key in SECTIONS}, 0, 0, []
     late, cpu = [], []
+    out["once"] += [(name, finding.what, finding.details, None) for name, finding in once]
     out["new"] += [(name, "wasn't played", "its clip could not be made", None) for name in missing]
     for case in cases.all_cases():
         if unplayed(new, case):

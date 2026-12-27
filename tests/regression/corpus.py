@@ -25,14 +25,15 @@ CLIPS = {}
 @contextlib.contextmanager
 def whole(path):
     """Where to write a file, which gets its name only when it is complete."""
-    part = path.with_name(f"part-{threading.get_ident()}-{path.name}")
+    part = path.with_name(f"part-{os.getpid()}-{threading.get_ident()}-{path.name}")
     yield part
     part.replace(path)
 
 
 class Clip:
     """A file to play. `about` says what matters about it for the comparison:
-    kind: video, music, image or broken; length in seconds."""
+    kind: video, music, image or broken; length in seconds. If only a part of it is to be
+    played, `begins` is where, and `plays` for how long."""
 
     def __init__(self, name, make, kind="video", length=SECONDS, **about):
         self.name, self.make, self.kind, self.length, self.about = name, make, kind, length, about
@@ -352,7 +353,7 @@ def _(maker, out):
                  *H264.split(), *AAC.split(), out)  # fmt: skip
 
 
-@special("time/cut-with-edit-list.mp4", length=6)
+@special("time/cut-with-edit-list.mp4", begins=2, plays=4)
 def _(maker, out):
     whole = maker.folder / "masters" / "for-edit-list.mp4"
     maker.ffmpeg("-i", maker.video(), "-i", maker.sound(), *H264.split(), "-g", 100, *AAC.split(), whole)
@@ -813,13 +814,21 @@ CLIPS["size/rotated-phone.mp4"].make = make_rotated
 CLIPS["size/changes-midway.ts"].make = make_changing
 
 
+def same_recipe(folder):
+    """Stops if the clips in a folder were made in another way. Another check may be using it."""
+    marker = pathlib.Path(folder).absolute() / "recipe.txt"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    if not marker.exists() and not (marker.parent / "masters").exists():
+        with whole(marker) as part:
+            part.write_text(RECIPE)
+    if not marker.exists() or marker.read_text() != RECIPE:
+        sys.exit(f"The clips in {folder} were made in another way than the baseline's. Delete that folder.")
+
+
 def make(folder, names=None, workers=os.cpu_count()):
     """Makes the clips that aren't there yet. Returns the paths by name, and what went wrong."""
-    marker, there = pathlib.Path(folder) / "recipe.txt", pathlib.Path(folder) / "masters"
-    if there.exists() and (not marker.exists() or marker.read_text() != RECIPE):
-        sys.exit(f"The clips in {folder} were made in another way than the baseline's. Delete that folder.")
+    same_recipe(folder)
     maker = Maker(folder)
-    marker.write_text(RECIPE)
     names = list(CLIPS) if names is None else names
     # (First, so that no two clips make the same one.)
     for length, dimensions in ((6, {}), (LONG, long_video), (30, {}), (2, dict(fps=10))):

@@ -51,7 +51,7 @@ def controls():
                  "image/gif-moving.gif", "time/video-only.mp4"):  # fmt: skip
         yield Case(f"loop/{name}", name, ["-l"], seconds=14)
     for name in (h264, webm, music):
-        yield Case(f"stays-at-the-end/{name}", name, keys=[(8, LEFT)], seconds=10)
+        yield Case(f"stays-at-the-end/{name}", name, keys=[(8, LEFT)], seconds=12)
         yield Case(f"loop-after-a-jump/{name}", name, ["-l"], keys=[(1, RIGHT)], seconds=7)
     for name in ("long/h264.mp4", "long/h264.mkv", "long/mp3.mp3"):
         # As the keyboard repeats it: to the middle, and past the end.
@@ -73,7 +73,7 @@ def controls():
             (1, b"C"), (4.6, b"c"), (6.2, RIGHT), (8.2, LEFT), (10.4, b"l"), (13.4, b" "), (13.8, b"c"), (14.8, b" "),
             (16.2, b"C")])  # fmt: skip
         # In the middle of a line that is shown.
-        yield Case(f"subtitles-jump-into-a-line/{name[10:]}", name, keys=[(0.5, b"C"), (3.4, b"l")], seconds=4.7)
+        yield Case(f"subtitles-jump-into-a-line/{name[10:]}", name, keys=[(0.5, b"C"), (3.4, b"l")], seconds=6)
 
 
 def looks():
@@ -84,10 +84,11 @@ def looks():
     for mode in (3, 5):
         yield Case(f"mode/{mode}-vp9", vp9, ["-m", mode], pixels=False, seconds=4)
         yield Case(f"mode/{mode}-720p", "size/720p-h264.mp4", ["-m", mode], pixels=False, seconds=4)
-    for name, options in {"gray": ["-g", "-m", 3], "smooth": ["--smooth", "-m", 4], "stretched": ["-s", "-m", 4],
+    for name, options in {"gray": ["-g", "-m", 3], "smooth": ["--smooth", "-m", 4],
                           "frame-skip": ["-a", "-m", 3], "exact-colors": ["--exact-colors", "-m", 3],
                           "own-characters": ["-c", " .:-=+*#%@"], "fps-10": ["--fps", 10, "-m", 3]}.items():  # fmt: skip
         yield Case(f"option/{name}", h264, options, pixels=False, seconds=4)
+    yield Case("option/stretched", "size/tall-h264.mp4", ["-s", "-m", 4], pixels=False, seconds=4)
     yield Case("key/modes-in-turn", "long/h264.mp4", keys=[(0.5 + i * 1.5, str(i).encode()) for i in range(10)], pixels=False, seconds=16)
     yield Case("key/gray-on-and-off", h264, ["-m", 4], keys=[(1.5, b"g"), (3.5, b"g")], pixels=False, seconds=5)
     yield Case("key/mode-while-paused", h264, ["-m", 3], keys=[(1, b" "), (2, b"4"), (3, b"g"), (4, b" ")], pixels=False, seconds=6)

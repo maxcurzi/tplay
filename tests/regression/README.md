@@ -18,6 +18,10 @@ python3 tests/regression/run.py play target/release/tplay /tmp/new.json 'jumps/*
 python3 tests/regression/run.py compare tests/regression/baseline.json.xz /tmp/new.json
 ```
 
+`python3 tests/regression/selftest.py` checks the suite itself, in about a minute: it changes
+the results of 0.14 as a broken tplay would (no sound, keys that do nothing, a black
+picture, wrong characters and so on), and every break has to be found.
+
 Where the pure-Rust player stands is in [parity/](parity/README.md), with a page that plays
 both versions side by side. How PR 91 (mpv removed, FFmpeg kept) compares with 0.14 is in
 [pr-91.md](pr-91.md).
@@ -56,6 +60,11 @@ can't, so there it takes `--without=he-aac`.
 | Colors | 6 of 255, on average |
 | Loudness | 2 dB |
 | Characters, in text modes | 35 % that look different |
+| Left and right | mixed, where they were apart |
+| Pictures for music | a third as much that is lit, or it stands still |
+
+What differs is played up to twice more, as a busy computer can be the reason. The report
+names what differed only once. A crash counts even if it happens only once.
 
 ## The files
 
@@ -65,20 +74,29 @@ can't, so there it takes `--without=he-aac`.
 | `cases.py` | What is played, with which options and keys. |
 | `sources.py` | Links, pipes, live streams, and a stand-in for yt-dlp. |
 | `show.py`, `show.html`, `examples.json` | A page with recordings of two versions, side by side. |
+| `selftest.py` | Does the suite notice when tplay breaks? |
 | `gallery.py`, `gallery.html` | A page with a recording and measurements of every case, for two versions. |
 | `pr-91.json` | What was found out about the cases that differ in PR 91 (mpv removed, FFmpeg kept), for its page. |
 | `pr-91.md` | The results of PR 91, made by `gallery.py summary`. |
 | `parity/` | How far the pure-Rust player is from 0.14. |
 | `baseline.json.xz` | What tplay 0.14 with mpv and FFmpeg showed and played (commit f6d0ce3). |
-| `accepted.json` | Differences that are known, and why. |
+| `accepted.json` | Differences that are known, and why. (Their results are in the baseline, as `case~accepted`.) |
 
 An entry with `"needs ffmpeg": true` in `accepted.json` is something that only a tplay
 with FFmpeg built in can play. These are gaps, and `check` fails as long as there are any;
 the report lists them apart from the bugs. Until they are filled, tplay has to say that
 it needs FFmpeg. With `check … --ffmpeg` they have to play.
 
-After a change that is meant to be seen or heard, name it in `accepted.json`. New cases
-have to be played with the old version too, to add them to the baseline:
+After a change that is meant to be seen or heard, look at the cases that differ, and accept
+them. What they do now is recorded, and counts as right from then on, next to what 0.14 did.
+If they ever do something else, `check` fails again:
+
+```bash
+python3 tests/regression/run.py play target/release/tplay /tmp/new.json 'loop/*'
+python3 tests/regression/run.py accept /tmp/new.json "goes on with the loop; it stood still before" 'loop/*'
+```
+
+New cases have to be played with the old version too, to add them to the baseline:
 
 ```bash
 python3 -c "import lzma; print(lzma.open('tests/regression/baseline.json.xz').read().decode())" > /tmp/old.json
@@ -89,8 +107,7 @@ python3 tests/regression/run.py baseline /tmp/old.json
 0.14 played against its own baseline comes out the same, here and on GitHub's computers. A
 case that doesn't always go the same way (jumps with a slow server) has both ways in the
 baseline. Where 0.14 lands after a jump in a .ts is different each time, so that isn't
-compared: only that it plays, with sound. `check` plays what differs up to three times
-before it reports it.
+compared closely: only that it plays, with sound, and lands within 8 seconds.
 
 ## What it can't tell
 
@@ -99,4 +116,7 @@ before it reports it.
 - Whether YouTube works today: a stand-in for yt-dlp gives the links.
 - Anything about macOS and Windows. (`tests/playback.py` runs there.)
 - What only shows with heavy footage. The clips are simple, so that they can be read.
+- Whether `--smooth`, `--exact-colors`, `--fps` and `--allow-frame-skip` do anything: with these
+  clips, 0.14 looks nearly the same with and without them.
+- Whether what is accepted for a case is lost again: doing the same as 0.14 always passes.
 - A single bad picture between two looks: how a picture looks is checked once a second.

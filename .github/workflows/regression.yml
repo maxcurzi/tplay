@@ -38,6 +38,8 @@ jobs:
         with:
           # The FFmpeg bindings only fit the version they were built for.
           key: ${{ env.FFMPEG }}
+      - name: Does the suite notice when tplay breaks?
+        run: /usr/bin/python3 tests/regression/selftest.py
       - run: cargo build --locked --release
       - name: Play everything
         # (The system's Python: it has numpy. --ffmpeg, as FFmpeg is built in: no format may be missing.

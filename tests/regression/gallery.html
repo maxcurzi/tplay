@@ -123,7 +123,7 @@ function show(){
   const h=$('#head');if(h){h.setAttribute('x1',X(t));h.setAttribute('x2',X(t))}
   $('#chart').setAttribute('aria-valuenow',t.toFixed(1))
 }
-const seek=v=>{video.currentTime=now.start+Math.min(Math.max(v,0),now.seconds-.06)+.01}
+const to=v=>{video.currentTime=now.start+Math.min(Math.max(v,.01),now.seconds-.05)},seek=v=>to(v+.01) // (just after a picture begins)
 const run=()=>{show();if(!video.paused)requestAnimationFrame(run)}
 async function choose(c,play,still){
   if(!c)return
@@ -230,7 +230,7 @@ $('#find').oninput=$('#area').onchange=list
 $('#sums').onclick=e=>{const b=e.target.closest('button');if(!b)return;only=b.dataset.how||null;list();if(only&&now?.how!==only)choose(shown()[0])}
 $('#metrics').onclick=e=>{if(e.target.dataset.m){metric=e.target.dataset.m;dots()}}
 $('#play').onclick=()=>{if(!course)return;if(video.paused){if(t>=now.seconds-.1)seek(0);video.play().catch(()=>{})}else video.pause()}
-$('#back').onclick=()=>{video.pause();seek(t-.04)};$('#next').onclick=()=>{video.pause();seek(t+.04)}
+$('#back').onclick=()=>{video.pause();to(t-.04)};$('#next').onclick=()=>{video.pause();to(t+.04)}
 $('#on').onclick=e=>e.currentTarget.setAttribute('aria-pressed',e.currentTarget.getAttribute('aria-pressed')!=='true')
 const point=e=>{const r=$('#chart').getBoundingClientRect();if(course)seek((e.clientX-r.left-76)/(r.width-86)*now.seconds)}
 $('#chart').onpointerdown=e=>{e.currentTarget.setPointerCapture(e.pointerId);point(e)}
@@ -243,7 +243,7 @@ $('#bar').addEventListener('click',e=>{
   if(audio){audio.c.resume();WHO.forEach(w=>audio[w].gain.value=w===ear?.5:0)}
   video.muted=ear==='none';all('[data-ear]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.ear===ear))
 })
-$('#table').ontoggle=()=>{if(!$('#table table'))table()}
+$('#table').ontoggle=()=>{if($('#table').open&&cases.length&&!$('#table table'))table()}
 const byHash=()=>cases.find(c=>slug(c.name)===location.hash.slice(1))
 addEventListener('hashchange',()=>{const c=byHash();if(c&&c!==now)choose(c,false,true)})
 fetch('cases.json').then(r=>r.json()).then(l=>{
@@ -252,7 +252,7 @@ fetch('cases.json').then(r=>r.json()).then(l=>{
   $('#sums').innerHTML=[['',l.length,'All cases'],...Object.entries(HOW).filter(([h])=>n(h)).map(([h,[s]])=>[h,n(h),s])].map(([h,c,s])=>`<button data-how="${h}"><b>${c}</b>${s}</button>`).join('')
   $('#missing').textContent=MISSING.length?`${MISSING.length} more could not be recorded, and are not counted: ${MISSING.join(', ')}.`:''
   $('#area').innerHTML='<option value="">All kinds of cases</option>'+[...new Set(l.map(c=>c.area))].map(a=>`<option>${esc(a)}</option>`).join('')
-  why();list();new ResizeObserver(chart).observe($('#chart'));new ResizeObserver(dots).observe($('#lab'))
+  why();list();$('#table').ontoggle();new ResizeObserver(chart).observe($('#chart'));new ResizeObserver(dots).observe($('#lab'))
   choose(byHash()||l[0],false,true)
 }).catch(()=>{$('#finding').textContent='The results could not be loaded'})
 }</script></body></html>
