@@ -236,8 +236,8 @@ class Run:
                 at, data = output.get(timeout=0.01)
                 self.chunks.append([at, data])
                 received += len(data)
-                # (Windows' console answers the last request itself, and doesn't pass it on.)
-                if answer and (b"\x1b_Gi=2" if WINDOWS else b"\x1b[c") in data:
+                # (Windows' console may answer the last request itself, and not pass it on.)
+                if answer and (b"a=q,f=24,s=1,v=1,i=2" if WINDOWS else b"\x1b[c") in data:
                     terminal.write(answer)
                 if zero is None and received > 1500:  # more than preparing the screen takes
                     zero = at
@@ -409,6 +409,10 @@ def pictures_sent(run, start, end=1e9):
 
 @check
 def real_pixels():
+    if WINDOWS:
+        run = Run([CLIP], [(1, b"v")], 3, env={"TPLAY_PIXELS_VIA": "direct"})
+        if pictures_sent(run, 1.5) == 0:
+            raise Skipped("this console doesn't pass pictures on")
     # As over ssh: it can't open what is on this computer, but shows pictures.
     remote = b"\x1b_Gi=1;EBADF:no\x1b\\\x1b_Gi=2;OK\x1b\\\x1b[?62;c"
     run = Run([CLIP], [(1, b"v"), (3, b"5")], 5, answer=remote)
