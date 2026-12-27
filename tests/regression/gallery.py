@@ -4,6 +4,8 @@
     python3 tests/regression/gallery.py record OLD_TPLAY NEW_TPLAY FOLDER [PART...]
     python3 tests/regression/gallery.py page FOLDER REPORT --title "..." [--old-name ...]
         [--new-name ...] [--note ...] [--notes NOTES.json]
+    python3 tests/regression/gallery.py summary REPORT --title "..." [--old-name ...]
+        [--new-name ...] [--note ...]
 
 `record` plays every case with both versions, one right after the other, and keeps in
 FOLDER what they showed and played. What differs is played again, up to two more times:
@@ -16,6 +18,9 @@ be served (`python3 -m http.server`), as browsers don't let it load files from a
 NOTES.json is a list of {"cases", "why", "how"}: what a person found out about cases, and
 the result if it is another one than the measurements say (see pr-91.json). "mixed" is
 for what is different, but neither better nor worse.
+
+`summary` prints the results of such a REPORT as a short page of Markdown, for the
+repository: the recordings are too big for it.
 """
 
 import argparse
@@ -45,6 +50,8 @@ import watch
 HERE = pathlib.Path(__file__).parent
 WORKERS = 6
 PER_FILE = 25  # cases in one video
+SUMMED = {"same": "The same", "worse": "Worse", "missing": "Missing", "mixed": "Neither better nor worse", "both": "Fails in both",
+          "better": "Better", "unchecked": "Not checked"}  # fmt: skip
 ENCODER = threading.Semaphore(1)
 WHO = "old", "new"
 
@@ -302,6 +309,52 @@ def page(folder, finished, asked):
     print(f"{finished}: {len(out)} cases, {counts}, {size / 1e6:.0f} MB, not recorded: {len(missing)}")
 
 
+def summary(report, asked):
+    """The results as Markdown: numbers, results by format, and what differs."""
+    everything = json.loads((report / "cases.json").read_text())
+    # (What doesn't occur gets no column. "Missing" and "unchecked" only do if something went wrong.)
+    results = [(how, name) for how, name in SUMMED.items() if any(case["how"] == how for case in everything)]
+
+    def numbers(some):
+        return " | ".join(str(sum(case["how"] == how for case in some)) for how, _ in results)
+
+    def middle(measure, some, digits=0):
+        both = [case for case in some if all(case[who][measure] is not None for who in WHO)]
+        return [f"{statistics.median(case[who][measure] for case in both):.{digits}f}" for who in WHO]
+
+    def beside(late):
+        return f"{abs(int(late))} ms {'behind' if int(late) > 0 else 'ahead'}"
+
+    print(f"# {asked.title}\n")
+    if asked.note:
+        print(f"{asked.note}\n")
+    print(f"| {len(everything)} cases | |\n| --- | --- |")
+    for how, name in results:
+        print(f"| {name} | {sum(case['how'] == how for case in everything)} |")
+    print(f"\n| | {asked.old_name} | {asked.new_name} |\n| --- | --- | --- |")
+    print("| Sound against picture, median | " + " | ".join(map(beside, middle("late", [case for case in everything if case["sync"]]))) + " |")
+    print("| Sharpness (PSNR), median | " + " | ".join(f"{value} dB" for value in middle("sharp", everything, 1)) + " |")
+    print("| Loudness, median | " + " | ".join(f"{value} dB" for value in middle("loud", everything, 1)) + " |")
+    print("| Processor time, all cases | " + " | ".join(f"{sum(case[who]['cpu'] or 0 for case in everything):.0f} s" for who in WHO) + " |")
+    print("\n## By format\n\n| | Cases | " + " | ".join(name for _, name in results) + " |\n" + "| --- " * (len(results) + 2) + "|")
+    for area in dict.fromkeys(case["area"] for case in everything):
+        some = [case for case in everything if case["area"] == area]
+        print(f"| {area} | {len(some)} | {numbers(some)} |")
+    print("\n## What differs, and what fails")
+    for how, name in results:
+        if how == "same":
+            continue
+        print(f"\n### {name}\n")
+        reasons = {}
+        for case in everything:
+            if case["how"] == how:
+                reasons.setdefault(case["why"] or "; ".join(case["said"]) or "no reason noted", []).append(case["name"])
+        for why, names in reasons.items():
+            shown = names if len(names) <= 6 else names[:3]
+            more = f" and {len(names) - len(shown)} more" if len(shown) < len(names) else ""
+            print(f"- {why[0].upper()}{why[1:]}. ({', '.join(f'`{name}`' for name in shown)}{more})")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -312,12 +365,17 @@ def main():
     paging = commands.add_parser("page")
     for name in ("folder", "report"):
         paging.add_argument(name)
-    paging.add_argument("--title", default="tplay, old and new")
-    paging.add_argument("--old-name", default="old")
-    paging.add_argument("--new-name", default="new")
-    paging.add_argument("--note", default="")
     paging.add_argument("--notes")
+    summing = commands.add_parser("summary")
+    summing.add_argument("report")
+    for part in (paging, summing):
+        part.add_argument("--title", default="tplay, old and new")
+        part.add_argument("--old-name", default="old")
+        part.add_argument("--new-name", default="new")
+        part.add_argument("--note", default="")
     asked = parser.parse_args()
+    if asked.command == "summary":
+        return summary(pathlib.Path(asked.report), asked)
     folder = pathlib.Path(asked.folder)
     if asked.command == "record":
         record([pathlib.Path(player).resolve() for player in (asked.old_tplay, asked.new_tplay)], folder, asked.parts)

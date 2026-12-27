@@ -19,7 +19,8 @@ python3 tests/regression/run.py compare tests/regression/baseline.json.xz /tmp/n
 ```
 
 Where the pure-Rust player stands is in [parity/](parity/README.md), with a page that plays
-both versions side by side.
+both versions side by side. How PR 91 (mpv removed, FFmpeg kept) compares with 0.14 is in
+[pr-91.md](pr-91.md).
 
 ## What it needs
 
@@ -65,6 +66,7 @@ need an fdk-aac that can make them; Ubuntu's can't.
 | `show.py`, `show.html`, `examples.json` | A page with recordings of two versions, side by side. |
 | `gallery.py`, `gallery.html` | A page with a recording and measurements of every case, for two versions. |
 | `pr-91.json` | What was found out about the cases that differ in PR 91 (mpv removed, FFmpeg kept), for its page. |
+| `pr-91.md` | The results of PR 91, made by `gallery.py summary`. |
 | `parity/` | How far the pure-Rust player is from 0.14. |
 | `baseline.json.xz` | What tplay 0.14 with mpv and FFmpeg showed and played (commit f6d0ce3). |
 | `accepted.json` | Differences that are known, and why. |
