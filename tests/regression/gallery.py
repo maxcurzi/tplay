@@ -9,7 +9,7 @@
 
 `record` plays every case with both versions, one right after the other, and keeps in
 FOLDER what they showed and played. What differs is played again, up to two more times:
-only what stays different counts. It takes about 50 minutes, and goes on where it was if
+only what stays different counts (or a crash). It takes about 50 minutes, and goes on where it was if
 FOLDER has recordings already; with PARTs (as for `run.py play`), it records those again.
 
 `page` makes the folder REPORT: index.html, cases.json, and in media/ the recordings of
@@ -116,7 +116,7 @@ def verdict(case, data, baseline):
     number = next(i for i in range(1, 99) if i == 1 or f"{case.name}~{i}" not in baseline)
     runs = {name: seen for name, seen in baseline.items() if name.split("~")[0] == case.name}
     runs[f"{case.name}~{number}" if case.name in runs else case.name] = data["old"]
-    here = {name: seen for name, seen in baseline.items() if name == f"{case.name}~accepted"} | {case.name: data["old"]}
+    here = {name: seen for name, seen in baseline.items() if name == compare.accepted_run(case.name)} | {case.name: data["old"]}
     alike = case.name in baseline and not compare.closest(case, baseline, {case.name: data["old"]}, [])[1]
     found = [compare.closest(case, some, {case.name: data["new"]}, entries) for some in ([here, runs] if alike else [here])]
     x, problems = min(found, key=lambda pair: sum(compare.reason(entries, case.name, finding) is None for finding in pair[1]))
@@ -152,7 +152,7 @@ def record(players, folder, parts):
 
     def is_worse(case):
         data = done(case)
-        return data is not None and verdict(case, data, baseline)[0] == "worse"
+        return data is not None and not compare.crashed(data["new"]) and verdict(case, data, baseline)[0] == "worse"
 
     def one(case, again=False):
         """Records a case. What is there already stays until the new recording is
@@ -169,7 +169,7 @@ def record(players, folder, parts):
             data = save(case, seen, pathlib.Path(new))
             how = verdict(case, data, baseline)[0]
             print(f"{case.name}: {how}", flush=True)
-            if not (again and how == "worse"):
+            if not (again and how == "worse") or compare.crashed(data["new"]):
                 name = slug(case.name)
                 (folder / f"{name}.json").unlink(missing_ok=True)  # (Last: without it, there is no recording.)
                 for ending in ("mp4", "pcm", "json"):

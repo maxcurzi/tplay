@@ -149,7 +149,7 @@ def accept(results, why, parts):
     for name in names:
         if "harness" in new[name] or compare.failed(new[name]):
             sys.exit(f"{name} did not play")
-        old[f"{name}~accepted"] = new[name]
+        old[compare.accepted_run(name)] = new[name]
     for entry in entries:
         if "recorded" in entry:
             entry["recorded"] = [name for name in entry["recorded"] if name not in names]

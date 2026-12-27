@@ -7,6 +7,7 @@ installed, or lacks an encoder) are left out, and `run.py` says which.
 
 import concurrent.futures
 import contextlib
+import fcntl
 import os
 import pathlib
 import shutil
@@ -828,6 +829,12 @@ def same_recipe(folder):
 def make(folder, names=None, workers=os.cpu_count()):
     """Makes the clips that aren't there yet. Returns the paths by name, and what went wrong."""
     same_recipe(folder)
+    with (pathlib.Path(folder) / "lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # while another check makes clips
+        return make_clips(folder, names, workers)
+
+
+def make_clips(folder, names, workers):
     maker = Maker(folder)
     names = list(CLIPS) if names is None else names
     # (First, so that no two clips make the same one.)

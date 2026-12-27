@@ -73,7 +73,7 @@ def breaks(what):
 def each(names, change):
     """Breaks what 0.14 did, and also what is accepted instead."""
     for name in names:
-        for which in (name, f"{name}~accepted"):
+        for which in (name, compare.accepted_run(name)):
             if which in BASE:
                 seen = copy.deepcopy(BASE[which])
                 change(seen)

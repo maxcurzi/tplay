@@ -151,7 +151,7 @@ def told(seen):
             "subtitles": seen["subtitles"]}  # fmt: skip
 
 
-def record(example, players, server, folder):
+def record(example, players, server, folder, baseline):
     case = next(case for case in cases.all_cases() if case.name == example["case"])
     clip = case.clip
     paths, problems = corpus.make(run.FOLDER.absolute(), [clip.name])
@@ -169,7 +169,9 @@ def record(example, players, server, folder):
     seconds = max(one["ended"] or max([entry[0] for entry in one["pictures"] + one["sound"]], default=0) for one in (old, new))
     video = folder / "both.mp4"
     film(seen, seconds, example.get("channel", 0), video)
-    how, said = result(old, new, compare.differences(case, old, new), case)
+    # (Next to what the old version does here, what is accepted instead counts.)
+    runs = {name: one for name, one in baseline.items() if name == compare.accepted_run(case.name)} | {case.name: old}
+    how, said = result(old, new, compare.closest(case, runs, {case.name: new}, compare.accepted())[1], case)
     print(f"{case.name}: {how}, {video.stat().st_size // 1024} KB", flush=True)
     return {
         "title": example["title"], "start": example["start"], "how": how, "said": said,
@@ -209,7 +211,7 @@ def main():
     server = watch.SoundServer()
     try:
         with tempfile.TemporaryDirectory() as folder:
-            examples = [record(example, (asked.old_tplay, asked.new_tplay), server, pathlib.Path(folder))
+            examples = [record(example, (asked.old_tplay, asked.new_tplay), server, pathlib.Path(folder), old)
                         for example in json.loads((HERE / "examples.json").read_text())]  # fmt: skip
     finally:
         server.close()

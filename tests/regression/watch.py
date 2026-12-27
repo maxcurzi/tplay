@@ -195,8 +195,10 @@ def watch(tplay, arguments, server, *, keys=(), seconds=9.0, length=6.0, pixels=
         command[1:1] = ["--mode", "10"]
     if piped:
         command = [sys.executable, playback.__file__, "--feed", str(piped), *command]
+    own = server.folder / sound.name  # for its files: if it is ended by force, it leaves them
+    own.mkdir()
     environment = {**server.env, "TERM": "xterm-256color", "PULSE_SINK": sound.name, "NO_COLOR": "",
-                   "ALSA_CONFIG_PATH": str(server.alsa), "RUST_BACKTRACE": "0", **(env or {})}  # fmt: skip
+                   "ALSA_CONFIG_PATH": str(server.alsa), "RUST_BACKTRACE": "0", "TMPDIR": str(own), **(env or {})}  # fmt: skip
     if delay:
         environment["PULSE_LATENCY_MSEC"] = str(round(delay * 1000))
     import fcntl
@@ -305,6 +307,7 @@ def watch(tplay, arguments, server, *, keys=(), seconds=9.0, length=6.0, pixels=
         usage = kill(pid, feeds=bool(piped))
     reader.join(5)  # (Until it has read the rest, and said when it ended.)
     os.close(fd)
+    shutil.rmtree(own, ignore_errors=True)
     began, samples = sound.finish()
     zero_ = zero or launched
     if keep is not None:

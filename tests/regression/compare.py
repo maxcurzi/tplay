@@ -281,6 +281,11 @@ def accepted(ffmpeg=False):
     return [entry for entry in entries if not (ffmpeg and entry.get("needs ffmpeg"))]
 
 
+def accepted_run(name):
+    """The name that the baseline has for what is accepted in a case."""
+    return f"{name}~accepted"
+
+
 def known(entries, name, what, amount=0):
     for entry in entries:
         if any(fnmatch.fnmatchcase(name, pattern) for pattern in entry.get("cases", ())):
@@ -323,9 +328,9 @@ def closest(case, old, new, entries):
 
     run, problems = min(found, key=lambda pair: (failures(pair[1]), len(pair[1])))
     why = next((entry["why"] for entry in entries if case.name in entry.get("recorded", ())), None)
-    if why and failures(problems):
+    other = old.get(accepted_run(case.name))  # (Only the baseline has these.)
+    if why and other and failures(problems):
         # It differs from the old version. Does it do what was accepted instead?
-        other = old[f"{case.name}~accepted"]
         still = differences(case, other, new[case.name])
         if not failures(still):
             return run, [finding._replace(why=why) for finding in problems]
