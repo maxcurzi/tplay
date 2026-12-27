@@ -78,15 +78,15 @@
     "recorded": ["subtitles/tx3g-fragmented.mp4", "subtitles/special-text.mkv", "subtitles/no-sound.mkv", "http/subtitles/srt.mkv", "http-no-ranges/subtitles/srt.mkv", "pipe/subtitles/srt.mkv"]
   },
   {
-    "why": "another subtitle track shows at once while paused, not only when it plays on",
-    "recorded": ["subtitles-and-jumps/long.mkv", "subtitles-and-jumps/long.mp4"]
-  },
-  {
     "why": "plays on after a jump back from the end; it stood still before",
     "recorded": ["pauses-and-end/h264.mp4", "pauses-and-end/h264.mkv", "pauses-and-end/h264-few-keyframes.mkv", "pauses-and-end/h264-fragmented.mp4", "pauses-and-end/h265.mkv", "pauses-and-end/vp9.webm", "pauses-and-end/av1.mp4", "pauses-and-end/h264-flac.mkv", "pauses-and-end/h264-vorbis.mkv", "pauses-and-end/h264-mp3.mp4", "pauses-and-end/mpeg4.avi", "pauses-and-end/video-only.mp4", "pauses-and-end/mp3.mp3", "pauses-and-end/flac.flac", "pauses-and-end/vorbis.ogg", "pauses-and-end/opus.opus", "pauses-and-end/aac.m4a", "pauses-and-end/wav.wav", "stays-at-the-end/container/mp4-index-last.mp4", "stays-at-the-end/vp9/profile0.webm", "stays-at-the-end/music/mp3-cbr.mp3"]
   },
   {
     "why": "goes on with the loop; it stood still before",
     "recorded": ["loop/container/matroska.mkv", "loop-after-a-jump/container/mp4-index-last.mp4", "loop-after-a-jump/vp9/profile0.webm", "loop-after-a-jump/music/mp3-cbr.mp3"]
+  },
+  {
+    "why": "another subtitle track shows at once while paused, not only when it plays on",
+    "recorded": ["subtitles-and-jumps/long.mkv", "subtitles-and-jumps/long.mp4"]
   }
 ]

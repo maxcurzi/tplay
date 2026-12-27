@@ -225,6 +225,7 @@ $('#screens').innerHTML=WHO.map(w=>`<figure style="--c:var(--${w})"><div class="
 $('#metrics').innerHTML=Object.entries(METRICS).map(([k,m])=>`<button data-m="${k}">${m.name}</button>`).join('')
 for(const e of ['seeked','loadeddata','pause'])video.addEventListener(e,show)
 video.addEventListener('play',run)
+document.addEventListener('visibilitychange',()=>{if(document.hidden)video.pause()}) // (nothing would stop it at the end of the case)
 $('#rows').onclick=$('#why').onclick=e=>{const b=e.target.closest('[data-n]');if(!b)return;choose(cases.find(c=>c.name===b.dataset.n));if(e.currentTarget.id==='why')$('#viewer').scrollIntoView()}
 $('#find').oninput=$('#area').onchange=list
 $('#sums').onclick=e=>{const b=e.target.closest('button');if(!b)return;only=b.dataset.how||null;list();if(only&&now?.how!==only)choose(shown()[0])}

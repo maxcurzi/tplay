@@ -95,10 +95,13 @@ class Recording:
 
     def finish(self):
         """The time it started at, and the samples."""
+        stopped = self.process.poll() is not None
         self.process.terminate()
         self.process.wait()
         self.thread.join(2)
         subprocess.run(["pactl", "unload-module", self.module], env=self.server.env, capture_output=True)
+        if stopped or not self.data:  # (Silence is recorded, too.)
+            raise RuntimeError("the sound could not be recorded")
         samples = np.frombuffer(bytes(self.data[: len(self.data) // 4 * 4]), "<i2").reshape(-1, 2) / 32768
         return self.start or 0.0, samples
 
@@ -279,7 +282,9 @@ def watch(tplay, arguments, server, *, keys=(), seconds=9.0, length=6.0, pixels=
             # Keep a picture's sequence that isn't complete for the next time.
             start = data.rfind(b"\x1b_")
             if start < 0 or b"\x1b\\" in data[start:]:
-                start = len(data) - 1 if data.endswith(b"\x1b") else -1
+                # Nor the end of a frame. (Both begin with the same character.)
+                cut = next((n for n in range(len(FRAME_END) - 1, 0, -1) if data.endswith(FRAME_END[:n])), 0)
+                start = len(data) - cut if cut else -1
             if start >= 0:
                 data, rest = data[:start], data[start:]
             for keys_, payload in PICTURE.findall(data):

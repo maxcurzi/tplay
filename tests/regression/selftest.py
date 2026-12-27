@@ -11,6 +11,7 @@ through. It plays nothing, and takes about a minute.
 import contextlib
 import copy
 import io
+import json
 import pathlib
 import sys
 import tempfile
@@ -293,12 +294,15 @@ def retries():
     yield "a clip that could not be made", code == 1 and name in said
     code, said = check(lambda new: new.pop(name), without=["h264/main"])
     yield "a clip that could not be made, which is known", code == 0
-    kept = BASE.pop(name)
-    try:
-        code, said = check(lambda new: new.pop(name, None))
-        yield "a clip of a new case that could not be made", code == 1 and name in said
-    finally:
-        BASE[name] = kept
+    real = run.BASELINE
+    with tempfile.TemporaryDirectory() as folder:
+        run.BASELINE = pathlib.Path(folder) / "baseline.json"
+        run.BASELINE.write_text(json.dumps({case: seen for case, seen in BASE.items() if case != name}))
+        try:
+            code, said = check(lambda new: new.pop(name))
+        finally:
+            run.BASELINE = real
+    yield "a clip of a new case that could not be made", code == 1 and name in said
 
 
 def main():
