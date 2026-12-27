@@ -215,7 +215,7 @@ Download **[tplay-windows-x64.zip](https://github.com/maxcurzi/tplay/releases/la
 .\tplay.exe <media> [options]
 ```
 
-It brings its own FFmpeg, so there is nothing else to install. For YouTube, put [yt-dlp.exe](https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe) in the same folder, and `deno.exe` from [this zip](https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip), which yt-dlp needs. Windows may warn that it doesn't know the publisher (the program isn't signed): choose "More info", then "Run anyway".
+It brings its own FFmpeg, so there is nothing else to install. For YouTube, run `get-youtube.cmd` in that folder once: it downloads the current yt-dlp and Deno into it. Run it again when YouTube stops working. Windows may warn that it doesn't know the publisher (the program isn't signed): choose "More info", then "Run anyway".
 
 ### Arch Linux
 

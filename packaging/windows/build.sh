@@ -51,6 +51,7 @@ done)
 
 version=$("$out/tplay.exe" --version | awk '{print $2}')
 sed "s/@VERSION@/$version/" packaging/windows/README.txt | sed 's/$/\r/' > "$out/README.txt"
+sed 's/$/\r/' packaging/windows/get-youtube.cmd > "$out/get-youtube.cmd"
 cp LICENSE "$out/licenses/tplay.txt"
 cp "$deps/ffmpeg/LICENSE.txt" "$out/licenses/FFmpeg.txt"
 # The LGPL 3.0 is a set of additions to the GPL 3.0, so it needs that text too.

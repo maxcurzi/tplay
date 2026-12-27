@@ -10,12 +10,11 @@ Windows may say it doesn't know the publisher, because the program isn't signed.
 Choose "More info", then "Run anyway".
 
 YOUTUBE
-Download yt-dlp.exe and put it in this folder, next to tplay.exe:
-   https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe
-It needs deno.exe. Unpack this zip into the same folder:
-   https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip
+Double-click get-youtube.cmd once. It downloads two programs that tplay needs for
+YouTube into this folder: yt-dlp (https://github.com/yt-dlp/yt-dlp) and Deno
+(https://deno.com).
 Then:   .\tplay.exe https://www.youtube.com/watch?v=aqz-KE-bpKQ
-If YouTube stops working one day, download a newer yt-dlp.exe.
+If YouTube stops working one day, run get-youtube.cmd again to update them.
 
 KEYS
    5            sharpest picture (0-9 change the picture mode)

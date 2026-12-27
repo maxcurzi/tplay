@@ -125,7 +125,12 @@ pub fn download_video(
         Err(MyError::Application(format!(
             "can't open this YouTube video.\nyt-dlp says: {}\n{}",
             reason(&stderr),
-            advice(&stderr, version(cancel).as_deref(), days_since_1970())
+            advice(
+                &stderr,
+                version(cancel).as_deref(),
+                days_since_1970(),
+                getter().as_deref()
+            )
         )))
     }
 }
@@ -163,6 +168,8 @@ fn cookies_failed(stderr: &str) -> bool {
     !reason.contains(UNKNOWN_BROWSER) && (reason.contains("cookie") || reason.contains("decrypt"))
 }
 
+const INSTALLATION: &str = "https://github.com/yt-dlp/yt-dlp/wiki/Installation";
+
 /// In yt-dlp's error for a browser that it has never heard of.
 const UNKNOWN_BROWSER: &str = "unsupported browser";
 
@@ -180,8 +187,19 @@ fn reason(stderr: &str) -> &str {
         .fold(line, |line, tail| line.split(tail).next().unwrap_or(line))
 }
 
-/// What the user can do about it. `version` is yt-dlp's, which is its date.
-fn advice(stderr: &str, version: Option<&str>, today: u64) -> String {
+/// How to get yt-dlp and Deno with the script that is in the Windows zip, if this
+/// is the tplay from there.
+fn getter() -> Option<String> {
+    const SCRIPT: &str = "get-youtube.cmd";
+    let program = std::env::current_exe().ok()?;
+    let folder = program.parent()?;
+    let there = folder.join(SCRIPT).is_file();
+    there.then(|| format!("run {SCRIPT} in {}", folder.display()))
+}
+
+/// What the user can do about it. `version` is yt-dlp's, which is its date;
+/// `getter` is from the function of that name.
+fn advice(stderr: &str, version: Option<&str>, today: u64, getter: Option<&str>) -> String {
     /// yt-dlp itself starts to warn at this age.
     const OLD: u64 = 90;
     /// (It refuses when a package manager installed it, and those are often behind.)
@@ -189,6 +207,7 @@ fn advice(stderr: &str, version: Option<&str>, today: u64) -> String {
                           If that refuses, get the current one: \
                           https://github.com/yt-dlp/yt-dlp/wiki/Installation";
 
+    let update = getter.unwrap_or(UPDATE);
     let reason = reason(stderr).to_lowercase();
     if reason.contains(UNKNOWN_BROWSER) {
         return "Name another browser with -b, or none: -b none".to_string();
@@ -198,16 +217,17 @@ fn advice(stderr: &str, version: Option<&str>, today: u64) -> String {
         && today.saturating_sub(date) > OLD
     {
         return format!(
-            "Your yt-dlp is from {version}, probably too old for YouTube. Update it: {UPDATE}"
+            "Your yt-dlp is from {version}, probably too old for YouTube. Update it: {update}"
         );
     }
     if reason.contains("sign in") {
         return "Name a browser that is signed in to YouTube, such as: -b chrome".to_string();
     }
     if stderr.contains("JavaScript runtime") {
-        return "yt-dlp needs Deno for YouTube. Install it: https://deno.com".to_string();
+        let install = getter.unwrap_or("https://deno.com");
+        return format!("yt-dlp needs Deno for YouTube. Install it: {install}");
     }
-    format!("If other videos fail too, update yt-dlp: {UPDATE}")
+    format!("If other videos fail too, update yt-dlp: {update}")
 }
 
 /// yt-dlp's version, such as `2026.12.12`.
@@ -251,11 +271,10 @@ fn run(
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(command, 0);
     let mut child = command.spawn().map_err(|e| match e.kind() {
-        ErrorKind::NotFound => MyError::Application(
-            "YouTube links need yt-dlp, which is not installed.\n\
-             See https://github.com/yt-dlp/yt-dlp/wiki/Installation"
-                .to_string(),
-        ),
+        ErrorKind::NotFound => MyError::Application(format!(
+            "YouTube links need yt-dlp, which is not installed.\nGet it: {}",
+            getter().as_deref().unwrap_or(INSTALLATION)
+        )),
         _ => MyError::Application(format!("Failed to run yt-dlp: {e}")),
     })?;
     loop {
@@ -324,7 +343,7 @@ ERROR: [youtube] x: Requested format is not available. Use --list-formats for a 
 
     #[test]
     fn test_advice_fits_the_cause() {
-        let advice = |stderr, version| advice(stderr, version, TODAY);
+        let advice = |stderr, version| advice(stderr, version, TODAY, None);
         assert!(advice(FORMAT, Some("2023.03.04")).contains("from 2023.03.04, probably too old"));
         for version in [
             Some("2026.12.12"),
@@ -336,6 +355,11 @@ ERROR: [youtube] x: Requested format is not available. Use --list-formats for a 
         }
         let no_deno = format!("WARNING: No supported JavaScript runtime could be found.\n{FORMAT}");
         assert!(advice(&no_deno, Some("2026.12.12")).contains("Deno"));
+        let getter = Some("run get-youtube.cmd in C:\\tplay");
+        for (stderr, version) in [(FORMAT, "2023.03.04"), (&no_deno, "2026.12.12")] {
+            let advice = super::advice(stderr, Some(version), TODAY, getter);
+            assert!(advice.ends_with(": run get-youtube.cmd in C:\\tplay"));
+        }
         let sign_in = "ERROR: [youtube] x: Sign in. Use --cookies-from-browser or --cookies";
         assert!(advice(sign_in, Some("2026.12.12")).contains("-b chrome"));
         assert!(advice(UNKNOWN, Some("2023.03.04")).contains("-b none"));

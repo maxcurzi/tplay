@@ -60,6 +60,20 @@ jobs:
           $env:TPLAY_TEST_FFMPEG = "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin\ffmpeg.exe"
           $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
           & $python tests/playback.py "$env:RUNNER_TEMP/unpacked/tplay/tplay.exe"
+      - name: Get what YouTube needs, twice as if to update it
+        shell: pwsh
+        run: |
+          cd "$env:RUNNER_TEMP/unpacked/tplay"
+          $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
+          foreach ($time in 1, 2) {
+            "" | .\get-youtube.cmd
+            if ($LASTEXITCODE) { exit 1 }
+          }
+          .\yt-dlp.exe --version
+          if ($LASTEXITCODE) { exit 1 }
+          .\deno.exe --version
+          if ($LASTEXITCODE) { exit 1 }
+          if (Test-Path yt-dlp.new, deno.zip | Where-Object { $_ }) { throw "it left something behind" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tplay-windows-x64
