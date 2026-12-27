@@ -4,7 +4,7 @@
 //! This asks the device for its delay itself. `cpal` takes it from the device's status,
 //! which has none for sound servers, so with Bluetooth headphones the picture would be
 //! ahead of the sound.
-use crate::audio::output::{MAX_DELAY, OutputState};
+use crate::audio::output::{MAX_DELAY, OutputState, sound_channels, spread};
 use alsa::pcm::{Access, Format, HwParams, IO, PCM};
 use alsa::{Direction, ValueOr};
 use crossbeam_channel::bounded;
@@ -46,7 +46,7 @@ impl Drop for Device {
 }
 
 /// Opens the default output, which plays what `state` holds. Returns its sample rate and
-/// number of channels as well.
+/// the number of channels to give it as well.
 pub(crate) fn open(state: &Arc<OutputState>) -> Option<(Device, u32, usize)> {
     // No buffer: if nobody waits for it any more, the thread ends.
     let (tx_opened, rx_opened) = bounded(0);
@@ -58,7 +58,10 @@ pub(crate) fn open(state: &Arc<OutputState>) -> Option<(Device, u32, usize)> {
             let Ok(output) = Output::open() else {
                 return;
             };
-            if tx_opened.send((output.rate, output.channels)).is_ok() {
+            if tx_opened
+                .send((output.rate, sound_channels(output.channels)))
+                .is_ok()
+            {
                 play(output, &thread_state);
             }
         })
@@ -146,7 +149,9 @@ impl Output {
     /// has played something.
     fn play(&self, state: &OutputState, failures: &mut u32) -> alsa::Result<()> {
         let mut writer = Writer::new(&self.pcm, self.format)?;
-        let mut samples = vec![0.0; self.period * self.channels];
+        let channels = sound_channels(self.channels);
+        let mut sound = vec![0.0; self.period * channels];
+        let mut samples = Vec::with_capacity(self.period * self.channels);
         let mut outdated = state.outdated();
         while !state.is_stopped() && !state.is_silent_instead() {
             if std::mem::replace(&mut outdated, state.outdated()) != outdated {
@@ -164,11 +169,13 @@ impl Output {
             let delay = self.pcm.delay().unwrap_or(0).max(0) as f64 / f64::from(self.rate);
             let delay = Duration::from_secs_f64(delay).min(MAX_DELAY);
             let emptied_at = Some(outdated);
-            if !state.fill_delayed(&mut samples, self.channels, self.rate, delay, emptied_at) {
+            if !state.fill_delayed(&mut sound, channels, self.rate, delay, emptied_at) {
                 continue;
             }
+            samples.clear();
+            samples.extend(spread(&sound, self.channels));
             let mut rest = &samples[..];
-            while !rest.is_empty() && !state.is_stopped() {
+            while !rest.is_empty() && !state.is_stopped() && !state.is_silent_instead() {
                 match writer.write(rest) {
                     Ok(frames) => {
                         rest = &rest[frames * self.channels..];

@@ -148,7 +148,6 @@ fn yt_dlp(
         command.args(arguments);
         command
     };
-    let mut without_cookies = String::new();
     if let Some(browser) = browser {
         let mut command = command();
         command.args(["--cookies-from-browser", browser]);
@@ -156,10 +155,8 @@ fn yt_dlp(
         if status.success() || !cookies_failed(&stderr) {
             return Ok((status, stderr));
         }
-        without_cookies = stderr;
     }
-    let (status, stderr) = run(&mut command(), stdout.try_clone()?, cancel)?;
-    Ok((status, without_cookies + &stderr))
+    run(&mut command(), stdout.try_clone()?, cancel)
 }
 
 /// Whether yt-dlp gave up because it couldn't read the browser's cookies.

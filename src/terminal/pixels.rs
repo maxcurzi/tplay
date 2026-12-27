@@ -133,7 +133,9 @@ fn read_answer(input: &input::Input) -> Vec<u8> {
     let mut complete = false;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        let Some(more) = input.read(left) else {
+        // (With no time left, it would still read what is there: keys, for example.)
+        let more = (!left.is_zero()).then(|| input.read(left)).flatten();
+        let Some(more) = more else {
             return answer;
         };
         answer.extend(more);

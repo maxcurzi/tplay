@@ -1,5 +1,5 @@
 //! Sound output through `cpal`, for every system but Linux.
-use crate::audio::output::{MAX_DELAY, OutputState};
+use crate::audio::output::{MAX_DELAY, OutputState, sound_channels, spread};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
 use std::sync::Arc;
@@ -8,7 +8,7 @@ use std::sync::Arc;
 pub(crate) type Device = cpal::Stream;
 
 /// Opens the default output, which plays what `state` holds. Returns its sample rate and
-/// number of channels as well.
+/// the number of channels to give it as well.
 pub(crate) fn open(state: &Arc<OutputState>) -> Option<(Device, u32, usize)> {
     #[cfg(windows)]
     keep_com_loaded();
@@ -63,7 +63,7 @@ pub(crate) fn open(state: &Arc<OutputState>) -> Option<(Device, u32, usize)> {
     };
 
     stream.play().ok()?;
-    Some((stream, sample_rate, channels as usize))
+    Some((stream, sample_rate, sound_channels(channels as usize)))
 }
 
 fn build_stream<T>(
@@ -74,7 +74,8 @@ fn build_stream<T>(
 where
     T: SizedSample + FromSample<f32>,
 {
-    let channels = config.channels as usize;
+    let device_channels = config.channels as usize;
+    let channels = sound_channels(device_channels);
     let sample_rate = config.sample_rate.0;
     let mut scratch = Vec::<f32>::new();
     let error_state = Arc::clone(&state);
@@ -83,9 +84,7 @@ where
         .build_output_stream(
             config,
             move |data: &mut [T], info| {
-                if scratch.len() != data.len() {
-                    scratch.resize(data.len(), 0.0);
-                }
+                scratch.resize(data.len() / device_channels * channels, 0.0);
                 let time = info.timestamp();
                 let delay = time
                     .playback
@@ -93,7 +92,7 @@ where
                     .unwrap_or_default();
                 let delay = delay.min(MAX_DELAY);
                 state.fill_delayed(&mut scratch, channels, sample_rate, delay, None);
-                for (dst, &src) in data.iter_mut().zip(&scratch) {
+                for (dst, src) in data.iter_mut().zip(spread(&scratch, device_channels)) {
                     *dst = T::from_sample(src);
                 }
             },

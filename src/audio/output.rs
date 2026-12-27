@@ -556,9 +556,46 @@ fn run_null_sink(state: Arc<OutputState>, sample_rate: u32, channels: usize) {
     }
 }
 
+/// How many channels of sound to make for a device with this many. FFmpeg knows no
+/// standard order for most numbers above 8 (of audio interfaces, for example), so
+/// those devices get stereo.
+pub(crate) fn sound_channels(device_channels: usize) -> usize {
+    if device_channels > 8 {
+        2
+    } else {
+        device_channels
+    }
+}
+
+/// Puts `sound` in the first channels of a device, and silence in the others.
+pub(crate) fn spread(sound: &[f32], device_channels: usize) -> impl Iterator<Item = f32> {
+    let frames = sound.chunks(sound_channels(device_channels).max(1));
+    frames.flat_map(move |frame| {
+        (0..device_channels).map(|i| frame.get(i).copied().unwrap_or_default())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_sound_goes_to_the_first_channels_of_a_large_device() {
+        let sound = [1.0, 2.0, 3.0, 4.0];
+        let same: Vec<f32> = spread(&sound, 2).collect();
+        assert_eq!(same, sound);
+        let wide: Vec<f32> = spread(&sound, 18).collect();
+        assert_eq!(wide.len(), 36);
+        assert_eq!(
+            (&wide[..3], &wide[18..21]),
+            (&[1.0, 2.0, 0.0][..], &[3.0, 4.0, 0.0][..])
+        );
+        assert_eq!(wide.iter().sum::<f32>(), 10.0);
+        // FFmpeg has to know every layout that is asked for.
+        for channels in (1..=64).map(sound_channels) {
+            assert!(!ffmpeg_next::ChannelLayout::default(channels as i32).is_empty());
+        }
+    }
 
     #[test]
     fn test_the_end_is_heard_only_after_the_delay_of_the_device() {

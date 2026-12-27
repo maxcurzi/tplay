@@ -539,22 +539,27 @@ def errors():
         assert message in re.sub(r"\s+", " ", run.text()), f"{arguments[0]}: said {run.text()[-200:]!r}"
 
 
-@check
-def quits_while_opening_youtube():
+def yt_dlp_that(does):
+    """The environment in which yt-dlp is a shell script."""
     if WINDOWS:
         raise Skipped("needs a program to stand in for yt-dlp")
     folder = pathlib.Path(tempfile.mkdtemp(dir=FOLDER))
-    fake = folder / "yt-dlp"
+    (folder / "yt-dlp").write_text(f"#!/bin/sh\n{does}")
+    (folder / "yt-dlp").chmod(0o755)
+    return {"PATH": f"{folder}{os.pathsep}{os.environ['PATH']}"}
+
+
+@check
+def quits_while_opening_youtube():
     seconds = f"97.{os.getpid()}"
-    fake.write_text(f"#!/bin/sh\nsleep {seconds} &\nwait\n")
-    fake.chmod(0o755)
+    env = yt_dlp_that(f"sleep {seconds} &\nwait\n")
     for key in b"q", b"\x03":
         run = Run(
             ["-b", "none", "https://www.youtube.com/watch?v=x"],
             [(2, key)],
             12,
             from_start=True,
-            env={"PATH": f"{folder}{os.pathsep}{os.environ['PATH']}"},
+            env=env,
         )
         assert run.exit == 0, f"{key!r}: exit code {run.exit}"
         assert run.ended < 4, f"{key!r}: took {run.ended - 2:.1f} s"
@@ -565,12 +570,7 @@ def quits_while_opening_youtube():
 
 @check
 def youtube_without_the_browsers_cookies():
-    if WINDOWS:
-        raise Skipped("needs a program to stand in for yt-dlp")
-    folder = pathlib.Path(tempfile.mkdtemp(dir=FOLDER))
-    fake = folder / "yt-dlp"
-    fake.write_text(
-        "#!/bin/sh\n"
+    env = yt_dlp_that(
         'case "$*" in\n'
         "*--cookies-from-browser*)\n"
         '    echo "ERROR: could not find firefox cookies database in \'/x\'" >&2; exit 1;;\n'
@@ -578,29 +578,29 @@ def youtube_without_the_browsers_cookies():
         f"*) cat '{CLIP}';;\n"
         "esac\n"
     )
-    fake.chmod(0o755)
-    path = f"{folder}{os.pathsep}{os.environ['PATH']}"
-    run = Run(["https://www.youtube.com/watch?v=x"], [(5, b"q")], 8, from_start=True, env={"PATH": path})
+    run = Run(["https://www.youtube.com/watch?v=x"], [(5, b"q")], 8, from_start=True, env=env)
     assert run.exit == 0, f"exit code {run.exit}, said {run.text()[-300:]!r}"
     assert run.drawn(0) > 100_000, "nothing was played"
+    env = yt_dlp_that(
+        'case "$*" in\n'
+        "*--cookies-from-browser*) echo 'ERROR: could not find firefox cookies database' >&2;;\n"
+        "*) printf 'Traceback:\\nKeyError: formats\\n' >&2;;\n"
+        "esac\n"
+        "exit 1\n"
+    )
+    said = Run(["https://www.youtube.com/watch?v=x"], seconds=10, from_start=True, env=env).text()
+    assert "yt-dlp says: KeyError: formats" in said, f"said {said[-300:]!r}"
 
 
 @check
 def says_that_yt_dlp_is_old():
-    if WINDOWS:
-        raise Skipped("needs a program to stand in for yt-dlp")
-    folder = pathlib.Path(tempfile.mkdtemp(dir=FOLDER))
-    fake = folder / "yt-dlp"
-    fake.write_text(
-        "#!/bin/sh\n"
+    env = yt_dlp_that(
         '[ "$1" = --version ] && echo 2023.03.04 && exit\n'
         "echo 'WARNING: [youtube] HTTP Error 400: Bad Request. Retrying (1/3)...' >&2\n"
         "echo 'ERROR: [youtube] x: \033]0;title\007Requested format is not available. Use --list-formats' >&2\n"
         "exit 1\n"
     )
-    fake.chmod(0o755)
-    path = f"{folder}{os.pathsep}{os.environ['PATH']}"
-    run = Run(["https://www.youtube.com/watch?v=x"], seconds=10, from_start=True, env={"PATH": path})
+    run = Run(["https://www.youtube.com/watch?v=x"], seconds=10, from_start=True, env=env)
     said = re.sub(r"\s+", " ", run.text())
     assert run.exit == 1, f"exit code {run.exit}"
     assert "Requested format is not available." in said, f"said {said[-300:]!r}"
