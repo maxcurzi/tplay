@@ -77,7 +77,6 @@ def save(case, seen, folder):
     big = show.area(case.name) == "Text modes and options"
     width, height = (show.WIDTH * 2, show.HEIGHT * 2) if big else (show.WIDTH, show.HEIGHT)
     file = folder / slug(case.name)
-    file.with_name(file.name + ".json").unlink(missing_ok=True)  # (Written last: without it, there is no recording.)
     channel = 0 if any((kept["sound"][1][:, 0] ** 2).mean() > 1e-6 for _, kept in seen if len(kept["sound"][1])) else 1
     sound = show.both_sounds(seen, seconds, channel)
     (np.clip(sound, -1, 1) * 32767).astype(np.int16).tofile(file.with_name(file.name + ".pcm"))
@@ -86,14 +85,18 @@ def save(case, seen, folder):
             ["nice", "-n", "19", "ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width * 2}x{height}",
              "-r", str(show.FPS), "-i", "-", "-c:v", "libx264", "-preset", "medium", "-crf", "36" if big else "31", "-g", "25",
              "-bf", "0", "-pix_fmt", "yuv420p", "-threads", "1", file.with_name(file.name + ".mp4")], stdin=subprocess.PIPE)  # fmt: skip
-        for picture in show.both_pictures(seen, seconds, width, height):
-            encoder.stdin.write(picture)
-        encoder.stdin.close()
+        try:
+            for picture in show.both_pictures(seen, seconds, width, height):
+                encoder.stdin.write(picture)
+            encoder.stdin.close()
+        except BaseException:
+            encoder.kill()
+            encoder.wait()
+            raise
         if encoder.wait():
             raise RuntimeError(f"FFmpeg could not record {case.name}")
     data = {"frames": frames, **{who: one for who, (one, _) in zip(WHO, seen)}}
-    with corpus.whole(file.with_name(file.name + ".json")) as part:
-        part.write_text(json.dumps(data, default=float))
+    file.with_name(file.name + ".json").write_text(json.dumps(data, default=float))
     return data
 
 
@@ -144,7 +147,9 @@ def record(players, folder, parts):
         data = done(case)
         return data is not None and verdict(case, data, baseline)[0] == "worse"
 
-    def one(case):
+    def one(case, again=False):
+        """Records a case. What is there already stays until the new recording is
+        complete, and also after it if this was only to see `again` and it is still worse."""
         for attempt in range(3):
             try:
                 seen = play_both(case, paths[case.clip.name], players, server)
@@ -153,8 +158,15 @@ def record(players, folder, parts):
                 print(f"{case.name}: {error!r}", flush=True)
         else:
             return
-        data = save(case, seen, folder)
-        print(f"{case.name}: {verdict(case, data, baseline)[0]}", flush=True)
+        with tempfile.TemporaryDirectory(prefix="new-", dir=folder) as new:
+            data = save(case, seen, pathlib.Path(new))
+            how = verdict(case, data, baseline)[0]
+            print(f"{case.name}: {how}", flush=True)
+            if not (again and how == "worse"):
+                name = slug(case.name)
+                (folder / f"{name}.json").unlink(missing_ok=True)  # (Last: without it, there is no recording.)
+                for ending in ("mp4", "pcm", "json"):
+                    (pathlib.Path(new) / f"{name}.{ending}").replace(folder / f"{name}.{ending}")
 
     def several(some, workers):
         with concurrent.futures.ThreadPoolExecutor(workers) as pool:
@@ -169,13 +181,7 @@ def record(players, folder, parts):
                 again = [case for case in chosen if is_worse(case)]
                 print(f"again: {len(again)} cases")
                 for case in again:
-                    before = {file: file.read_bytes() for file in folder.glob(f"{slug(case.name)}.*") if file.stem == slug(case.name)}
-                    try:
-                        one(case)
-                    finally:
-                        if done(case) is None or is_worse(case):
-                            for file, content in sorted(before.items(), key=lambda pair: pair[0].suffix == ".json"):
-                                file.write_bytes(content)
+                    one(case, again=True)
     finally:
         server.close()
     if missing := [case.name for case in chosen if not done(case)]:
@@ -260,6 +266,8 @@ def page(folder, finished, asked):
     report.chmod(0o755)
     (report / "media").mkdir(parents=True)
     out, number = {}, 0
+    there = {case.name for case, _ in recorded}
+    missing = [case.name for case in cases.all_cases() if case.name not in there]
     for title in dict.fromkeys(show.area(case.name) for case, _ in recorded):
         group = [(case, data) for case, data in recorded if show.area(case.name) == title]
         parts = -(-len(group) // PER_FILE)
@@ -283,6 +291,7 @@ def page(folder, finished, asked):
     (report / "cases.json").write_text("[\n" + ",\n".join(rows) + "\n]\n")
     text = (HERE / "gallery.html").read_text()
     text = text.replace("{{title}}", html.escape(asked.title)).replace("{{note}}", html.escape(asked.note))
+    text = text.replace("{{missing}}", json.dumps(missing, ensure_ascii=False).replace("<", "\\u003c"))
     text = text.replace("{{names}}", json.dumps({"old": asked.old_name, "new": asked.new_name}).replace("<", "\\u003c"))
     (report / "index.html").write_text(text)
     counts = {how: sum(entry["how"] == how for entry in out.values()) for how in (*show.RESULTS, "mixed")}
@@ -290,7 +299,7 @@ def page(folder, finished, asked):
     if finished.exists():
         shutil.rmtree(finished)
     report.rename(finished)
-    print(f"{finished}: {len(out)} cases, {counts}, {size / 1e6:.0f} MB")
+    print(f"{finished}: {len(out)} cases, {counts}, {size / 1e6:.0f} MB, not recorded: {len(missing)}")
 
 
 def main():

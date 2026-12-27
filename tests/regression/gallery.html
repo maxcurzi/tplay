@@ -59,7 +59,7 @@ summary{cursor:pointer;min-height:44px;font-weight:600;padding-top:10px}.note{co
 </style></head><body>
 <header class="band"><div><h1 id="finding">Loading the results</h1>
 <p>Every case was played with both versions, with the same file, link or stream and the same keys at the same moments. These are recordings of what each really showed and played. The clips are test patterns that carry their own time in picture and sound, so every difference can be measured.</p>
-<p>{{note}}</p></div>
+<p>{{note}}</p><p id="missing" style="overflow-wrap:anywhere"></p></div>
 <div id="sums" role="group" aria-label="Show only one result"></div></header>
 <section class="band" id="viewer">
 <div id="list"><input id="find" type="search" placeholder="Search, such as vp9, mkv, jumps" aria-label="Search the cases"><select id="area" aria-label="Kind of case"></select><div id="rows"></div></div>
@@ -84,6 +84,7 @@ const HOW={worse:['Worse','worse'],better:['Better than before','better'],mixed:
 const dot=h=>`<i class="dot ${HOW[h][1]}" style="--c:var(--${HOW[h][1]})"></i>`
 const KEYS={'\x1b[C':'→','\x1b[D':'←','\x1b[A':'↑','\x1b[B':'↓',' ':'space'},key=k=>KEYS[k]||k
 const video=document.createElement('video');video.muted=true;video.playsInline=true;video.preload='auto'
+const MISSING={{missing}}
 const slug=n=>n.replace(/[^a-z0-9]+/gi,'-').toLowerCase()
 let cases=[],now=null,course=null,t=0,only=null,audio,wanted=0,X=v=>v
 const files={}
@@ -249,6 +250,7 @@ fetch('cases.json').then(r=>r.json()).then(l=>{
   cases=l;const n=h=>l.filter(c=>c.how===h).length,bad=n('worse')+n('missing')
   $('#finding').textContent=`Of ${l.length} cases, ${n('same')} play the same, ${n('better')} play better and ${bad} ${bad===1?'plays':'play'} worse`
   $('#sums').innerHTML=[['',l.length,'All cases'],...Object.entries(HOW).filter(([h])=>n(h)).map(([h,[s]])=>[h,n(h),s])].map(([h,c,s])=>`<button data-how="${h}"><b>${c}</b>${s}</button>`).join('')
+  $('#missing').textContent=MISSING.length?`${MISSING.length} more could not be recorded, and are not counted: ${MISSING.join(', ')}.`:''
   $('#area').innerHTML='<option value="">All kinds of cases</option>'+[...new Set(l.map(c=>c.area))].map(a=>`<option>${esc(a)}</option>`).join('')
   why();list();new ResizeObserver(chart).observe($('#chart'));new ResizeObserver(dots).observe($('#lab'))
   choose(byHash()||l[0],false,true)
