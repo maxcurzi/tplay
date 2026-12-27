@@ -595,7 +595,7 @@ def says_that_yt_dlp_is_old():
         "#!/bin/sh\n"
         '[ "$1" = --version ] && echo 2023.03.04 && exit\n'
         "echo 'WARNING: [youtube] HTTP Error 400: Bad Request. Retrying (1/3)...' >&2\n"
-        "echo 'ERROR: [youtube] x: Requested format is not available. Use --list-formats' >&2\n"
+        "echo 'ERROR: [youtube] x: \033]0;title\007Requested format is not available. Use --list-formats' >&2\n"
         "exit 1\n"
     )
     fake.chmod(0o755)
@@ -606,6 +606,7 @@ def says_that_yt_dlp_is_old():
     assert "Requested format is not available." in said, f"said {said[-300:]!r}"
     assert "from 2023.03.04, probably too old for YouTube. Update it: yt-dlp -U" in said, f"said {said[-300:]!r}"
     assert "Retrying" not in said, f"said {said[-300:]!r}"
+    assert b"\x1b]0;title" not in b"".join(data for _, data in run.chunks), "the error commands the terminal"
 
 
 # ---------------------------------------------------------------------- running

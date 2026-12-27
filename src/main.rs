@@ -92,10 +92,17 @@ fn main() -> ExitCode {
     match play() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("Error: {}", error.message());
+            eprintln!("Error: {}", printable(error.message()));
             ExitCode::FAILURE
         }
     }
+}
+
+/// `text` without what could command the terminal: errors quote file names and
+/// what yt-dlp heard from a server.
+fn printable(text: &str) -> String {
+    let allowed = |c: &char| !c.is_control() || *c == '\n';
+    text.chars().filter(allowed).collect()
 }
 
 /// Plays what the command line asks for, until it ends or the user quits.
