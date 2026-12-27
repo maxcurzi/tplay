@@ -18,6 +18,11 @@
     "cases": ["subtitles-and-jumps/*"]
   },
   {
+    "why": "pictures that are damaged differ from one to the next, so being one picture apart looks like more",
+    "what": ["colors are different", "out of sync"],
+    "cases": ["broken/wrong-bits.*"]
+  },
+  {
     "why": "plays on after a jump back from the end; it stood still before",
     "what": ["picture is elsewhere", "isn't silent", "sound is elsewhere"],
     "cases": ["pauses-and-end/*", "stays-at-the-end/*"]

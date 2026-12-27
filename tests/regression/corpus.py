@@ -698,8 +698,11 @@ converted("svg.svg", "sh", "-c", 'printf \'<svg xmlns="http://www.w3.org/2000/sv
 
 def damaged(name, base_options, damage, sound=True, **about):
     def make(maker, out):
+        # (Without the special instructions of the processor, and with one thread: the file has to be
+        # the same everywhere, or the damage hits other places, and the baseline doesn't fit.)
+        same = ["-threads", "1", "-fflags", "+bitexact", *(["-x264-params", "asm=0"] if "libx264 " in base_options else [])]
         whole = maker.folder / "masters" / f"for-{name.replace('/', '-')}"
-        maker.ffmpeg("-i", maker.video(), "-i", maker.sound(), *base_options.split(), whole)
+        maker.ffmpeg("-cpuflags", "0", "-i", maker.video(), "-i", maker.sound(), *base_options.split(), *same, whole)
         out.write_bytes(damage(whole.read_bytes()))
 
     Clip(name, make, "broken", **about)
