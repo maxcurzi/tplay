@@ -10,7 +10,7 @@ use crossterm::{
 use std::io::{IsTerminal, Read, stdin, stdout};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
-use tplay::{DEFAULT_CHAR_MAP, MyError, Options, Player, Rect, modes};
+use tplay::{DEFAULT_CHAR_MAP, MyError, Options, Player, Rect, State, modes};
 
 /// Seek steps: arrow keys, and j/l (as on YouTube).
 const SEEK_STEP_SECONDS: f64 = 5.0;
@@ -297,6 +297,77 @@ impl Controls {
     }
 }
 
+/// The spinner in the middle of the screen until the first picture comes.
+struct Spinner {
+    since: Instant,
+    /// What is on the screen: the turn of the spinner, and the screen's size.
+    shown: Option<(usize, (u16, u16))>,
+    finished: bool,
+}
+
+impl Spinner {
+    const TURNS: [char; 4] = ['|', '/', '-', '\\'];
+    const TURN_TIME: Duration = Duration::from_millis(120);
+    /// What opens sooner, as most files do, comes without a spinner.
+    const PATIENCE: Duration = Duration::from_millis(400);
+
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            shown: None,
+            finished: false,
+        }
+    }
+
+    /// Turns the spinner, as long as nothing plays yet.
+    fn update(&mut self, player: &Player) -> Result<(), MyError> {
+        let waited = self.since.elapsed();
+        if self.finished || waited < Self::PATIENCE {
+            return Ok(());
+        }
+        // The first picture covers the spinner. With the lock held it can't come
+        // between looking at the state and drawing.
+        let lock = player.output_lock();
+        let state = player.status().state;
+        if state != State::Loading {
+            self.finished = true;
+            // It can also end without any picture, if the file is damaged.
+            if state == State::Ended && self.shown.is_some() {
+                Self::clear()?;
+                drop(lock);
+                player.redraw(); // there may have been one after all
+            }
+            return Ok(());
+        }
+        let turn = (waited.as_millis() / Self::TURN_TIME.as_millis()) as usize;
+        let size = terminal::size()?;
+        // (On a single row there is only room for the notice.)
+        if self.shown == Some((turn, size)) || size.1 < 2 {
+            return Ok(());
+        }
+        if self.shown.is_some_and(|(_, before)| before != size) {
+            Self::clear()?;
+        }
+        let text = format!("{} Loading", Self::TURNS[turn % Self::TURNS.len()]);
+        let (width, height) = size;
+        let left = width.saturating_sub(text.len() as u16) / 2;
+        let text: String = text.chars().take(width as usize).collect();
+        execute!(stdout(), MoveTo(left, height / 2), ResetColor, Print(text))?;
+        self.shown = Some((turn, size));
+        Ok(())
+    }
+
+    /// Clears the screen, except the first row, where the notice is.
+    fn clear() -> std::io::Result<()> {
+        execute!(
+            stdout(),
+            ResetColor,
+            MoveTo(0, 1),
+            Clear(ClearType::FromCursorDown)
+        )
+    }
+}
+
 /// Plays into the whole screen until the viewer quits or playback ends.
 fn play_fullscreen(
     start: impl FnOnce(Rect) -> Player,
@@ -309,7 +380,9 @@ fn play_fullscreen(
         width,
         height,
     });
+    let mut spinner = Spinner::new();
     while !player.is_finished() {
+        spinner.update(&player)?;
         controls.update_notice(&player)?;
         if !event::poll(Duration::from_millis(50))? {
             continue;

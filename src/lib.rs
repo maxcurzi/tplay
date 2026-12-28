@@ -529,7 +529,10 @@ fn run_playback(source: Source, options: &Options, wiring: Wiring) -> Result<(),
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum State {
-    /// Opening the media (for a YouTube link, asking yt-dlp: a few seconds).
+    /// Opening the media (for a YouTube link, asking yt-dlp: a few seconds), and
+    /// reading up to the first picture. Until then nothing is drawn, so a host can
+    /// draw in the video's rectangle: hold [`Player::output_lock`], and look at the
+    /// state while holding it.
     Loading,
     /// Playing.
     Playing,

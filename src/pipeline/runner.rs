@@ -209,9 +209,6 @@ impl Runner {
         allow_frame_skip: bool,
     ) -> Result<(), MyError> {
         barrier.wait();
-        if let Some(status) = &self.status {
-            status.set_started();
-        }
         let mut time_count = std::time::Instant::now();
         // make sure the first frame is shown immediately
         time_count -= self.target_frame_duration();
@@ -247,6 +244,9 @@ impl Runner {
                     self.media.skip_frames(frames_to_skip);
                 }
                 let frame = self.get_current_frame();
+                if let Some(status) = self.status.as_ref().filter(|_| frame.is_some()) {
+                    status.set_started();
+                }
                 if self.state == State::Running {
                     self.ended = frame.is_none();
                 }
@@ -901,11 +901,13 @@ impl Runner {
     ///
     /// # Returns
     ///
-    /// An Option containing a DynamicImage if the Runner's state is `Running`, or None otherwise.
+    /// The next frame, or while paused the last one again. If it was paused before there
+    /// was any, that is the first one.
     fn get_current_frame(&mut self) -> Option<DynamicImage> {
         match self.state {
             State::Running => self.media.next(),
-            State::Paused | State::Stopped => self.last_frame.clone(),
+            State::Paused => self.last_frame.clone().or_else(|| self.media.next()),
+            State::Stopped => self.last_frame.clone(),
         }
     }
 
