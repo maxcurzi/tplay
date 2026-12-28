@@ -51,6 +51,7 @@ def area(name):
 def result(old, new, problems, case, ffmpeg=False):
     """One of RESULTS, and what to say about it."""
     entries = compare.judged(compare.accepted(ffmpeg), case.name, problems, new)
+    entries.sort(key=lambda entry: entry[2] != "new")
     sections = {section for _, _, section, _ in entries}
     said = [f"{what[0].upper()}{what[1:]}: {details}"[:300] for what, details, _, _ in entries]
     said += sorted({why[0].upper() + why[1:] for *_, why in entries if why})

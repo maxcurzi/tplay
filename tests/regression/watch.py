@@ -242,6 +242,7 @@ def watch(tplay, arguments, server, *, keys=(), seconds=9.0, length=6.0, pixels=
     keys = sorted(keys, key=lambda key: key[0])
     pressed = [at for at, _ in keys]
     state = {"exit": None}
+    turn = {"number": 0, "told": 0}  # (how often it began again)
 
     def saw(at, *ways):
         """Notes what a picture says. `ways` are ways to look at it, and the first that can be read counts."""
@@ -252,8 +253,11 @@ def watch(tplay, arguments, server, *, keys=(), seconds=9.0, length=6.0, pixels=
         if not pattern_shown:
             lit.append([round(at, 2), round(float((rgb.max(2) > 60).mean() * 100), 1)])
         entry = [at, None if told is None else round(told, 2)]
-        # Once a second, and after each key, how good it is.
-        key = int(told + 0.02) if told is not None else -1 - int(at), stage(pressed, at)
+        # Once a second, after each key, and each time that it begins again, how good it is.
+        if told is not None:
+            turn["number"] += told < turn["told"] - 0.5
+            turn["told"] = told
+        key = int(told + 0.02) if told is not None else -1 - int(at), stage(pressed, at), turn["number"]
         if key not in shown_seconds:
             shown_seconds.add(key)
             if pattern_shown:

@@ -121,7 +121,8 @@ def verdict(case, data, baseline):
     found = [compare.closest(case, some, {case.name: data["new"]}, entries) for some in ([here, runs] if alike else [here])]
     x, problems = min(found, key=lambda pair: sum(compare.reason(entries, case.name, finding) is None for finding in pair[1]))
     how, said = show.result(x, data["new"], problems, case, ffmpeg=True)
-    why = next((why for finding in problems if (why := compare.reason(entries, case.name, finding))), "")
+    # (What is accepted doesn't explain what isn't.)
+    why = "" if how == "worse" else next((why for finding in problems if (why := compare.reason(entries, case.name, finding))), "")
     return how, [line for line in said if line.lower() != why.lower()], why, x is not data["old"]
 
 
