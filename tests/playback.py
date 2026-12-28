@@ -580,6 +580,8 @@ def spinner_while_loading():
     for what, screen in ("the video", run.screen(width=60, height=20)), ("the first picture, paused", paused.screen()):
         full(screen, what)
         assert not any("Loading" in screen.row(y) for y in range(screen.height)), f"the spinner covers {what}"
+    first = next(at for at, data in paused.chunks if len(data) > 1000)
+    assert paused.drawn(first + 1) == 0, "it isn't paused after a pause while loading"
     seen = Run(["-s", CLIP], seconds=1).text()
     assert "Loading" not in seen, "a spinner for a file that opens at once"
 

@@ -338,7 +338,8 @@ impl Spinner {
             return Ok(());
         }
         if self.shown.is_some_and(|(_, before)| before != size) {
-            execute!(stdout(), Clear(ClearType::All))?;
+            // (Except the first row, where the notice is.)
+            execute!(stdout(), MoveTo(0, 1), Clear(ClearType::FromCursorDown))?;
         }
         let text = format!("{} Loading", Self::TURNS[turn % Self::TURNS.len()]);
         let (width, height) = size;
