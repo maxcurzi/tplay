@@ -327,9 +327,16 @@ impl Spinner {
         }
         // The first picture covers the spinner. With the lock held it can't come
         // between looking at the state and drawing.
-        let _lock = player.output_lock();
-        if player.status().state != State::Loading {
+        let lock = player.output_lock();
+        let state = player.status().state;
+        if state != State::Loading {
             self.finished = true;
+            // It can also end without any picture, if the file is damaged.
+            if state == State::Ended && self.shown.is_some() {
+                Self::clear()?;
+                drop(lock);
+                player.redraw(); // there may have been one after all
+            }
             return Ok(());
         }
         let turn = (waited.as_millis() / Self::TURN_TIME.as_millis()) as usize;
@@ -338,8 +345,7 @@ impl Spinner {
             return Ok(());
         }
         if self.shown.is_some_and(|(_, before)| before != size) {
-            // (Except the first row, where the notice is.)
-            execute!(stdout(), MoveTo(0, 1), Clear(ClearType::FromCursorDown))?;
+            Self::clear()?;
         }
         let text = format!("{} Loading", Self::TURNS[turn % Self::TURNS.len()]);
         let (width, height) = size;
@@ -348,6 +354,16 @@ impl Spinner {
         execute!(stdout(), MoveTo(left, height / 2), ResetColor, Print(text))?;
         self.shown = Some((turn, size));
         Ok(())
+    }
+
+    /// Clears the screen, except the first row, where the notice is.
+    fn clear() -> std::io::Result<()> {
+        execute!(
+            stdout(),
+            ResetColor,
+            MoveTo(0, 1),
+            Clear(ClearType::FromCursorDown)
+        )
     }
 }
 
