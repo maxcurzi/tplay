@@ -396,7 +396,7 @@ Press a key to switch, or start in one with `--mode`.
 | `4` | Half blocks, two pixels per character |
 | `5` | Sextants, six pixels per character: the sharpest. Needs a terminal or font with the Unicode sextant glyphs (kitty, Ghostty, iTerm2, Alacritty and Windows Terminal have them) |
 | `6` | Shaded blocks (`░▒▓█`) |
-| `7`, `8` | Black and white, in blocks or in dots |
+| `7`, `8` | Black and white, in blocks or in dots. What counts as black follows the brightness of the picture, so dark scenes stay visible |
 | `9` | Braille patterns |
 | `v` | Real pixels, whatever the size of the font (experimental; `--mode 10`). Needs a terminal with the kitty graphics protocol: kitty, Ghostty or WezTerm (not Windows Terminal) |
 

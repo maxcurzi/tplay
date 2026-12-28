@@ -683,6 +683,8 @@ impl Runner {
             5 => BlockMode::Sextant,
             _ => BlockMode::None,
         };
+        // With only two characters, dark scenes would be all black.
+        self.pipeline.follow_brightness = matches!(idx, 7 | 8);
         self.pipeline.rebuild_lut();
 
         // Re-trigger resize so the block mode's pixels per cell are applied (or reverted)
