@@ -1,0 +1,92 @@
+[
+  {
+    "why": "pictures that are damaged differ from one to the next, so being one picture apart looks like more",
+    "what": ["colors are different", "out of sync"],
+    "cases": ["broken/wrong-bits.*"]
+  },
+  {
+    "why": "pictures that are damaged differ from one to the next, so being one picture apart looks like more",
+    "what": ["picture is less exact"],
+    "up to": 10,
+    "cases": ["broken/wrong-bits.*"]
+  },
+  {
+    "why": "no decoder for this video without FFmpeg",
+    "needs ffmpeg": true,
+    "what": ["doesn't play"],
+    "cases": ["h264/lossless.mp4", "h264/high422.mkv", "h264/high422-10bit.mkv", "h264/high444.mkv", "h264/rgb.mkv", "h264/gray.mkv", "h265/422.mkv", "vp8/*", "mpeg1/*", "mpeg2/*", "mpeg4/*", "msmpeg4/*", "wmv/*", "h263/*", "prores/*", "dnxhd/*", "lossless/*", "old/*", "other/jpeg2000.mkv", "other/dirac.mkv", "other/cineform.mov", "other/hap.mov", "other/snow.mkv", "size/odd.mkv", "*/mpeg4/xvid.avi", "*/mpeg4.avi"]
+  },
+  {
+    "why": "can't read this kind of file without FFmpeg",
+    "needs ffmpeg": true,
+    "what": ["doesn't play"],
+    "cases": ["h264/annexb.ts", "h264/raw.h264", "h265/raw.h265", "mjpeg/camera.avi", "container/transport.ts", "*/container/transport.ts", "container/bluray.m2ts", "container/h265.ts", "container/program.vob", "container/flash-h264.flv", "container/h264.avi", "container/openDML.avi", "container/by-mencoder.avi", "container/h264.asf", "container/broadcast.mxf", "container/edit.nut", "container/tivo.wtv", "container/*.ivf", "container/real.rm", "size/changes-midway.ts", "time/starts-late.ts", "*/h264.ts"]
+  },
+  {
+    "why": "no decoder for this sound without FFmpeg",
+    "needs ffmpeg": true,
+    "what": ["says", "is silent", "ends differently"],
+    "cases": ["sound/ac3.mkv", "sound/ac3-5.1.mp4", "sound/eac3.*", "sound/dts.mkv", "sound/truehd.mkv", "sound/wavpack.mkv", "sound/tta.mkv", "container/by-mkvmerge-header-stripping.mkv"]
+  },
+  {
+    "why": "plays the next track, as there is no AC-3 decoder without FFmpeg",
+    "needs ffmpeg": true,
+    "what": ["sound has another pitch"],
+    "cases": ["sound-tracks/ac3-then-aac.mkv"]
+  },
+  {
+    "why": "can't read this kind of music without FFmpeg",
+    "needs ffmpeg": true,
+    "what": ["doesn't play"],
+    "cases": ["music/speex.spx", "music/wave64.w64", "music/sun.au", "music/wma-*", "music/wavpack.wv", "music/true-audio.tta", "music/ac3.ac3", "music/eac3.eac3", "music/dts.dts", "music/truehd.thd", "music/gsm.gsm", "music/g722.g722", "music/real.ra"]
+  },
+  {
+    "why": "can't read this kind of image without FFmpeg",
+    "needs ffmpeg": true,
+    "what": ["doesn't play"],
+    "cases": ["image/tga.tga", "image/jpeg2000.jp2", "image/jpeg-xl.jxl", "image/dpx.dpx", "image/pcx.pcx", "image/sun.ras", "image/svg.svg"]
+  },
+  {
+    "why": "live streams need FFmpeg",
+    "needs ffmpeg": true,
+    "what": ["doesn't play"],
+    "cases": ["live/*", "youtube/live"]
+  },
+  {
+    "why": "jumps past the end in both; which picture was the last one before it is chance",
+    "what": ["picture is elsewhere"],
+    "cases": ["held-key/14-times/*"]
+  },
+  {
+    "why": "0.14 lands somewhere else each time after a jump in a .ts, with sound and picture up to a second apart",
+    "what": ["picture is elsewhere", "sound is elsewhere", "out of sync"],
+    "cases": ["jumps/h264.ts"],
+    "up to": 8
+  },
+  {
+    "why": "with a server this slow, 0.14 doesn't always get as far with several jumps in a row",
+    "what": ["picture is elsewhere", "sound is elsewhere"],
+    "up to": 6,
+    "cases": ["http-slow-jumps/h264.mp4"]
+  },
+  {
+    "why": "ends when the picture does; it went on without end before",
+    "recorded": ["time/sound-ends-early.mp4", "time/sound-ends-early.mkv"]
+  },
+  {
+    "why": "subtitles that were missing or came at the wrong time before",
+    "recorded": ["subtitles/tx3g-fragmented.mp4", "subtitles/special-text.mkv", "subtitles/no-sound.mkv", "http/subtitles/srt.mkv", "http-no-ranges/subtitles/srt.mkv", "pipe/subtitles/srt.mkv"]
+  },
+  {
+    "why": "plays on after a jump back from the end; it stood still before",
+    "recorded": ["pauses-and-end/h264.mp4", "pauses-and-end/h264.mkv", "pauses-and-end/h264-few-keyframes.mkv", "pauses-and-end/h264-fragmented.mp4", "pauses-and-end/h265.mkv", "pauses-and-end/vp9.webm", "pauses-and-end/av1.mp4", "pauses-and-end/h264-flac.mkv", "pauses-and-end/h264-vorbis.mkv", "pauses-and-end/h264-mp3.mp4", "pauses-and-end/mpeg4.avi", "pauses-and-end/video-only.mp4", "pauses-and-end/mp3.mp3", "pauses-and-end/flac.flac", "pauses-and-end/vorbis.ogg", "pauses-and-end/opus.opus", "pauses-and-end/aac.m4a", "pauses-and-end/wav.wav", "stays-at-the-end/container/mp4-index-last.mp4", "stays-at-the-end/vp9/profile0.webm", "stays-at-the-end/music/mp3-cbr.mp3"]
+  },
+  {
+    "why": "goes on with the loop; it stood still before",
+    "recorded": ["loop/container/matroska.mkv", "loop-after-a-jump/container/mp4-index-last.mp4", "loop-after-a-jump/vp9/profile0.webm", "loop-after-a-jump/music/mp3-cbr.mp3"]
+  },
+  {
+    "why": "another subtitle track shows at once while paused, not only when it plays on",
+    "recorded": ["subtitles-and-jumps/long.mkv", "subtitles-and-jumps/long.mp4"]
+  }
+]

@@ -663,6 +663,8 @@ def feed(file, command):
             process.stdin.close()
         except OSError:
             pass  # it has quit before the end
+    if process.returncode < 0:  # it was ended by a signal: end in the same way, so that it shows
+        os.kill(os.getpid(), -process.returncode)
     return process.returncode
 
 

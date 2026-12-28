@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{title}}</title>
+<!-- Made by tests/regression/gallery.py, with cases.json and media/ beside it. -->
+<meta name="claude:search" content="A test report that plays recordings of two versions of the tplay terminal media player side by side, one for each regression case: video, sound and image formats, subtitles, jumps, loops, links and streams. Filter or search the cases, watch and listen to either version, and compare sync, sharpness, loudness and processor time by format. Yellow header, white page, two screens and a dot chart.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;800&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#121212);--ink:light-dark(#111,#f3f3f0);--soft:light-dark(#575757,#b0b0aa);--line:light-dark(#dcdcd8,#373734);--panel:light-dark(#f4f4f1,#1e1e1c);--top:light-dark(#ffd21f,#e6b800);--old:light-dark(#8a8a86,#8d8d88);--new:light-dark(#0a4fff,#6d9bff);--worse:light-dark(#d1132c,#ff6b78);--better:light-dark(#007a4d,#3ccf8e);--same:light-dark(#bdbdb7,#5d5d58);--mixed:light-dark(#b45f00,#ffae4a);--both:light-dark(#111,#f3f3f0);--unchecked:var(--soft)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Figtree,system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(24px,3vw,44px) max(16px,calc((100vw - 1240px)/2))}
+header{background:var(--top);color:#111}
+h1,h2,h3,p{margin:0}h1,h2{font-weight:800;line-height:1.06;letter-spacing:-.01em;text-wrap:balance}
+h1{font-size:clamp(30px,4.2vw,48px);max-width:24ch}h2{font-size:clamp(25px,3vw,34px)}h3{font-size:18px;font-weight:600}
+p{max-width:70ch}header p{margin-top:12px}
+#sums{display:flex;flex-wrap:wrap;gap:10px;margin-top:20px}
+@media(min-width:960px){header{display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:40px;align-items:center}#sums{display:grid;grid-template-columns:1fr 1fr;margin:0}#sums button:first-child,#sums button:last-child:nth-child(even){grid-column:1/-1}}
+#sums button{color:#111;border-color:#111;background:none;text-align:start;padding:8px 16px 10px;line-height:1.2}
+#sums b{display:block;font-size:30px;font-weight:800;line-height:1.05}
+#sums button[aria-pressed=true]{background:#111;color:#fff}
+button,input,select{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:8px;min-height:44px;padding:6px 14px}
+button{cursor:pointer}button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+:is(button,input,select,svg,summary):focus-visible{outline:3px solid var(--new);outline-offset:2px}
+#viewer{display:grid;grid-template-columns:320px minmax(0,1fr);gap:20px 28px}
+#list{display:flex;flex-direction:column;gap:8px;height:780px}
+#rows{position:relative;flex:1;overflow-y:auto;border:1px solid var(--line);border-radius:8px;scrollbar-width:thin}
+#rows h3{position:sticky;top:0;background:var(--panel);padding:7px 12px;font-size:14px;z-index:1}
+#rows button{display:flex;gap:9px;align-items:baseline;width:100%;min-height:36px;border:0;border-radius:0;padding:5px 12px;text-align:start;font-size:15px;line-height:1.3;overflow-wrap:anywhere}
+#rows button:hover{background:var(--panel)}#rows button[aria-pressed=true]{background:var(--ink)}
+.dot{flex:none;width:11px;height:11px;border-radius:50%;background:var(--c);display:inline-block}
+.dot.both{background:none;border:2.5px solid var(--both)}[aria-pressed=true] .dot.both{border-color:var(--bg)}
+.dot.mixed{border-radius:0}.dot.worse{border-radius:2px;transform:rotate(45deg) scale(.9)}
+#title{display:flex;flex-wrap:wrap;gap:4px 14px;align-items:baseline;margin-bottom:10px}#title h2{font-size:24px;overflow-wrap:anywhere}
+#screens{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:end}
+figure{margin:0}.name{font-weight:600;margin-bottom:5px;display:flex;gap:8px;align-items:center}.name i{width:18px;height:5px;border-radius:3px;background:var(--c)}
+.tv{position:relative;background:#000;border-radius:6px;overflow:hidden;aspect-ratio:640/396}
+.tv canvas{display:block;width:100%;aspect-ratio:16/9}
+.sub{position:absolute;inset:auto 0 0;height:9.1%;display:grid;place-items:center;color:#fff;font:500 clamp(10px,1.3vw,16px)/1 ui-monospace,Menlo,Consolas,monospace;white-space:nowrap}
+.gone{position:absolute;inset:0;background:#000;color:#fff;padding:14px;font:14px/1.45 ui-monospace,Menlo,Consolas,monospace;overflow:auto;overflow-wrap:anywhere}.gone[hidden]{display:none}
+#bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:12px 0 4px}
+#bar span{color:var(--soft);font-size:15px}#time{font-variant-numeric:tabular-nums;margin-inline-end:auto;font-size:15px}
+#play{min-width:92px;background:var(--new);color:light-dark(#fff,#111);border-color:transparent;font-weight:600}
+#chart{display:block;width:100%;height:300px;cursor:pointer;touch-action:pan-y}svg text{fill:var(--soft);font-size:13px}
+#said{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px 28px;margin-top:8px}
+#said ul{margin:6px 0 0;padding-inline-start:20px}#said li{overflow-wrap:anywhere}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;font-size:15px}
+th,td{text-align:end;padding:5px 0 5px 12px;border-bottom:1px solid var(--line);font-weight:400}th:first-child,td:first-child{text-align:start;padding-left:0}thead th{font-weight:600}
+code{font:14px/1.5 ui-monospace,Menlo,Consolas,monospace;overflow-wrap:anywhere}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0}
+#lab{background:var(--panel)}#dots{display:block;width:100%;cursor:pointer}
+#hint{min-height:48px;font-size:15px}
+#why{display:grid;gap:22px;margin-top:18px}#why h3{display:flex;gap:10px;align-items:baseline}
+#why .cases{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}#why .cases button{min-height:34px;padding:3px 11px;font-size:14px;overflow-wrap:anywhere;text-align:start}
+.scroll{overflow:auto;max-height:640px;margin-top:12px}.scroll table{font-size:14px;min-width:880px}.scroll thead th{position:sticky;top:0;background:var(--bg)}
+summary{cursor:pointer;min-height:44px;font-weight:600;padding-top:10px}.note{color:var(--soft);font-size:15px;margin-top:14px}
+@media(max-width:960px){#viewer{grid-template-columns:minmax(0,1fr)}#list{height:320px}}
+@media(max-width:600px){#screens{gap:8px}#said{grid-template-columns:minmax(0,1fr)}.name{font-size:14px;line-height:1.2}#bar{gap:6px}.gone{font-size:11px;padding:8px}}
+</style></head><body>
+<header class="band"><div><h1 id="finding">Loading the results</h1>
+<p>Every case was played with both versions, with the same file, link or stream and the same keys at the same moments. These are recordings of what each really showed and played. The clips are test patterns that carry their own time in picture and sound, so every difference can be measured.</p>
+<p>{{note}}</p><p id="missing" style="overflow-wrap:anywhere"></p></div>
+<div id="sums" role="group" aria-label="Show only one result"></div></header>
+<section class="band" id="viewer">
+<div id="list"><input id="find" type="search" placeholder="Search, such as vp9, mkv, jumps" aria-label="Search the cases"><select id="area" aria-label="Kind of case"></select><div id="rows"></div></div>
+<div><div id="title"><h2 id="case"></h2><span id="how"></span></div>
+<div id="screens"></div>
+<div id="bar"><button id="play">Play</button><button id="back" aria-label="One picture back">&minus;1</button><button id="next" aria-label="One picture on">+1</button><output id="time"></output><span>Listen to</span><button data-ear="none" aria-pressed="true">Nothing</button><button data-ear="old" aria-pressed="false">Old</button><button data-ear="new" aria-pressed="false">New</button><button id="on" aria-pressed="false">Play on to the next case</button></div>
+<svg id="chart" tabindex="0" role="slider" aria-label="Time in the recording" aria-valuemin="0"></svg>
+<div id="said"><div><h3 id="what"></h3><ul id="details"></ul><p style="margin-top:12px"><code id="cmd"></code></p><p id="keys"></p></div><table id="numbers"></table></div></div>
+</section>
+<section class="band" id="lab"><h2>Sound against picture, and the other measurements</h2>
+<div class="row" id="metrics" role="group" aria-label="Measurement"></div>
+<p id="about"></p>
+<svg id="dots" role="img" aria-label="Each case as a dot, by kind of case"></svg>
+<div id="hint" aria-live="polite"></div></section>
+<section class="band"><h2>What is different, and why</h2><div id="why"></div></section>
+<section class="band" style="padding-top:0"><details id="table"><summary>All measurements as a table</summary><div class="scroll"></div></details>
+<p class="note">Pixel mode shows the pictures that tplay hands to the terminal. For text modes, the characters and colors on the screen were drawn with a common font. You hear the channel whose tone rises as the clip goes on. Measured on Linux, in a pseudo-terminal and with a virtual sound device; no real speakers, Windows or macOS.</p></section>
+<script>{
+const $=q=>document.querySelector(q),all=q=>document.querySelectorAll(q),esc=s=>String(s).replace(/[&<>"']/g,c=>`&#${c.charCodeAt()};`)
+const WHO=['old','new'],NAME={{names}}
+const HOW={worse:['Worse','worse'],better:['Better than before','better'],mixed:['Neither better nor worse','mixed'],same:['The same','same'],both:['Fails in both','both'],missing:['Missing','worse'],unchecked:['Not checked','unchecked']}
+const dot=h=>`<i class="dot ${HOW[h][1]}" style="--c:var(--${HOW[h][1]})"></i>`
+const KEYS={'\x1b[C':'→','\x1b[D':'←','\x1b[A':'↑','\x1b[B':'↓',' ':'space'},key=k=>KEYS[k]||k
+const video=document.createElement('video');video.muted=true;video.playsInline=true;video.preload='auto'
+const MISSING={{missing}}
+const slug=n=>n.replace(/[^a-z0-9]+/gi,'-').toLowerCase()
+let cases=[],now=null,course=null,t=0,only=null,audio,wanted=0,X=v=>v
+const files={}
+async function load(url,said){
+  const r=await fetch(url);if(!r.ok)throw Error(url+': '+r.status)
+  const parts=[],reader=r.body.getReader();let n=0
+  for(;;){const {done,value}=await reader.read();if(done)break;parts.push(value);n+=value.length;said?.(n)}
+  return new Blob(parts)
+}
+const media=n=>files[n]??=Promise.all([load(`media/${n}.mp4`,b=>{if(now?.file===n&&!course)$('#time').textContent=`Loading, ${(b/1e6).toFixed(1)} MB`}),load(`media/${n}.json`).then(b=>b.text())])
+  .then(([v,c])=>({url:URL.createObjectURL(new Blob([v],{type:'video/mp4'})),course:JSON.parse(c)})).catch(e=>{delete files[n];throw e})
+
+// The list.
+const shown=()=>{const q=$('#find').value.toLowerCase().split(/\s+/).filter(Boolean),a=$('#area').value;return cases.filter(c=>(!only||c.how===only)&&(!a||c.area===a)&&q.every(w=>(c.name+' '+c.area+' '+c.said.join(' ')).toLowerCase().includes(w)))}
+function list(){
+  const some=shown(),groups=Map.groupBy?Map.groupBy(some,c=>c.area):some.reduce((m,c)=>m.set(c.area,[...(m.get(c.area)||[]),c]),new Map())
+  $('#rows').innerHTML=[...groups].map(([g,l])=>`<h3>${esc(g)}, ${l.length}</h3>`+l.map(c=>`<button data-n="${esc(c.name)}" aria-pressed="${c===now}" title="${HOW[c.how][0]}">${dot(c.how)}${esc(c.name)}</button>`).join('')).join('')||'<p style="padding:12px">No case fits. Clear the search or the filters.</p>'
+  all('#sums button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.how===(only??'')))
+}
+// The screens.
+const at=(l,ms)=>{let a=0,b=l.length;while(a<b){const m=a+b>>1;l[m][0]<=ms?a=m+1:b=m}return a?l[a-1]:null}
+const over=(r,time)=>r.exit!==null&&time>r.ends+.02,loud=s=>s&&s[2]>-55
+function show(){
+  if(!now||!course)return
+  t=Math.min(Math.max(video.currentTime-now.start,0),now.seconds)
+  if(!video.paused&&t>=now.seconds-.05){video.pause();if($('#on').getAttribute('aria-pressed')==='true')return step(1,true)}
+  WHO.forEach((w,i)=>{
+    const r=now[w],g=$('#tv-'+w).getContext('2d')
+    if(video.readyState>1&&!video.seeking){const v=video.videoWidth/2;g.imageSmoothingEnabled=v>600;g.drawImage(video,i*v,0,v,video.videoHeight,0,0,640,360)}
+    const end=over(r,t),none=r.exit===null&&!course[w].pictures.length,sub=at(course[w].subtitles,t*1000)
+    $('#gone-'+w).hidden=!end&&!none
+    $('#sub-'+w).textContent=end||!sub?'':sub[1]
+  })
+  $('#time').textContent=`${t.toFixed(2)} of ${now.seconds.toFixed(1)} s`
+  $('#play').textContent=video.paused?'Play':'Pause'
+  const h=$('#head');if(h){h.setAttribute('x1',X(t));h.setAttribute('x2',X(t))}
+  $('#chart').setAttribute('aria-valuenow',t.toFixed(1))
+}
+const to=v=>{video.currentTime=now.start+Math.min(Math.max(v,.01),now.seconds-.05)},seek=v=>to(v+.01) // (just after a picture begins)
+const run=()=>{show();if(!video.paused)requestAnimationFrame(run)}
+async function choose(c,play,still){
+  if(!c)return
+  video.pause();now=c;course=null;const turn=++wanted
+  $('#case').textContent=c.name;$('#how').innerHTML=dot(c.how)+' '+HOW[c.how][0]
+  $('#what').textContent={same:'Both play it the same way',both:'Neither plays it'}[c.how]||'What is different'
+  $('#details').innerHTML=[c.why&&c.why[0].toUpperCase()+c.why.slice(1),...c.said,...(c.varies?['The old version does not always play this the same way. This result compares with its closest run, which may not be the one recorded here.']:[])].filter(Boolean).map(s=>`<li>${esc(s)}</li>`).join('')
+  $('#cmd').textContent=c.command
+  $('#keys').textContent=c.keys.length?'Keys: '+c.keys.map(([v,k])=>`${key(k)} at ${v} s`).join(', '):'No keys pressed.'
+  WHO.forEach(w=>{const g=$('#gone-'+w);g.textContent=c[w].exit?c[w].message||'Stopped with an error':c[w].exit===null?'Nothing was shown.'+(c[w].message?' '+c[w].message:''):'Played to the end.';g.hidden=true;$('#sub-'+w).textContent='';$('#tv-'+w).getContext('2d').clearRect(0,0,640,360)})
+  numbers();all('#rows button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.n===c.name))
+  if(!still)history.replaceState(null,'','#'+slug(c.name))
+  const row=$('#rows [aria-pressed=true]');if(row){const r=$('#rows');if(row.offsetTop<r.scrollTop+40||row.offsetTop>r.scrollTop+r.clientHeight-40)r.scrollTop=row.offsetTop-r.clientHeight/2}
+  $('#chart').innerHTML='';$('#time').textContent='Loading'
+  try{
+    const m=await media(c.file);if(turn!==wanted)return
+    course=m.course[c.name];if(video.src!==m.url)video.src=m.url
+    chart()
+    const begin=()=>{if(turn!==wanted)return;seek(play?0:Math.min(1.5,c.seconds/2));if(play)video.play().catch(()=>{})}
+    video.readyState?begin():video.addEventListener('loadedmetadata',begin,{once:true})
+  }catch(e){if(turn===wanted)$('#time').textContent='The recording could not be loaded'}
+}
+const step=(by,play)=>{const l=shown(),i=l.indexOf(now);choose(l[i+by],play)}
+function chart(){
+  const el=$('#chart'),W=el.clientWidth,H=300,L=76,R=10,top=28,bottom=196;if(!W||!course)return
+  X=v=>L+(W-L-R)*v/now.seconds
+  const places=WHO.flatMap(w=>course[w].pictures.concat(course[w].sound).map(p=>p[1])).filter(p=>p!==null),max=Math.max(1000,...places)
+  const Y=v=>bottom-(bottom-top)*v/max,every=now.seconds>24?5:now.seconds>12?4:now.seconds>7?2:1
+  let s=`<text x="0" y="${top+4}">${(max/1000).toFixed(0)} s</text><text x="0" y="${bottom+4}">0 s</text><text x="0" y="${(top+bottom)/2-6}">Place in</text><text x="0" y="${(top+bottom)/2+10}">the clip</text>`
+  for(let v=0;v<=now.seconds;v+=every)s+=`<line x1="${X(v)}" x2="${X(v)}" y1="${top}" y2="${bottom+56}" stroke="var(--line)"/><text x="${X(v)}" y="${H-28}" text-anchor="${v?'middle':'start'}">${v}${v?'':' s'}</text>`
+  let last=-99
+  now.keys.forEach(([v,k])=>{if(v>now.seconds)return;s+=`<line x1="${X(v)}" x2="${X(v)}" y1="${top-8}" y2="${bottom}" stroke="var(--soft)" stroke-dasharray="2 3"/>`;if(X(v)-last>18){s+=`<text x="${X(v)}" y="14" text-anchor="middle" style="fill:var(--ink);font-weight:600">${esc(key(k))}</text>`;last=X(v)}})
+  WHO.forEach((w,i)=>{
+    let d='',before=null
+    for(const [v,p] of course[w].pictures){if(p===null){before=null;continue}d+=(before===null?'M':'L')+X(v/1000).toFixed(1)+' '+Y(p).toFixed(1);before=p}
+    s+=`<path d="${d}" fill="none" stroke="var(--${w})" stroke-width="${i?2.5:6}" stroke-linejoin="round" ${i?'':'opacity=".6"'}/>`
+    for(const [v,p] of course[w].sound)if(p!==null&&v>=0&&v/1000<=now.seconds)s+=`<circle cx="${X(v/1000).toFixed(1)}" cy="${Y(p).toFixed(1)}" r="${i?2:3.2}" fill="${i?'var(--bg)':'none'}" stroke="var(--${w})" stroke-width="1.2"/>`
+    const y=bottom+16+i*20;s+=`<text x="0" y="${y+11}">${i?'New':'Old'} sound</text><rect x="${L}" y="${y}" width="${W-L-R}" height="13" rx="3" fill="var(--panel)"/>`
+    let from=null;const put=(a,b)=>{a=Math.max(a/1000,0);b=Math.min(b/1000,now.seconds);if(b>a)s+=`<rect x="${X(a)}" y="${y}" width="${Math.max(X(b)-X(a),1)}" height="13" rx="3" fill="var(--${w})"/>`}
+    course[w].sound.forEach(e=>{if(loud(e))from??=e[0];else if(from!==null){put(from,e[0]);from=null}});if(from!==null)put(from,course[w].sound.at(-1)[0]+100)
+    if(now[w].exit){const x=X(Math.max(now[w].ends,0));s+=`<line x1="${x}" x2="${x}" y1="${top}" y2="${y+13}" stroke="var(--worse)" stroke-width="2.5"/>`}
+  })
+  s+=`<text x="${L}" y="${H-6}">Lines: the picture. Rings: the sound. ${W>560?'On one line, they are in sync.':''}</text><line id="head" x1="0" x2="0" y1="18" y2="${bottom+56}" stroke="var(--ink)" stroke-width="2"/>`
+  el.setAttribute('viewBox',`0 0 ${W} ${H}`);el.innerHTML=s;el.setAttribute('aria-valuemax',now.seconds);show()
+}
+const late=v=>v===null?'':v===0?'together':`${Math.abs(v)} ms ${v<0?'early':'late'}`,unit=(u,n=0)=>v=>v===null?'':v.toFixed(n)+' '+u
+function numbers(){
+  const rows=[['Sound against picture','late',late],['Sharpness','sharp',unit('dB',1)],['Loudness','loud',unit('dB',1)],['Size','size',v=>v?v.join('×'):''],['Pictures shown','shown',String],['First picture after','starts',unit('s',2)],['Ended after','ends',v=>v===null?'went on':v.toFixed(1)+' s'],['Lines of subtitles','words',v=>v?String(v):''],['Processor time','cpu',unit('s',2)]]
+  $('#numbers').innerHTML='<thead><tr><th></th><th>Old</th><th>New</th></tr></thead><tbody>'+rows.map(([n,k,f])=>[n,...WHO.map(w=>f(now[w][k]))]).filter(r=>r[1]||r[2]).map(r=>`<tr>${r.map(v=>`<td>${esc(v||'none')}</td>`).join('')}</tr>`).join('')+'</tbody>'
+}
+// The measurements of all cases, as dots.
+const median=l=>{l=l.toSorted?l.toSorted((a,b)=>a-b):[...l].sort((a,b)=>a-b);const h=l.length>>1;return l.length?(l.length%2?l[h]:(l[h-1]+l[h])/2):null}
+const both=c=>c.how!=='both'&&WHO.every(w=>c[w].exit===null||c[w].exit===0)
+const METRICS={
+  late:{name:'Sound against picture',from:-400,to:400,ticks:[-400,-200,0,200,400],tick:v=>v?`${Math.abs(v)} ms ${v<0?'early':'late'}`:'in sync',f:late,use:c=>c.sync,say:'How far the sound is from the picture while a file plays from start to end. At the line in the middle they are together. The virtual sound device adds the same delay to both versions.'},
+  sharp:{name:'Sharpness',from:10,to:50,ticks:[10,20,30,40,50],tick:v=>v+' dB',f:unit('dB',1),use:()=>true,say:'How close the pictures are to the original pattern (peak signal to noise, higher is better). Strongly compressed clips, few colors and text modes are lower in any player.'},
+  loud:{name:'Loudness',from:-50,to:0,ticks:[-50,-40,-30,-20,-10,0],tick:v=>v+' dB',f:unit('dB',1),use:()=>true,say:'How loud the tone came out of the sound device. Both dots should be at the same place.'},
+  starts:{name:'Time to the first picture',from:0,to:3,ticks:[0,1,2,3],tick:v=>v+' s',f:unit('s',2),use:c=>c.old.starts!==null&&c.new.starts!==null,say:'From starting the program to the first picture. Lower is better.'},
+  cpu:{name:'Processor time',from:0,to:4,ticks:[0,1,2,3,4],tick:v=>v+' s',f:unit('s',2),use:()=>true,say:'What each run cost in processor time, all threads together. Lower is better.'}}
+let metric='late',spots=[]
+function dots(){
+  const m=METRICS[metric],el=$('#dots'),W=el.clientWidth;if(!W||!cases.length)return
+  const narrow=W<620,L=narrow?8:250,R=narrow?8:150,rowH=narrow?66:50,top=28,x=v=>L+(W-L-R)*(Math.min(Math.max(v,m.from),m.to)-m.from)/(m.to-m.from)
+  const some=cases.filter(c=>both(c)&&m.use(c)&&c.old[metric]!==null&&c.new[metric]!==null),groups=[...new Set(cases.map(c=>c.area))].map(a=>[a,some.filter(c=>c.area===a)]).filter(g=>g[1].length)
+  const H=top+groups.length*rowH+4;let s='';spots=[]
+  m.ticks.forEach((v,i)=>s+=`<line x1="${x(v)}" x2="${x(v)}" y1="20" y2="${H}" stroke="${v===0&&m.from<0?'var(--soft)':'var(--line)'}"/>`+(narrow&&i%2?'':`<text x="${x(v)}" y="13" text-anchor="${narrow&&!i?'start':narrow&&i===m.ticks.length-1?'end':'middle'}">${m.tick(v)}</text>`))
+  groups.forEach(([a,l],i)=>{
+    const y=top+i*rowH,mid=y+(narrow?26:8);s+=`<line x1="0" x2="${W}" y1="${y}" y2="${y}" stroke="var(--line)"/>`
+    const med=WHO.map(w=>median(l.map(c=>c[w][metric])))
+    s+=`<text x="0" y="${narrow?y+15:y+30}" style="fill:var(--ink);font-size:${narrow?14:15}px">${esc(a)}, ${l.length}</text>`
+    s+=narrow?`<text x="${W}" y="${y+15}" text-anchor="end" style="fill:var(--ink)">now ${esc(m.f(med[1]))}</text>`:`<text x="${W}" y="${y+20}" text-anchor="end">${esc(m.f(med[0]))}</text><text x="${W}" y="${y+39}" text-anchor="end" style="fill:var(--ink);font-weight:600">now ${esc(m.f(med[1]))}</text>`
+    WHO.forEach((w,k)=>{const cy=mid+7+k*19
+      l.forEach(c=>{const cx=x(c[w][metric]);spots.push([cx,cy,c]);s+=`<circle cx="${cx.toFixed(1)}" cy="${cy}" r="4.5" fill="var(--${w})" opacity=".45"/>`})
+      s+=`<line x1="${x(med[k])}" x2="${x(med[k])}" y1="${cy-8}" y2="${cy+8}" stroke="var(--ink)" stroke-width="2.5"/>`})
+  })
+  s+='<circle id="ring" r="8" fill="none" stroke="var(--ink)" stroke-width="2" visibility="hidden"/><circle id="ring2" r="8" fill="none" stroke="var(--ink)" stroke-width="2" visibility="hidden"/>'
+  el.setAttribute('viewBox',`0 0 ${W} ${H}`);el.style.height=H+'px';el.innerHTML=s
+  const out=some.filter(c=>WHO.some(w=>c[w][metric]<m.from||c[w][metric]>m.to)).length
+  $('#about').textContent=m.say+` Upper dots are the old version, lower dots the new one, and each line marks the median.`+(out?` ${out===1?'One case lies':out+' cases lie'} beyond the scale and sit${out===1?'s':''} at its edge.`:'')
+  $('#hint').textContent='Point at a dot to see its case. Press it to open the recording.'
+  all('#metrics button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.m===metric))
+}
+const near=e=>{const r=$('#dots').getBoundingClientRect(),px=e.clientX-r.left,py=e.clientY-r.top;let best=null,d=18;for(const p of spots){const q=Math.hypot(p[0]-px,p[1]-py);if(q<d){d=q;best=p}}return best}
+$('#dots').onpointermove=e=>{const p=near(e),two=p?spots.filter(s=>s[2]===p[2]):[];['#ring','#ring2'].forEach((q,i)=>{const r=$(q);if(!r)return;r.setAttribute('visibility',two[i]?'visible':'hidden');if(two[i]){r.setAttribute('cx',two[i][0]);r.setAttribute('cy',two[i][1])}});if(p)$('#hint').textContent=`${p[2].name}: ${METRICS[metric].f(p[2].old[metric])}, now ${METRICS[metric].f(p[2].new[metric])}`}
+$('#dots').onclick=e=>{const p=near(e);if(p){choose(p[2]);$('#viewer').scrollIntoView()}}
+// What is different.
+function why(){
+  const groups=new Map()
+  for(const h of ['worse','missing','mixed','better','both'])for(const c of cases.filter(c=>c.how===h)){
+    const w=c.why||(h==='both'?'Neither version plays these':c.said.at(-1)||'').replace(/:.*/s,''),k=h+w
+    groups.has(k)?groups.get(k).l.push(c):groups.set(k,{h,w,l:[c]})}
+  $('#why').innerHTML=[...groups.values()].map(g=>`<div><h3>${dot(g.h)}<span>${HOW[g.h][0]}: ${esc(g.w.charAt(0).toLowerCase()+g.w.slice(1))}</span></h3><div class="cases">${g.l.map(c=>`<button data-n="${esc(c.name)}">${esc(c.name)}</button>`).join('')}</div></div>`).join('')
+}
+function table(){
+  const cols=[['Sound against picture','late',late],['Sharpness','sharp',unit('dB',1)],['Loudness','loud',unit('dB',1)],['First picture','starts',unit('s',2)],['Processor','cpu',unit('s',2)]]
+  $('#table .scroll').innerHTML=`<table><thead><tr><th>Case</th><th>Result</th>${cols.map(c=>`<th>${c[0]}, old</th><th>New</th>`).join('')}</tr></thead><tbody>${cases.map(c=>`<tr><td>${esc(c.name)}</td><td>${HOW[c.how][0]}</td>${cols.map(([,k,f])=>WHO.map(w=>`<td>${f(c[w][k])}</td>`).join('')).join('')}</tr>`).join('')}</tbody></table>`
+}
+$('#screens').innerHTML=WHO.map(w=>`<figure style="--c:var(--${w})"><div class="name"><i></i>${w==='old'?'Old':'New'}: ${esc(NAME[w])}</div><div class="tv"><canvas id="tv-${w}" width="640" height="360"></canvas><div class="sub" id="sub-${w}"></div><div class="gone" id="gone-${w}" hidden></div></div></figure>`).join('')
+$('#metrics').innerHTML=Object.entries(METRICS).map(([k,m])=>`<button data-m="${k}">${m.name}</button>`).join('')
+for(const e of ['seeked','loadeddata','pause'])video.addEventListener(e,show)
+video.addEventListener('play',run)
+document.addEventListener('visibilitychange',()=>{if(document.hidden)video.pause()}) // (nothing would stop it at the end of the case)
+$('#rows').onclick=$('#why').onclick=e=>{const b=e.target.closest('[data-n]');if(!b)return;choose(cases.find(c=>c.name===b.dataset.n));if(e.currentTarget.id==='why')$('#viewer').scrollIntoView()}
+$('#find').oninput=$('#area').onchange=list
+$('#sums').onclick=e=>{const b=e.target.closest('button');if(!b)return;only=b.dataset.how||null;list();if(only&&now?.how!==only)choose(shown()[0])}
+$('#metrics').onclick=e=>{if(e.target.dataset.m){metric=e.target.dataset.m;dots()}}
+$('#play').onclick=()=>{if(!course)return;if(video.paused){if(t>=now.seconds-.1)seek(0);video.play().catch(()=>{})}else video.pause()}
+$('#back').onclick=()=>{video.pause();to(t-.04)};$('#next').onclick=()=>{video.pause();to(t+.04)}
+$('#on').onclick=e=>e.currentTarget.setAttribute('aria-pressed',e.currentTarget.getAttribute('aria-pressed')!=='true')
+const point=e=>{const r=$('#chart').getBoundingClientRect();if(course)seek((e.clientX-r.left-76)/(r.width-86)*now.seconds)}
+$('#chart').onpointerdown=e=>{e.currentTarget.setPointerCapture(e.pointerId);point(e)}
+$('#chart').onpointermove=e=>{if(e.buttons)point(e)}
+$('#chart').onkeydown=e=>{const d={ArrowLeft:-.2,ArrowRight:.2}[e.key];if(d){e.preventDefault();seek(t+d)}else if(e.key===' '){e.preventDefault();$('#play').click()}}
+$('#rows').onkeydown=e=>{const d={ArrowUp:-1,ArrowDown:1}[e.key];if(d){e.preventDefault();step(d);$('#rows [aria-pressed=true]')?.focus()}}
+$('#bar').addEventListener('click',e=>{
+  const ear=e.target.dataset.ear;if(!ear)return
+  if(!audio&&ear!=='none'){const c=new AudioContext(),split=c.createChannelSplitter(2);c.createMediaElementSource(video).connect(split);audio={c};WHO.forEach((w,i)=>{const g=audio[w]=c.createGain();split.connect(g,i);g.connect(c.destination)})}
+  if(audio){audio.c.resume();WHO.forEach(w=>audio[w].gain.value=w===ear?.5:0)}
+  video.muted=ear==='none';all('[data-ear]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.ear===ear))
+})
+$('#table').ontoggle=()=>{if($('#table').open&&cases.length&&!$('#table table'))table()}
+const byHash=()=>cases.find(c=>slug(c.name)===location.hash.slice(1))
+addEventListener('hashchange',()=>{const c=byHash();if(c&&c!==now)choose(c,false,true)})
+fetch('cases.json').then(r=>r.json()).then(l=>{
+  cases=l;const n=h=>l.filter(c=>c.how===h).length,bad=n('worse')+n('missing')
+  $('#finding').textContent=`Of ${l.length} cases, ${n('same')} play the same, ${n('better')} play better and ${bad} ${bad===1?'plays':'play'} worse`
+  $('#sums').innerHTML=[['',l.length,'All cases'],...Object.entries(HOW).filter(([h])=>n(h)).map(([h,[s]])=>[h,n(h),s])].map(([h,c,s])=>`<button data-how="${h}"><b>${c}</b>${s}</button>`).join('')
+  $('#missing').textContent=MISSING.length?`${MISSING.length} more could not be recorded, and are not counted: ${MISSING.join(', ')}.`:''
+  $('#area').innerHTML='<option value="">All kinds of cases</option>'+[...new Set(l.map(c=>c.area))].map(a=>`<option>${esc(a)}</option>`).join('')
+  why();list();$('#table').ontoggle();new ResizeObserver(chart).observe($('#chart'));new ResizeObserver(dots).observe($('#lab'))
+  choose(byHash()||l[0],false,true)
+}).catch(()=>{$('#finding').textContent='The results could not be loaded'})
+}</script></body></html>
