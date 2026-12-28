@@ -23,6 +23,9 @@ pub struct ImagePipeline {
     pub smooth_resize: bool,
     /// Two-color block rendering (half blocks or sextants), or plain characters.
     pub block_mode: BlockMode,
+    /// For a char map of two characters: tell them apart at a brightness that follows the
+    /// picture's (see `cut_for`), instead of always at half.
+    pub follow_brightness: bool,
 }
 
 /// How many pixels each terminal cell shows.
@@ -70,6 +73,7 @@ impl ImagePipeline {
             lut,
             smooth_resize: false,
             block_mode: BlockMode::None,
+            follow_brightness: false,
         }
     }
 
@@ -207,18 +211,19 @@ impl ImagePipeline {
     pub fn to_ascii_from_rgb(&self, rgb_data: &[u8], width: u32, height: u32) -> String {
         let capacity = (width + 1) as usize * height as usize + 1;
         let mut output = String::with_capacity(capacity);
+        let lut = match self.char_map[..] {
+            [dark, bright] if self.follow_brightness => {
+                let cut = cut_for(rgb_data);
+                std::array::from_fn(|lum| if lum < cut { dark } else { bright })
+            }
+            _ => self.lut,
+        };
 
         for y in 0..height {
             let row_start = (y * width * 3) as usize;
             for x in 0..width {
                 let idx = row_start + (x as usize) * 3;
-                let r = rgb_data[idx] as u32;
-                let g = rgb_data[idx + 1] as u32;
-                let b = rgb_data[idx + 2] as u32;
-                // BT.709 (sRGB) luma, matching the image crate's into_luma8():
-                // 2126/10000 ≈ 0.2126, 7152/10000 ≈ 0.7152, 722/10000 ≈ 0.0722
-                let lum = ((r * 2126 + g * 7152 + b * 722) / 10000) as usize;
-                output.push(self.lut[lum]);
+                output.push(lut[luma(&rgb_data[idx..idx + 3])]);
             }
 
             if self.new_lines && y < height - 1 {
@@ -317,6 +322,24 @@ impl ImagePipeline {
 
         (output, rgb_out)
     }
+}
+
+/// How bright a pixel is (0-255): BT.709 (sRGB) luma, matching the image crate's
+/// into_luma8().
+fn luma(rgb: &[u8]) -> usize {
+    let [r, g, b] = [rgb[0] as usize, rgb[1] as usize, rgb[2] as usize];
+    // 2126/10000 ≈ 0.2126, 7152/10000 ≈ 0.7152, 722/10000 ≈ 0.0722
+    (r * 2126 + g * 7152 + b * 722) / 10000
+}
+
+/// The brightness from which on a pixel counts as bright, if there is only bright and
+/// dark. In a bright picture that is half of the full brightness. In a darker one it is
+/// lower, so that there is something to see: a little below the average, as noise would
+/// make a flat picture flicker right at it. Down to nearly black, where only noise is left.
+fn cut_for(rgb_data: &[u8]) -> usize {
+    let pixels = (rgb_data.len() / 3).max(1);
+    let average = rgb_data.chunks_exact(3).map(luma).sum::<usize>() / pixels;
+    (average * 7 / 8).clamp(16, 128)
 }
 
 /// Splits a cell's pixels into two colors. Returns the mask of pixels drawn in
@@ -470,6 +493,36 @@ mod tests {
         let (glyphs, colors) = pipeline.to_sextants_from_rgb(&rgb, 8, 6);
         assert_eq!(glyphs.chars().count(), 4 * 2);
         assert_eq!(colors.len(), 4 * 2 * 6);
+    }
+
+    /// What two characters make of gray pixels, in a single row.
+    fn two_characters(follow_brightness: bool, grays: &[u8]) -> String {
+        let width = grays.len() as u32;
+        let mut pipeline = ImagePipeline::new((width, 1), vec!['.', '#'], false);
+        pipeline.follow_brightness = follow_brightness;
+        let rgb: Vec<u8> = grays.iter().flat_map(|gray| [*gray; 3]).collect();
+        pipeline.to_ascii_from_rgb(&rgb, width, 1)
+    }
+
+    #[test]
+    fn test_two_characters_show_dark_pictures() {
+        let dark = [10, 60, 20, 50];
+        assert_eq!(two_characters(false, &dark), "....");
+        assert_eq!(two_characters(true, &dark), ".#.#");
+        // Nothing to see in black, even if it is noisy.
+        assert_eq!(two_characters(true, &[0, 9, 4, 12]), "....");
+        // A flat dark picture is all of one kind, noise or not.
+        assert_eq!(two_characters(true, &[40, 38, 41, 39]), "####");
+    }
+
+    #[test]
+    fn test_two_characters_keep_bright_pictures() {
+        for bright in [[255; 4], [127, 128, 255, 200], [120, 250, 240, 130]] {
+            assert_eq!(
+                two_characters(true, &bright),
+                two_characters(false, &bright)
+            );
+        }
     }
 
     #[test]
