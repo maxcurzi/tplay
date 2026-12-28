@@ -49,7 +49,7 @@ pub struct PlaybackStatus {
     /// 0: not known.
     duration_ms: AtomicU64,
     paused: AtomicBool,
-    /// Playback is under way (the media is open, frames are coming).
+    /// Playback is under way: the media is open, and the first frame has come.
     started: AtomicBool,
     /// The media has played to its end.
     ended: AtomicBool,

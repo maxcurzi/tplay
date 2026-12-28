@@ -12,6 +12,8 @@ downloaded.
 
 import codecs
 import concurrent.futures
+import contextlib
+import http.server
 import os
 import pathlib
 import queue
@@ -547,6 +549,39 @@ def yt_dlp_that(does):
     (folder / "yt-dlp").write_text(f"#!/bin/sh\n{does}")
     (folder / "yt-dlp").chmod(0o755)
     return {"PATH": f"{folder}{os.pathsep}{os.environ['PATH']}"}
+
+
+class SlowServer(http.server.BaseHTTPRequestHandler):
+    """Lets every download wait for 2 seconds."""
+
+    def do_GET(self):
+        time.sleep(2)
+        self.send_response(200)
+        self.end_headers()
+        with contextlib.suppress(ConnectionError):
+            self.wfile.write(SHORT.read_bytes())
+
+    def log_message(self, *_):
+        pass
+
+
+@check
+def spinner_while_loading():
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowServer) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        link = f"http://127.0.0.1:{server.server_port}/short.mp4"
+        run = Run(["-s", link], [(1.2, (60, 20))], 12, from_start=True)
+        paused = Run(["-s", link], [(1, b" ")], 12, from_start=True)
+        server.shutdown()
+    seen = {run.screen(at / 10).row(HEIGHT // 2) for at in range(8, 12)}
+    assert len(seen) > 1 and all(re.fullmatch(r"[|/\\-] Loading", row) for row in seen), f"shows {seen}"
+    seen = [row for row in map(run.screen(1.8, 60, 20).row, range(20)) if row]
+    assert len(seen) == 1 and "Loading" in seen[0], f"after resizing, shows {seen}"
+    for what, screen in ("the video", run.screen(width=60, height=20)), ("the first picture, paused", paused.screen()):
+        full(screen, what)
+        assert not any("Loading" in screen.row(y) for y in range(screen.height)), f"the spinner covers {what}"
+    seen = Run(["-s", CLIP], seconds=1).text()
+    assert "Loading" not in seen, "a spinner for a file that opens at once"
 
 
 @check

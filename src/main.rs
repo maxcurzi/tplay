@@ -10,7 +10,7 @@ use crossterm::{
 use std::io::{IsTerminal, Read, stdin, stdout};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
-use tplay::{DEFAULT_CHAR_MAP, MyError, Options, Player, Rect, modes};
+use tplay::{DEFAULT_CHAR_MAP, MyError, Options, Player, Rect, State, modes};
 
 /// Seek steps: arrow keys, and j/l (as on YouTube).
 const SEEK_STEP_SECONDS: f64 = 5.0;
@@ -297,6 +297,59 @@ impl Controls {
     }
 }
 
+/// The spinner in the middle of the screen until the first picture comes.
+struct Spinner {
+    since: Instant,
+    /// What is on the screen: the turn of the spinner, and the screen's size.
+    shown: Option<(usize, (u16, u16))>,
+    finished: bool,
+}
+
+impl Spinner {
+    const TURNS: [char; 4] = ['|', '/', '-', '\\'];
+    const TURN_TIME: Duration = Duration::from_millis(120);
+    /// What opens sooner, as most files do, comes without a spinner.
+    const PATIENCE: Duration = Duration::from_millis(400);
+
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            shown: None,
+            finished: false,
+        }
+    }
+
+    /// Turns the spinner, as long as nothing plays yet.
+    fn update(&mut self, player: &Player) -> Result<(), MyError> {
+        let waited = self.since.elapsed();
+        if self.finished || waited < Self::PATIENCE {
+            return Ok(());
+        }
+        // The first picture covers the spinner. With the lock held it can't come
+        // between looking at the state and drawing.
+        let _lock = player.output_lock();
+        if player.status().state != State::Loading {
+            self.finished = true;
+            return Ok(());
+        }
+        let turn = (waited.as_millis() / Self::TURN_TIME.as_millis()) as usize;
+        let size = terminal::size()?;
+        if self.shown == Some((turn, size)) {
+            return Ok(());
+        }
+        if self.shown.is_some_and(|(_, before)| before != size) {
+            execute!(stdout(), Clear(ClearType::All))?;
+        }
+        let text = format!("{} Loading", Self::TURNS[turn % Self::TURNS.len()]);
+        let (width, height) = size;
+        let left = width.saturating_sub(text.len() as u16) / 2;
+        let text: String = text.chars().take(width as usize).collect();
+        execute!(stdout(), MoveTo(left, height / 2), ResetColor, Print(text))?;
+        self.shown = Some((turn, size));
+        Ok(())
+    }
+}
+
 /// Plays into the whole screen until the viewer quits or playback ends.
 fn play_fullscreen(
     start: impl FnOnce(Rect) -> Player,
@@ -309,7 +362,9 @@ fn play_fullscreen(
         width,
         height,
     });
+    let mut spinner = Spinner::new();
     while !player.is_finished() {
+        spinner.update(&player)?;
         controls.update_notice(&player)?;
         if !event::poll(Duration::from_millis(50))? {
             continue;
