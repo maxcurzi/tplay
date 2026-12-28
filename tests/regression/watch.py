@@ -76,7 +76,14 @@ class Recording:
         self.server = server
         load = ["pactl", "load-module", "module-null-sink", f"sink_name={self.name}", f"rate={pattern.RATE}",
                 "format=s16le", "channels=2", "channel_map=front-left,front-right"]  # fmt: skip
-        self.module = subprocess.run(load, env=server.env, capture_output=True, text=True, check=True).stdout.strip()
+        for attempt in range(5):  # (With many at once, PulseAudio sometimes refuses one.)
+            loaded = subprocess.run(load, env=server.env, capture_output=True, text=True)
+            if loaded.returncode == 0:
+                break
+            time.sleep(0.2 * (attempt + 1))
+        else:
+            raise RuntimeError(f"no sound device: {loaded.stderr.strip()}")
+        self.module = loaded.stdout.strip()
         self.process = subprocess.Popen(
             ["parec", "-d", f"{self.name}.monitor", "--format=s16le", f"--rate={pattern.RATE}", "--channels=2",
              "--latency-msec=20", "--raw"],
@@ -242,6 +249,7 @@ def watch(tplay, arguments, server, *, keys=(), seconds=9.0, length=6.0, pixels=
     keys = sorted(keys, key=lambda key: key[0])
     pressed = [at for at, _ in keys]
     state = {"exit": None}
+    turn = {"number": 0, "near the end": False}  # (how often it began again)
 
     def saw(at, *ways):
         """Notes what a picture says. `ways` are ways to look at it, and the first that can be read counts."""
@@ -252,8 +260,13 @@ def watch(tplay, arguments, server, *, keys=(), seconds=9.0, length=6.0, pixels=
         if not pattern_shown:
             lit.append([round(at, 2), round(float((rgb.max(2) > 60).mean() * 100), 1)])
         entry = [at, None if told is None else round(told, 2)]
-        # Once a second, and after each key, how good it is.
-        key = int(told + 0.02) if told is not None else -1 - int(at), stage(pressed, at)
+        # Once a second, after each key, and each time that it begins again, how good it is.
+        if told is not None:
+            # (Not each time that it goes back: the time of a damaged picture can be read wrong.)
+            if turn["near the end"] and told < 0.5:
+                turn["number"] += 1
+            turn["near the end"] = told > length - 1 or (turn["near the end"] and told >= 0.5)
+        key = int(told + 0.02) if told is not None else -1 - int(at), stage(pressed, at), turn["number"]
         if key not in shown_seconds:
             shown_seconds.add(key)
             if pattern_shown:

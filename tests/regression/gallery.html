@@ -123,7 +123,7 @@ function show(){
   const h=$('#head');if(h){h.setAttribute('x1',X(t));h.setAttribute('x2',X(t))}
   $('#chart').setAttribute('aria-valuenow',t.toFixed(1))
 }
-const to=v=>{video.currentTime=now.start+Math.min(Math.max(v,.01),now.seconds-.05)},seek=v=>to(v+.01) // (just after a picture begins)
+const to=v=>{video.currentTime=now.start+Math.min(Math.max(v,.01),now.seconds-.02)},seek=v=>to(v+.01) // (just after a picture begins)
 const run=()=>{show();if(!video.paused)requestAnimationFrame(run)}
 async function choose(c,play,still){
   if(!c)return
@@ -213,7 +213,7 @@ $('#dots').onclick=e=>{const p=near(e);if(p){choose(p[2]);$('#viewer').scrollInt
 function why(){
   const groups=new Map()
   for(const h of ['worse','missing','mixed','better','both'])for(const c of cases.filter(c=>c.how===h)){
-    const w=c.why||(h==='both'?'Neither version plays these':c.said.at(-1)||'').replace(/:.*/s,''),k=h+w
+    const w=c.why||(h==='both'?'Neither version plays these':c.said.at(h==='worse'?0:-1)||'').replace(/:.*/s,''),k=h+w
     groups.has(k)?groups.get(k).l.push(c):groups.set(k,{h,w,l:[c]})}
   $('#why').innerHTML=[...groups.values()].map(g=>`<div><h3>${dot(g.h)}<span>${HOW[g.h][0]}: ${esc(g.w.charAt(0).toLowerCase()+g.w.slice(1))}</span></h3><div class="cases">${g.l.map(c=>`<button data-n="${esc(c.name)}">${esc(c.name)}</button>`).join('')}</div></div>`).join('')
 }

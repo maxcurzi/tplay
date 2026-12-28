@@ -213,6 +213,16 @@ def _():
     return each([name for name in names if any(not compare.is_gray(look[3]) for look in BASE[name]["looks"])], change)
 
 
+@breaks("Red and blue are swapped once it begins again")
+def _():
+    def change(seen):
+        for look in copy.deepcopy(seen["looks"]):
+            seen["looks"].append([round(look[0] + 7, 2), look[1], look[2] and look[2] - 1, [color[::-1] for color in look[3]], *look[4:]])
+
+    names = [name for name, case in CASES.items() if name.startswith("loop/") and plays(name) and case.clip.kind == "video"]
+    return each([name for name in names if any(not compare.is_gray(look[3]) for look in BASE[name]["looks"])], change)
+
+
 @breaks("Gray does nothing")
 def _():
     yield "option/gray", copy.deepcopy(BASE["mode/3"])
