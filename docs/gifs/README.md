@@ -5,17 +5,19 @@ types the keys, and records what is on the screen. Run it again when something i
 
 ```bash
 cargo build --release && cargo build --release --example play
-python3 docs/gifs/record.py target/release <folder with the film>            # all of them
-python3 docs/gifs/record.py target/release <folder with the film> subtitles  # or only some
+python3 docs/gifs/record.py target/release <folder with the films>            # all of them
+python3 docs/gifs/record.py target/release <folder with the films> subtitles  # or only some
 ```
 
-It needs Linux with `kitty`, `xvfb`, `ffmpeg` and `gifsicle`, and these two files in the folder with the film:
+It needs Linux with `kitty`, `xvfb`, `ffmpeg` and `gifsicle`, and these files in the folder with the films:
 
 - `big-buck-bunny-1080p-30sec.mp4`, from the npm package `video-media-samples` 1.0.0
 - `bigbuckbunny.mp4`, from the Python package `scikit-video` 1.1.11 (in `skvideo/datasets/data`)
+- `sintel.mp4`, from the npm package `digital-stream` 0.1.3 (in `dist/browser/samples`): the trailer of Sintel
 
-What is played, which keys are typed and when is in `SCENES`. The names of the picture modes in the corner are not
-tplay's: they are written on the recording (`LABELS`).
+Which parts of the films are played is in `CLIPS`: change that to show another film. Which keys are typed, and when, is in
+`SCENES`. The names of the picture modes in the corner are not tplay's: they are written on the recording (`LABELS`).
 
-Big Buck Bunny is (c) copyright 2008, Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
-The clips are cut from it, scaled down and, for the music, given back some high notes. The subtitles are made up.
+Big Buck Bunny is (c) copyright 2008, Blender Foundation, and Sintel (c) copyright Blender Foundation, both
+[CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). The clips are cut from them, scaled down and cropped, and the
+music got back some high notes. The subtitles are those of Sintel, at the times of the trailer.

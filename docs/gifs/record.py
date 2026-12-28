@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Records the GIFs of the README: tplay itself, in a real terminal (kitty).
 
-    python3 docs/gifs/record.py <folder with tplay> <folder with the film> [<name>...]
+    python3 docs/gifs/record.py <folder with tplay> <folder with the films> [<name>...]
 
 See README.md in this folder for what it needs.
 """
@@ -20,16 +20,35 @@ HERE = pathlib.Path(__file__).parent
 WIDTH, HEIGHT = 800, 450
 FPS = 12  # (half of what the clips have, so that they move evenly)
 
+# What is played: parts of these files (name, first second, seconds), one after the other.
+# To show another film, change these.
+BUNNY, WAKING, SINTEL = "big-buck-bunny-1080p-30sec.mp4", "bigbuckbunny.mp4", "sintel.mp4"
+CLIPS = {
+    "modes.mp4": [(BUNNY, 16.1, 4.8), (WAKING, 0, 5.2)],
+    "library.mp4": [(BUNNY, 5, 25)],
+    "dialogue.mp4": [(SINTEL, 12.0, 4.3)],
+}
+MUSIC = BUNNY, 6, 24
+# This copy of Big Buck Bunny has lost its highest notes: without some, the bars on the right stay empty.
+MUSIC_FILTER = "aexciter=freq=3500:ceil=16000:amount=16:drive=9"
+# The film's own subtitles, at the times of the trailer.
+SUBTITLES = """1
+00:00:00,000 --> 00:00:02,050
+What brings you to the land of the gatekeepers?
+
+2
+00:00:02,350 --> 00:00:04,300
+I'm searching for someone.
+"""
+
 # name: command, size of the font, seconds to leave out at the start, seconds
 # to record after that, and what is typed when (in seconds of the GIF).
 SCENES = {
-    "picture-modes": ("tplay both.mp4 --mode 0", 7, 0.6, 9.4,
+    "picture-modes": ("tplay modes.mp4 --mode 0", 7, 0.6, 9.4,
                       [(1.7, "6"), (3.3, "3"), (4.8, "4"), (6.2, "5"), (7.7, "v")]),
-    "real-pixels": ("tplay bunny.mp4 --mode 5", 11, 0.6, 4.6, [(1.8, "v")]),
-    "subtitles": ("tplay bird.mkv --mode 5", 13, 0.6, 4.2, [(-0.3, "C")]),
+    "subtitles": ("tplay dialogue.mkv --mode 5", 11, 0.6, 3.7, [(-0.3, "C")]),
     "music": ("tplay music.mp3 --mode 5", 9, 3.0, 6.0, []),
-    "pipes": (None, 13, 0.0, 7.4, [(0.5, "cat bird.mp4 | tplay - --mode 5"), (2.7, "\r")]),
-    "library": ("play film.mp4", 12, 0.6, 9.0,
+    "library": ("play library.mp4", 12, 0.6, 9.0,
                 [(1.5, "h"), (3.8, "h"), (4.8, "\x1b[C"), (6.3, " "), (7.3, " ")]),
 }  # fmt: skip
 
@@ -37,37 +56,31 @@ SCENES = {
 LABELS = {
     "picture-modes": [(0, "ASCII chars"), (1.7, "Shaded blocks"), (3.3, "Color blocks"), (4.8, "Half blocks"),
                       (6.2, "Sextants"), (7.8, "Real pixels")],
-    "real-pixels": [(0, "Sextants"), (1.9, "Real pixels")],
 }  # fmt: skip
-
-SUBTITLES = [
-    ("00:00:00,000 --> 00:00:01,900", "Good morning, terminal!"),
-    ("00:00:01,900 --> 00:00:03,500", "I'm made of characters, you know."),
-    ("00:00:03,500 --> 00:00:04,800", "Uh-oh. What was that?"),
-]
 
 
 def ffmpeg(*arguments):
     subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, arguments)], check=True)
 
 
-def make_clips(film, folder):
-    """Cuts what is played from Big Buck Bunny."""
-    start, waking = film / "big-buck-bunny-1080p-30sec.mp4", film / "bigbuckbunny.mp4"
-    picture = ["-vf", "scale=960:540,fps=24,setsar=1,format=yuv420p", "-c:v", "libx264", "-crf", "14",
-               "-preset", "veryfast", "-g", "12", "-c:a", "aac", "-ar", "48000"]  # fmt: skip
-    ffmpeg("-i", waking, *picture, folder / "bunny.mp4")
-    ffmpeg("-ss", 16.1, "-t", 4.8, "-i", start, *picture, folder / "bird.mp4")
-    ffmpeg("-ss", 5, "-i", start, *picture, folder / "film.mp4")
-    ffmpeg("-i", folder / "bird.mp4", "-i", folder / "bunny.mp4", "-filter_complex",
-           "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1", "-crf", 14, "-g", 12, folder / "both.mp4")  # fmt: skip
-    # This copy of the film has lost its highest notes: without some, the bars on the right stay empty.
-    ffmpeg("-ss", 6, "-i", start, "-vn", "-af", "aexciter=freq=3500:ceil=16000:amount=16:drive=9", "-b:a", "256k",
+def make_clips(films, folder):
+    # Without the black bars of a wide film, and all of one size.
+    fill = "scale=960:540:force_original_aspect_ratio=increase,crop=960:540,fps=24,setsar=1,format=yuv420p"
+    for name, parts in CLIPS.items():
+        inputs, filters, joined = [], "", ""
+        for i, (film, start, seconds) in enumerate(parts):
+            inputs += ["-ss", start, "-t", seconds, "-i", films / film]
+            bars = "crop=iw:iw*0.425," if film == SINTEL else ""
+            filters += f"[{i}:v]{bars}{fill}[v{i}];[{i}:a]aresample=48000[a{i}];"
+            joined += f"[v{i}][a{i}]"
+        ffmpeg(*inputs, "-filter_complex", f"{filters}{joined}concat=n={len(parts)}:v=1:a=1",
+               "-c:v", "libx264", "-crf", 14, "-preset", "veryfast", "-g", 12, folder / name)  # fmt: skip
+    film, start, seconds = MUSIC
+    ffmpeg("-ss", start, "-t", seconds, "-i", films / film, "-vn", "-af", MUSIC_FILTER, "-b:a", "256k",
            folder / "music.mp3")  # fmt: skip
-    cues = [f"{n}\n{when}\n{line}\n" for n, (when, line) in enumerate(SUBTITLES, 1)]
-    (folder / "bird.srt").write_text("\n".join(cues))
-    ffmpeg("-i", folder / "bird.mp4", "-i", folder / "bird.srt", "-map", 0, "-map", 1, "-c", "copy", "-c:s", "srt",
-           folder / "bird.mkv")  # fmt: skip
+    (folder / "dialogue.srt").write_text(SUBTITLES)
+    ffmpeg("-i", folder / "dialogue.mp4", "-i", folder / "dialogue.srt", "-map", 0, "-map", 1, "-c", "copy",
+           "-c:s", "srt", folder / "dialogue.mkv")  # fmt: skip
 
 
 def send(address, text):
@@ -159,10 +172,10 @@ def make(name, programs, clips):
 
 
 def main():
-    programs, film = (pathlib.Path(p).resolve() for p in sys.argv[1:3])
+    programs, films = (pathlib.Path(p).resolve() for p in sys.argv[1:3])
     names = dict.fromkeys(sys.argv[3:] or SCENES)
     with tempfile.TemporaryDirectory(prefix="tplay-clips-") as clips:
-        make_clips(film, pathlib.Path(clips))
+        make_clips(films, pathlib.Path(clips))
         with concurrent.futures.ThreadPoolExecutor(3) as at_once:
             for made in at_once.map(lambda name: make(name, programs, clips), names):
                 print(made, flush=True)

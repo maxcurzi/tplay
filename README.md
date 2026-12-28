@@ -11,7 +11,7 @@
 [![Aur](https://img.shields.io/aur/version/tplay-git)](https://aur.archlinux.org/packages/tplay-git)
 [![CodeRabbit Pull Request Reviews](https://img.shields.io/coderabbit/prs/github/maxcurzi/tplay?utm_source=oss&utm_medium=github&utm_campaign=maxcurzi%2Ftplay&labelColor=171717&color=FF570A&link=https%3A%2F%2Fcoderabbit.ai&label=CodeRabbit+Reviews)](https://coderabbit.ai)
 
-View images, videos (files or YouTube links), webcam, etc directly in the terminal, as ASCII art or as colored blocks that come close to real video. All images you see [below](#features) are just made by characters on the terminal command line, drawn really fast (but for the [real pixels](#real-pixels)).
+View images, videos (files or YouTube links), webcam, etc directly in the terminal, as ASCII art or as colored blocks that come close to real video. All images you see [below](#features) are just made by characters on the terminal command line, drawn really fast (but for the real pixels of [one mode](#picture-modes)).
 
 <details>
   <summary><b>Table of Contents</b></summary>
@@ -20,15 +20,9 @@ View images, videos (files or YouTube links), webcam, etc directly in the termin
 - [Terminal Media Player](#terminal-media-player)
 - [Who is it for?](#who-is-it-for)
 - [Features](#features)
-  - [Sharper and sharper picture modes](#sharper-and-sharper-picture-modes)
-  - [Real pixels](#real-pixels)
+  - [From ASCII to real pixels](#from-ascii-to-real-pixels)
   - [Subtitles](#subtitles)
   - [Music bars](#music-bars)
-  - [Play what other programs supply](#play-what-other-programs-supply)
-  - [Video inside your own program](#video-inside-your-own-program)
-  - [RGB Colors](#rgb-colors)
-  - [Live update when updating character size](#live-update-when-updating-character-size)
-  - [On-the-fly character map selection](#on-the-fly-character-map-selection)
   - [Dynamic resize](#dynamic-resize)
   - [Emojis](#emojis)
   - [Webcam support](#webcam-support)
@@ -88,37 +82,23 @@ Here's a list of what it can or can't do:
 - [x] Play inside your own program ([library](#use-as-a-library))
 - [ ] Replace a fully-fledged media player
 
-## Sharper and sharper picture modes
-From ASCII characters to blocks with six pixels each, with the number keys, and real pixels with `v` (here `0`, `6`, `3`, `4`, `5` and `v`; see [all of them](#picture-modes)).
+## From ASCII to real pixels
+A key switches between the [picture modes](#picture-modes) while the video plays.
 ![picture_modes](docs/gifs/picture-modes.gif)
-## Real pixels
-In terminals that can show pictures (kitty, Ghostty and WezTerm), `v` switches from characters to the video as it is.
-![real_pixels](docs/gifs/real-pixels.gif)
 ## Subtitles
 `Shift+C` shows them. If there are several languages, `c` goes to the next one.
 ![subtitles](docs/gifs/subtitles.gif)
 ## Music bars
 [Music](#music) without a cover gets bars that follow it.
 ![music](docs/gifs/music.gif)
-## Play what other programs supply
-See [Pipes](#pipes).
-![pipes](docs/gifs/pipes.gif)
-## Video inside your own program
-tplay is a [Rust library](#use-as-a-library) too: here, the scrub bar and the popup are drawn by the program that uses it.
-![library](docs/gifs/library.gif)
-## RGB Colors
-![colors](https://user-images.githubusercontent.com/30084738/232452938-06de4ce6-343d-44de-85d9-5f0c99ab4f27.gif)
-## Live update when updating character size
-![font_size](https://user-images.githubusercontent.com/30084738/231709636-f764862a-d826-4a2e-b54d-6623d145ef41.gif)
-## On-the-fly character map selection
-![char_maps](https://user-images.githubusercontent.com/30084738/231709640-496b84ed-3807-4f62-b6b7-ebf9dcbb7bba.gif)
 ## Dynamic resize
+The picture follows the size of the window and of the font.
 ![resize](https://user-images.githubusercontent.com/30084738/231709632-25af0fde-928e-46c2-bf42-f78a439e6594.gif)
 ## Emojis
+Draw with any characters you like (`--char-map`).
 ![emojis](https://user-images.githubusercontent.com/30084738/231709625-084a496c-6557-4398-9361-0ba6ab41a02d.gif)
 ## Webcam support
 ![webcam](https://user-images.githubusercontent.com/30084738/231712280-d1fe42ae-f430-48f8-a561-83f5609357ee.gif)
-
 
 # Getting Started
 
@@ -476,6 +456,8 @@ scrub bar and a help popup around the video:
 cargo run --release --example play -- <file or URL>
 ```
 
+![library](docs/gifs/library.gif)
+
 # Known Issues
 - Videos played through the Konsole terminal may have reduced performance. This is due to the way Konsole handles terminal output. If you experience this issue, try using a different terminal emulator. I recommend [Alacritty](https://alacritty.org/) for great performance.
 - A very large picture (a small font in a big window) can be too much for some terminals, which then skip frames. To improve performance, increase the font size, reduce the terminal window size, or run with the `-a` / `--allow-frame-skip` flag.
@@ -504,7 +486,7 @@ Mostly did it for fun while learning Rust. I also wanted to see if it was possib
 
 # Credits
 
-The film in the first six GIFs is [Big Buck Bunny](https://peach.blender.org), (c) copyright 2008, Blender Foundation, licensed under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). It is shown as `tplay` draws it, with subtitles made up for it. [How they are made](docs/gifs/README.md).
+The films in the newer GIFs ([how they are made](docs/gifs/README.md)) are [Big Buck Bunny](https://peach.blender.org), (c) copyright 2008, Blender Foundation, and, for the subtitles, the trailer of [Sintel](https://durian.blender.org), (c) copyright Blender Foundation. Both are licensed under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), and shown as `tplay` draws them.
 
 Thanks to the following people for their contributions and support:
 
