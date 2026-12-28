@@ -24,20 +24,27 @@ FPS = 12  # (half of what the clips have, so that they move evenly)
 # to record after that, and what is typed when (in seconds of the GIF).
 SCENES = {
     "picture-modes": ("tplay both.mp4 --mode 0", 7, 0.6, 9.4,
-                      [(2.2, "6"), (4.1, "3"), (5.7, "4"), (7.3, "5")]),
+                      [(1.7, "6"), (3.3, "3"), (4.8, "4"), (6.2, "5"), (7.7, "v")]),
     "real-pixels": ("tplay bunny.mp4 --mode 5", 11, 0.6, 4.6, [(1.8, "v")]),
-    "subtitles": ("tplay bird.mkv --mode 5 --loop-playback", 13, 0.6, 9.4, [(-0.3, "C"), (4.3, "c")]),
+    "subtitles": ("tplay bird.mkv --mode 5", 13, 0.6, 4.2, [(-0.3, "C")]),
     "music": ("tplay music.mp3 --mode 5", 9, 3.0, 6.0, []),
     "pipes": (None, 13, 0.0, 7.4, [(0.5, "cat bird.mp4 | tplay - --mode 5"), (2.7, "\r")]),
     "library": ("play film.mp4", 12, 0.6, 9.0,
                 [(1.5, "h"), (3.8, "h"), (4.8, "\x1b[C"), (6.3, " "), (7.3, " ")]),
 }  # fmt: skip
 
-SUBTITLES = {
-    "eng": ["Good morning, terminal!", "I'm made of characters, you know.", "Uh-oh. What was that?"],
-    "ita": ["Buongiorno, terminale!", "Sono fatto di caratteri, sai.", "Oh-oh. Che cos'era?"],
-}
-TIMES = ["00:00:00,000 --> 00:00:01,900", "00:00:01,900 --> 00:00:03,500", "00:00:03,500 --> 00:00:04,800"]
+# What is written in the corner from when on (in seconds of the GIF).
+LABELS = {
+    "picture-modes": [(0, "ASCII chars"), (1.7, "Shaded blocks"), (3.3, "Color blocks"), (4.8, "Half blocks"),
+                      (6.2, "Sextants"), (7.8, "Real pixels")],
+    "real-pixels": [(0, "Sextants"), (1.9, "Real pixels")],
+}  # fmt: skip
+
+SUBTITLES = [
+    ("00:00:00,000 --> 00:00:01,900", "Good morning, terminal!"),
+    ("00:00:01,900 --> 00:00:03,500", "I'm made of characters, you know."),
+    ("00:00:03,500 --> 00:00:04,800", "Uh-oh. What was that?"),
+]
 
 
 def ffmpeg(*arguments):
@@ -57,13 +64,10 @@ def make_clips(film, folder):
     # This copy of the film has lost its highest notes: without some, the bars on the right stay empty.
     ffmpeg("-ss", 6, "-i", start, "-vn", "-af", "aexciter=freq=3500:ceil=16000:amount=16:drive=9", "-b:a", "256k",
            folder / "music.mp3")  # fmt: skip
-    languages = []
-    for i, (language, lines) in enumerate(SUBTITLES.items()):
-        cues = [f"{n}\n{when}\n{line}\n" for n, (when, line) in enumerate(zip(TIMES, lines), 1)]
-        (folder / f"{language}.srt").write_text("\n".join(cues))
-        languages += [f"-metadata:s:s:{i}", f"language={language}"]
-    ffmpeg("-i", folder / "bird.mp4", "-i", folder / "eng.srt", "-i", folder / "ita.srt", "-map", 0, "-map", 1,
-           "-map", 2, "-c", "copy", "-c:s", "srt", *languages, folder / "bird.mkv")  # fmt: skip
+    cues = [f"{n}\n{when}\n{line}\n" for n, (when, line) in enumerate(SUBTITLES, 1)]
+    (folder / "bird.srt").write_text("\n".join(cues))
+    ffmpeg("-i", folder / "bird.mp4", "-i", folder / "bird.srt", "-map", 0, "-map", 1, "-c", "copy", "-c:s", "srt",
+           folder / "bird.mkv")  # fmt: skip
 
 
 def send(address, text):
@@ -133,12 +137,23 @@ def record(name, programs, clips, display, folder):
     return video, lead + skip, seconds
 
 
+def labels(name):
+    """The filters that write them."""
+    shown = LABELS.get(name, [])
+    ends = [start for start, _ in shown[1:]] + [1000]
+    return "".join(
+        f"drawtext=font=DejaVu Sans Mono:text='{text}':enable='gte(t,{start})*lt(t,{end})'"
+        ":x=12:y=h-32:fontsize=18:fontcolor=white:box=1:boxcolor=black@0.7:boxborderw=6,"
+        for (start, text), end in zip(shown, ends)
+    )
+
+
 def make(name, programs, clips):
     with tempfile.TemporaryDirectory(prefix="tplay-gif-") as folder, screen() as display:
         video, start, seconds = record(name, programs, clips, display, pathlib.Path(folder))
         gif = HERE / f"{name}.gif"
         colors = "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=none:diff_mode=rectangle"
-        ffmpeg("-ss", start, "-t", seconds, "-i", video, "-vf", f"fps={FPS},{colors}", gif)
+        ffmpeg("-ss", start, "-t", seconds, "-i", video, "-vf", f"fps={FPS},{labels(name)}{colors}", gif)
         subprocess.run(["gifsicle", "-O3", "--lossy=30", "-b", str(gif)], check=True, stderr=subprocess.DEVNULL)
         return f"{gif}: {gif.stat().st_size / 1e6:.1f} MB"
 

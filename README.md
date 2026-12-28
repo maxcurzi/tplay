@@ -89,13 +89,13 @@ Here's a list of what it can or can't do:
 - [ ] Replace a fully-fledged media player
 
 ## Sharper and sharper picture modes
-From ASCII characters to blocks with six pixels each, with the number keys (here `0`, `6`, `3`, `4` and `5`; see [all of them](#picture-modes)).
+From ASCII characters to blocks with six pixels each, with the number keys, and real pixels with `v` (here `0`, `6`, `3`, `4`, `5` and `v`; see [all of them](#picture-modes)).
 ![picture_modes](docs/gifs/picture-modes.gif)
 ## Real pixels
 In terminals that can show pictures (kitty, Ghostty and WezTerm), `v` switches from characters to the video as it is.
 ![real_pixels](docs/gifs/real-pixels.gif)
 ## Subtitles
-`Shift+C` shows them, and `c` goes to the next language.
+`Shift+C` shows them. If there are several languages, `c` goes to the next one.
 ![subtitles](docs/gifs/subtitles.gif)
 ## Music bars
 [Music](#music) without a cover gets bars that follow it.

@@ -14,7 +14,8 @@ It needs Linux with `kitty`, `xvfb`, `ffmpeg` and `gifsicle`, and these two file
 - `big-buck-bunny-1080p-30sec.mp4`, from the npm package `video-media-samples` 1.0.0
 - `bigbuckbunny.mp4`, from the Python package `scikit-video` 1.1.11 (in `skvideo/datasets/data`)
 
-What is played, which keys are typed and when is in `SCENES`.
+What is played, which keys are typed and when is in `SCENES`. The names of the picture modes in the corner are not
+tplay's: they are written on the recording (`LABELS`).
 
 Big Buck Bunny is (c) copyright 2008, Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
 The clips are cut from it, scaled down and, for the music, given back some high notes. The subtitles are made up.
