@@ -620,6 +620,11 @@ impl Terminal {
         }
         let mut buf = std::mem::take(&mut self.out_buf);
         buf.clear();
+        if full && self.char_width > 1 {
+            // Narrow characters among the wide ones leave gaps, where what was on
+            // the screen before would stay.
+            self.blank_video(&mut buf);
+        }
         let mut last_color: Option<[u8; 3]> = None;
         let mut cursor: Option<usize> = None;
 

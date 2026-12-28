@@ -341,7 +341,8 @@ impl Spinner {
         }
         let turn = (waited.as_millis() / Self::TURN_TIME.as_millis()) as usize;
         let size = terminal::size()?;
-        if self.shown == Some((turn, size)) {
+        // (On a single row there is only room for the notice.)
+        if self.shown == Some((turn, size)) || size.1 < 2 {
             return Ok(());
         }
         if self.shown.is_some_and(|(_, before)| before != size) {

@@ -572,16 +572,19 @@ def spinner_while_loading():
         link = f"http://127.0.0.1:{server.server_port}/short.mp4"
         run = Run(["-s", link], [(1.2, (60, 20))], 12, from_start=True)
         paused = Run(["-s", link], [(1, b" ")], 12, from_start=True)
+        gaps = Run(["-s", "-w", "2", "-c", " .:#", link], seconds=6, from_start=True)
         server.shutdown()
     seen = {run.screen(at / 10).row(HEIGHT // 2) for at in range(8, 12)}
     assert len(seen) > 1 and all(re.fullmatch(r"[|/\\-] Loading", row) for row in seen), f"shows {seen}"
-    seen = [row for row in map(run.screen(1.8, 60, 20).row, range(20)) if row]
-    assert len(seen) == 1 and "Loading" in seen[0], f"after resizing, shows {seen}"
+    seen = {y: row for y, row in enumerate(map(run.screen(1.8, 60, 20).row, range(20))) if row}
+    assert list(seen) == [10] and "Loading" in seen[10], f"after resizing, shows {seen}"
     for what, screen in ("the video", run.screen(width=60, height=20)), ("the first picture, paused", paused.screen()):
         full(screen, what)
         assert not any("Loading" in screen.row(y) for y in range(screen.height)), f"the spinner covers {what}"
     first = next(at for at, data in paused.chunks if len(data) > 1000)
     assert paused.drawn(first + 1) == 0, "it isn't paused after a pause while loading"
+    seen = "".join(map(gaps.screen().row, range(HEIGHT)))
+    assert set(seen) <= set(" .:#") and "#" in seen, f"the spinner shows between wide characters: {seen}"
     seen = Run(["-s", CLIP], seconds=1).text()
     assert "Loading" not in seen, "a spinner for a file that opens at once"
 
