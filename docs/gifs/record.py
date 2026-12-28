@@ -7,6 +7,7 @@ See README.md in this folder for what it needs.
 """
 
 import concurrent.futures
+import contextlib
 import json
 import pathlib
 import socket
@@ -74,9 +75,29 @@ def send(address, text):
         kitty.sendall(b"\x1bP@kitty-cmd" + json.dumps(command).encode() + b"\x1b\\")
 
 
+@contextlib.contextmanager
+def running(command, **options):
+    process = subprocess.Popen(command, stderr=subprocess.DEVNULL, **options)
+    try:
+        yield process
+    finally:
+        process.terminate()
+        process.wait()
+
+
+@contextlib.contextmanager
+def screen():
+    """A screen that isn't shown, with a number that is free."""
+    command = ["Xvfb", "-displayfd", "1", "-screen", "0", f"{WIDTH}x{HEIGHT}x24"]
+    with running(command, stdout=subprocess.PIPE, text=True) as x:
+        number = x.stdout.readline().strip()
+        if not number:
+            raise RuntimeError("Xvfb doesn't start")
+        yield f":{number}"
+
+
 def record(name, programs, clips, display, folder):
     command, font, skip, seconds, keys = SCENES[name]
-    x = subprocess.Popen(["Xvfb", display, "-screen", "0", f"{WIDTH}x{HEIGHT}x24"], stderr=subprocess.DEVNULL)
     env = {"PATH": f"{programs}:{programs}/examples:/usr/local/bin:/usr/bin:/bin", "HOME": str(folder),
            "DISPLAY": display, "LANG": "C.UTF-8", "LIBGL_ALWAYS_SOFTWARE": "1", "PS1": r"\[\e[1;32m\]$\[\e[0m\] "}  # fmt: skip
     address = str(folder / "kitty")
@@ -88,16 +109,13 @@ def record(name, programs, clips, display, folder):
                "initial_window_width": WIDTH, "initial_window_height": HEIGHT, "remember_window_size": "no",
                "enable_audio_bell": "no", "cursor_blink_interval": 0, "update_check_interval": 0,
                "shell_integration": "disabled", "repaint_delay": 10, "sync_to_monitor": "no"}  # fmt: skip
-    time.sleep(1)
-    kitty = subprocess.Popen(
-        ["kitty", "--config", "NONE", "--listen-on", f"unix:{address}", "--directory", clips,
-         *(f"--override={k}={v}" for k, v in options.items()), *shell], env=env, stderr=subprocess.DEVNULL)  # fmt: skip
-    video = folder / "video.mkv"
-    try:
+    window = ["kitty", "--config", "NONE", "--listen-on", f"unix:{address}", "--directory", clips,
+              *(f"--override={k}={v}" for k, v in options.items()), *shell]  # fmt: skip
+    video, lead = folder / "video.mkv", 1.0
+    with running(window, env=env) as kitty:
         while kitty.poll() is None and not pathlib.Path(address).exists():
             time.sleep(0.1)
         time.sleep(1.5)
-        lead = 1.0
         camera = subprocess.Popen(
             ["ffmpeg", "-v", "error", "-y", "-f", "x11grab", "-draw_mouse", "0", "-framerate", "30",
              "-video_size", f"{WIDTH}x{HEIGHT}", "-i", display, "-t", str(lead + skip + seconds),
@@ -110,18 +128,14 @@ def record(name, programs, clips, display, folder):
             for i, key in enumerate(text if len(text) > 3 else [text]):
                 time.sleep(max(0, start + at + i * 0.06 - time.monotonic()))
                 send(address, key)
-        camera.wait()
-    finally:
-        kitty.terminate()
-        kitty.wait()
-        x.terminate()
-        x.wait()
+        if camera.wait() != 0 or kitty.poll() is not None:
+            raise RuntimeError(f"{name}: kitty, or what it plays, ended too early")
     return video, lead + skip, seconds
 
 
 def make(name, programs, clips):
-    with tempfile.TemporaryDirectory(prefix="tplay-gif-") as folder:
-        video, start, seconds = record(name, programs, clips, f":{90 + list(SCENES).index(name)}", pathlib.Path(folder))
+    with tempfile.TemporaryDirectory(prefix="tplay-gif-") as folder, screen() as display:
+        video, start, seconds = record(name, programs, clips, display, pathlib.Path(folder))
         gif = HERE / f"{name}.gif"
         colors = "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=none:diff_mode=rectangle"
         ffmpeg("-ss", start, "-t", seconds, "-i", video, "-vf", f"fps={FPS},{colors}", gif)
@@ -131,7 +145,7 @@ def make(name, programs, clips):
 
 def main():
     programs, film = (pathlib.Path(p).resolve() for p in sys.argv[1:3])
-    names = sys.argv[3:] or SCENES
+    names = dict.fromkeys(sys.argv[3:] or SCENES)
     with tempfile.TemporaryDirectory(prefix="tplay-clips-") as clips:
         make_clips(film, pathlib.Path(clips))
         with concurrent.futures.ThreadPoolExecutor(3) as at_once:
