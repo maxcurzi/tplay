@@ -127,8 +127,9 @@ def differences(case, old, new):
         right = at + case.clip.about.get("begins", 0)
         return apart > tolerance and (keys or "-l" in case.arguments or abs(now - right) > abs(before - right))
 
-    def farthest(apart):
-        return max(abs(x - y) for _, x, y in apart)
+    def distance(apart):
+        """How far apart, at three points at least. (One or two can be a jump that lands a moment sooner.)"""
+        return sorted(abs(x - y) for _, x, y in apart)[-3]
 
     # The picture: is it there, does it move, at the right time?
     frames = max(len(set(a.places)), 1)
@@ -148,7 +149,7 @@ def differences(case, old, new):
     apart = [(at, x, y) for at, x, y in places if x is not None and y is not None and is_off(at, x, y)]
     if len(apart) >= 3:
         at, x, y = apart[len(apart) // 2]
-        add("picture is elsewhere", f"at {spans([at for at, *_ in apart])}; at {at:.1f} s: {y:.1f} s, before {x:.1f} s", farthest(apart))
+        add("picture is elsewhere", f"at {spans([at for at, *_ in apart])}; at {at:.1f} s: {y:.1f} s, before {x:.1f} s", distance(apart))
 
     # The sound.
     heard = [(at, a.sound(at), b.sound(at)) for at in grid]
@@ -163,7 +164,7 @@ def differences(case, old, new):
     apart = [(at, x[0], y[0]) for at, x, y in both if None not in (x[0], y[0]) and is_off(at, x[0], y[0])]
     if len(apart) >= 3:
         at, x, y = apart[len(apart) // 2]
-        add("sound is elsewhere", f"at {spans([at for at, *_ in apart])}; at {at:.1f} s: {y:.1f} s, before {x:.1f} s", farthest(apart))
+        add("sound is elsewhere", f"at {spans([at for at, *_ in apart])}; at {at:.1f} s: {y:.1f} s, before {x:.1f} s", distance(apart))
     pitch = [(at, x[1], y[1]) for at, x, y in both if x[1] and y[1] and abs(x[1] - y[1]) > 25]
     if len(pitch) >= 3:
         add("sound has another pitch", f"at {spans([p[0] for p in pitch])}: {pitch[0][2]} Hz, before {pitch[0][1]} Hz")
