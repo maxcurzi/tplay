@@ -268,6 +268,8 @@ cargo test
 # (optional) Play test clips in a real terminal, and check what they show
 cargo build --release && python3 tests/playback.py target/release/tplay
 
+# (optional) Play hundreds of files, and compare with an older version: see tests/regression/README.md
+
 # Run the project (use --release for faster performance)
 cargo run --release -- <media> [options]
 ```
