@@ -9,7 +9,7 @@ python3 docs/gifs/record.py target/release <folder with the films>            # 
 python3 docs/gifs/record.py target/release <folder with the films> subtitles  # or only some
 ```
 
-It needs Linux with `kitty`, `xvfb`, `ffmpeg` and `gifsicle`, and these files in the folder with the films:
+It needs Linux with `kitty`, `xvfb`, `ffmpeg` (with its `drawtext` filter) and `gifsicle`, and these files in the folder with the films:
 
 - `big-buck-bunny-1080p-30sec.mp4`, from the npm package `video-media-samples` 1.0.0
 - `bigbuckbunny.mp4`, from the Python package `scikit-video` 1.1.11 (in `skvideo/datasets/data`)

@@ -10,6 +10,7 @@ import concurrent.futures
 import contextlib
 import json
 import pathlib
+import shutil
 import socket
 import subprocess
 import sys
@@ -116,11 +117,9 @@ def screen():
 def record(name, programs, clips, display, folder):
     command, font, skip, seconds, keys = SCENES[name]
     env = {"PATH": f"{programs}:{programs}/examples:/usr/local/bin:/usr/bin:/bin", "HOME": str(folder),
-           "DISPLAY": display, "LANG": "C.UTF-8", "LIBGL_ALWAYS_SOFTWARE": "1", "PS1": r"\[\e[1;32m\]$\[\e[0m\] "}  # fmt: skip
+           "DISPLAY": display, "LANG": "C.UTF-8", "LIBGL_ALWAYS_SOFTWARE": "1"}  # fmt: skip
     address = str(folder / "kitty")
-    shell = ["bash", "--norc", "--noprofile", "-i"]
-    if command:  # It starts once the recording runs.
-        shell = ["bash", "-c", f"tput civis; read -s; exec {command}"]
+    shell = ["bash", "-c", f"tput civis; read -s; exec {command}"]  # (It starts once the recording runs.)
     options = {"allow_remote_control": "yes", "font_family": "DejaVu Sans Mono", "font_size": font,
                "window_padding_width": 0, "placement_strategy": "center", "background": "#000000",
                "initial_window_width": WIDTH, "initial_window_height": HEIGHT, "remember_window_size": "no",
@@ -133,20 +132,18 @@ def record(name, programs, clips, display, folder):
         while kitty.poll() is None and not pathlib.Path(address).exists():
             time.sleep(0.1)
         time.sleep(1.5)
-        camera = subprocess.Popen(
-            ["ffmpeg", "-v", "error", "-y", "-f", "x11grab", "-draw_mouse", "0", "-framerate", "30",
-             "-video_size", f"{WIDTH}x{HEIGHT}", "-i", display, "-t", str(lead + skip + seconds),
-             "-c:v", "libx264rgb", "-qp", "0", "-preset", "ultrafast", str(video)])  # fmt: skip
-        time.sleep(lead)
-        start = time.monotonic() + skip
-        if command:
+        filming = ["ffmpeg", "-v", "error", "-y", "-f", "x11grab", "-draw_mouse", "0", "-framerate", "30",
+                   "-video_size", f"{WIDTH}x{HEIGHT}", "-i", display, "-t", str(lead + skip + seconds),
+                   "-c:v", "libx264rgb", "-qp", "0", "-preset", "ultrafast", str(video)]  # fmt: skip
+        with running(filming) as camera:
+            time.sleep(lead)
+            start = time.monotonic() + skip
             send(address, "\r")
-        for at, text in keys:
-            for i, key in enumerate(text if len(text) > 3 else [text]):
-                time.sleep(max(0, start + at + i * 0.06 - time.monotonic()))
+            for at, key in keys:
+                time.sleep(max(0, start + at - time.monotonic()))
                 send(address, key)
-        if camera.wait() != 0 or kitty.poll() is not None:
-            raise RuntimeError(f"{name}: kitty, or what it plays, ended too early")
+            if camera.wait() != 0 or kitty.poll() is not None:
+                raise RuntimeError(f"{name}: kitty, or what it plays, ended too early")
     return video, lead + skip, seconds
 
 
@@ -164,11 +161,12 @@ def labels(name):
 def make(name, programs, clips):
     with tempfile.TemporaryDirectory(prefix="tplay-gif-") as folder, screen() as display:
         video, start, seconds = record(name, programs, clips, display, pathlib.Path(folder))
-        gif = HERE / f"{name}.gif"
+        gif = pathlib.Path(folder) / f"{name}.gif"
         colors = "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=none:diff_mode=rectangle"
         ffmpeg("-ss", start, "-t", seconds, "-i", video, "-vf", f"fps={FPS},{labels(name)}{colors}", gif)
         subprocess.run(["gifsicle", "-O3", "--lossy=30", "-b", str(gif)], check=True, stderr=subprocess.DEVNULL)
-        return f"{gif}: {gif.stat().st_size / 1e6:.1f} MB"
+        shutil.copy(gif, HERE)
+        return f"{gif.name}: {gif.stat().st_size / 1e6:.1f} MB"
 
 
 def main():
