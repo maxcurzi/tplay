@@ -8,6 +8,7 @@ use crossterm::{
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, SetTitle},
 };
 use std::io::{IsTerminal, Read, stdin, stdout};
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use tplay::{DEFAULT_CHAR_MAP, MyError, Options, Player, Rect, modes};
 
@@ -87,7 +88,25 @@ struct Args {
 
 const DEFAULT_BROWSER: &str = "firefox";
 
-fn main() -> Result<(), MyError> {
+fn main() -> ExitCode {
+    match play() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {}", printable(error.message()));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `text` without what could command the terminal: errors quote file names and
+/// what yt-dlp heard from a server.
+fn printable(text: &str) -> String {
+    let allowed = |c: &char| !c.is_control() || *c == '\n';
+    text.chars().filter(allowed).collect()
+}
+
+/// Plays what the command line asks for, until it ends or the user quits.
+fn play() -> Result<(), MyError> {
     let args = Args::parse();
     let input = match args.input.as_deref() {
         Some("-" | "/dev/stdin" | "pipe:" | "pipe:0") | None => None,
@@ -201,7 +220,11 @@ fn take_piped_input() -> std::io::Result<Box<dyn Read + Send>> {
 }
 
 /// Said when the terminal can't show real pixels, and for how long.
-const NO_PIXELS: &str = " No real pixels in this terminal: they need kitty, Ghostty or WezTerm ";
+const NO_PIXELS: &str = if cfg!(windows) {
+    " No real pixels: this terminal can't show them. The sharpest here is 5 "
+} else {
+    " No real pixels in this terminal: they need kitty, Ghostty or WezTerm "
+};
 const NOTICE_TIME: Duration = Duration::from_secs(4);
 
 /// What the keys have set, as far as the player doesn't keep track of it.

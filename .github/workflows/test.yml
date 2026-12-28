@@ -8,7 +8,7 @@ on:
   pull_request:
   workflow_dispatch:
   schedule:
-    # Weekly, as new versions of FFmpeg, mpv or Rust can break the build too.
+    # Weekly, as new versions of FFmpeg or Rust can break the build too.
     - cron: "17 5 * * 1"
 
 permissions:
@@ -35,7 +35,7 @@ jobs:
       - name: Install what the README lists
         run: |
           sudo apt-get update
-          sudo apt-get install -y libssl-dev ffmpeg libavfilter-dev libavdevice-dev libavformat-dev libavcodec-dev libswscale-dev libasound2-dev libmpv-dev clang
+          sudo apt-get install -y libssl-dev ffmpeg libavfilter-dev libavdevice-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev libasound2-dev clang
           rustup toolchain install stable --profile minimal --component rustfmt
           rustup default stable
           ffmpeg -version | head -1
@@ -48,10 +48,8 @@ jobs:
         run: cargo fmt --check
       - name: Tests
         run: cargo test --locked
-      - name: Tests with the rodio backend
-        run: cargo test --locked --no-default-features --features cli,rodio_audio
       - name: The library on its own
-        run: cargo check --locked --lib --no-default-features --features mpv
+        run: cargo check --locked --lib --no-default-features
       - name: Documentation
         run: cargo doc --locked --no-deps
         env:
@@ -72,7 +70,7 @@ jobs:
       - name: Install the version that Cargo.toml names
         run: |
           sudo apt-get update
-          sudo apt-get install -y libssl-dev libavfilter-dev libavdevice-dev libavformat-dev libavcodec-dev libswscale-dev libmpv-dev clang
+          sudo apt-get install -y libssl-dev libavfilter-dev libavdevice-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev libasound2-dev clang
           version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
           rustup toolchain install "$version" --profile minimal
           rustup default "$version"
@@ -92,7 +90,7 @@ jobs:
       - name: Install what the README lists
         run: |
           brew update
-          brew install pkgconf cmake ffmpeg mpv
+          brew install pkgconf cmake ffmpeg
           rustup toolchain install stable --profile minimal
           rustup default stable
           echo "PKG_CONFIG_PATH=$(brew --prefix)/lib/pkgconfig:$(brew --prefix)/share/pkgconfig:$(brew --prefix ffmpeg)/lib/pkgconfig" >> "$GITHUB_ENV"
@@ -131,7 +129,6 @@ jobs:
             mingw-w64-ucrt-x86_64-clang
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-ffmpeg
-            mingw-w64-ucrt-x86_64-mpv
       - name: Tests
         shell: msys2 {0}
         run: |

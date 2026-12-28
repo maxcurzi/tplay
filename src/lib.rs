@@ -31,12 +31,11 @@
 //!
 //! ```toml
 //! [dependencies]
-//! tplay = { version = "0.14", default-features = false, features = ["mpv"] }
+//! tplay = { version = "0.14", default-features = false }
 //! ```
 //!
 //! `default-features = false` leaves out what only the `tplay` command needs
-//! (the `cli` feature); `mpv` plays the sound (`rodio_audio` instead uses
-//! rodio). Like the command, the library needs FFmpeg and mpv installed
+//! (the `cli` feature). Like the command, the library needs FFmpeg installed
 //! (see the README), and yt-dlp for YouTube links.
 
 #![warn(missing_docs)]
@@ -48,20 +47,18 @@ mod pipeline;
 mod subtitle;
 mod terminal;
 
+use audio::ffmpeg_player::AudioSource;
 use audio::runner::Control as AudioControl;
 pub use common::errors::MyError;
 use crossbeam_channel::{bounded, unbounded};
-use either::Either;
 use msg::broker::Control as MediaControl;
 use pipeline::{
     char_maps::CHARS3, frames::FrameIterator, frames::open_media, frames::open_piped,
-    image_pipeline::ImagePipeline, piped::PipedReader, runner::Control as PipelineControl,
-    runner::RunnerOptions,
+    image_pipeline::ImagePipeline, runner::Control as PipelineControl, runner::RunnerOptions,
 };
-use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::thread;
-use subtitle::{SubtitleManager, extract_subtitles};
+use subtitle::SubtitleStore;
 use terminal::Terminal;
 
 use common::sync::{Cancel, PlaybackClock, PlaybackStatus};
@@ -226,8 +223,7 @@ fn wait_unless_cancelled<T>(
     }
 }
 
-/// How long the sound may take to close once everything else has ended. (mpv
-/// sometimes never finishes, for example when PipeWire isn't running.)
+/// How long the sound may take to close once everything else has ended.
 const SOUND_MUST_CLOSE_WITHIN: Duration = Duration::from_secs(1);
 
 struct MediaProcessor {
@@ -271,9 +267,9 @@ impl MediaProcessor {
         gray: bool,
         rx_frames: crossbeam_channel::Receiver<Option<TimedFrame>>,
         tx_controls: crossbeam_channel::Sender<MediaControl>,
-        subtitle_text: Option<Arc<RwLock<String>>>,
-        local_subtitles: Option<SubtitleManager>,
+        subtitles: Option<Arc<SubtitleStore>>,
         playback_clock: Option<Arc<PlaybackClock>>,
+        status: Arc<PlaybackStatus>,
         embed: terminal::Embed,
         w_mod: u32,
         exact_colors: bool,
@@ -286,9 +282,9 @@ impl MediaProcessor {
                 w_mod,
                 rx_frames,
                 tx_controls,
-                subtitle_text,
-                local_subtitles,
+                subtitles,
                 playback_clock,
+                status,
             );
             term.set_exact_colors(exact_colors);
             term.embed(embed);
@@ -354,14 +350,12 @@ impl MediaProcessor {
     /// Opens the sound and starts its thread. Returns whether it could be
     /// opened: if not, the thread has ended with the error, and the others must
     /// not be started (they would wait for it at the barrier).
-    pub fn launch_audio_thread(
+    pub(crate) fn launch_audio_thread(
         &mut self,
-        file_path: String,
-        piped: Option<PipedReader>,
+        source: AudioSource,
         start_at: Option<f64>,
         tx_controls: crossbeam_channel::Sender<MediaControl>,
         rx_controls_audio: crossbeam_channel::Receiver<AudioControl>,
-        subtitle_text: Option<Arc<RwLock<String>>>,
         playback_clock: Option<Arc<PlaybackClock>>,
     ) -> bool {
         let barrier = Arc::clone(&self.barrier);
@@ -369,17 +363,12 @@ impl MediaProcessor {
         // No buffer: it is sent only if somebody is still waiting for it.
         let (tx_ready, rx_ready) = bounded::<()>(0);
         let handle = thread::spawn(move || -> Result<(), MyError> {
-            let player = audio::player::AudioPlayer::new(&file_path, piped, start_at, &ended)?;
+            let player = audio::player::AudioPlayer::new(source, start_at, &ended)?;
             let _end = EndPlayback(tx_controls, ended);
             if tx_ready.send(()).is_err() {
                 return Ok(()); // stopped meanwhile
             }
-            let mut runner = audio::runner::Runner::new(
-                player,
-                rx_controls_audio,
-                subtitle_text,
-                playback_clock,
-            );
+            let mut runner = audio::runner::Runner::new(player, rx_controls_audio, playback_clock);
             runner.run(barrier)
         });
         let opened = wait_unless_cancelled(&rx_ready, &self.cancel);
@@ -444,10 +433,6 @@ fn run_playback(source: Source, options: &Options, wiring: Wiring) -> Result<(),
     if let Some(fps) = options.fps.filter(|fps| !valid(fps)) {
         return Err(MyError::Application(format!("invalid frame rate: {fps}")));
     }
-    let title = match &source {
-        Source::Named(input) => input.clone(),
-        Source::Reader(_) => String::new(),
-    };
     // Opened on a thread of its own: some of it can't be interrupted (plain
     // downloads), and stopping shouldn't have to wait for that.
     let (tx_media, rx_media) = bounded(0);
@@ -471,54 +456,39 @@ fn run_playback(source: Source, options: &Options, wiring: Wiring) -> Result<(),
         _ => return Err(MyError::Application("opening the media failed".into())),
     };
     // The temporary files have to stay until playback ends.
-    let (piped, _downloaded) = (media_data.piped, media_data.downloaded);
+    let (_piped, _downloaded, _downloaded_file) = (
+        media_data.piped,
+        media_data.downloaded,
+        media_data.downloaded_file,
+    );
     let mut media = media_data.frame_iter;
     let fps = media_data.fps.filter(valid);
     let start_at = options.start_at.filter(|s| s.is_finite() && *s > 0.0);
     if let Some(at) = start_at {
         media.seek_to_seconds(at, fps.unwrap_or(30.0));
     }
-    let audio = media_data.audio_path;
+    let audio = media_data.audio;
+    let subtitles = media_data.subtitles;
+    let has_audio = audio.is_some();
 
-    let local_subtitles = if media_data.has_subtitles && Path::new(&title).exists() {
-        let tracks = extract_subtitles(Path::new(&title));
-        if tracks.is_empty() {
-            None
-        } else {
-            Some(SubtitleManager::new(tracks))
-        }
-    } else {
-        None
-    };
-
-    let num_threads = if audio.is_some() { 4 } else { 3 };
+    let num_threads = if has_audio { 4 } else { 3 };
 
     let (tx_frames, rx_frames) = bounded::<Option<TimedFrame>>(1);
     let (tx_controls_pipeline, rx_controls_pipeline) = unbounded::<PipelineControl>();
     let (tx_controls_audio, rx_controls_audio) = unbounded::<AudioControl>();
 
     let tx_controls_pipeline = Some(tx_controls_pipeline);
-    let tx_controls_audio = audio.is_some().then_some(tx_controls_audio);
-    let subtitle_text: Option<Arc<RwLock<String>>> = audio
-        .is_some()
-        .then(|| Arc::new(RwLock::new(String::new())));
+    let tx_controls_audio = has_audio.then_some(tx_controls_audio);
     let playback_clock: Option<Arc<PlaybackClock>> =
-        audio.is_some().then(|| Arc::new(PlaybackClock::new()));
+        has_audio.then(|| Arc::new(PlaybackClock::new()));
 
     let mut media_processor = MediaProcessor::new(num_threads, &cancel);
-    if let Some(audio) = &audio {
-        let file_path = match audio.as_ref() {
-            Either::Left(audio_track) => String::from(audio_track.to_str().unwrap_or(&title)),
-            Either::Right(path_string) => path_string.clone(),
-        };
-        let piped = (piped.as_ref()).map(|p| p.reader(&cancel)).transpose()?;
+    if let Some(audio) = audio {
         if !media_processor.launch_audio_thread(
-            file_path,
-            piped,
+            audio,
             start_at,
             tx_controls.clone(),
             rx_controls_audio,
-            subtitle_text.clone(),
             playback_clock.clone(),
         ) {
             let result = media_processor.join_threads();
@@ -531,9 +501,9 @@ fn run_playback(source: Source, options: &Options, wiring: Wiring) -> Result<(),
         options.gray,
         rx_frames,
         tx_controls.clone(),
-        subtitle_text,
-        local_subtitles,
+        subtitles,
         playback_clock.clone(),
+        Arc::clone(&status),
         embed,
         options.w_mod,
         options.exact_colors,
@@ -740,7 +710,7 @@ impl Player {
         }
         let fraction = fraction.clamp(0.0, 1.0);
         // One position in seconds for both picture and sound: a percentage
-        // each of its own length (mpv's and the video stream's differ a
+        // each of its own length (audio and video streams can differ a
         // little) put them seconds apart.
         match self.status.duration() {
             Some(d) => self.send(MediaControl::SeekAbsolute(d.as_secs_f64() * fraction)),

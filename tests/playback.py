@@ -236,7 +236,8 @@ class Run:
                 at, data = output.get(timeout=0.01)
                 self.chunks.append([at, data])
                 received += len(data)
-                if answer and b"\x1b[c" in data:
+                # (Windows' console may answer the last request itself, and not pass it on.)
+                if answer and (b"a=q,f=24,s=1,v=1,i=2" if WINDOWS else b"\x1b[c") in data:
                     terminal.write(answer)
                 if zero is None and received > 1500:  # more than preparing the screen takes
                     zero = at
@@ -409,7 +410,9 @@ def pictures_sent(run, start, end=1e9):
 @check
 def real_pixels():
     if WINDOWS:
-        raise Skipped("the terminal can't be asked there")
+        run = Run([CLIP], [(1, b"v")], 3, env={"TPLAY_PIXELS_VIA": "direct"})
+        if pictures_sent(run, 1.5) == 0:
+            raise Skipped("this console doesn't pass pictures on")
     # As over ssh: it can't open what is on this computer, but shows pictures.
     remote = b"\x1b_Gi=1;EBADF:no\x1b\\\x1b_Gi=2;OK\x1b\\\x1b[?62;c"
     run = Run([CLIP], [(1, b"v"), (3, b"5")], 5, answer=remote)
@@ -423,8 +426,6 @@ def real_pixels():
 
 @check
 def no_real_pixels():
-    if WINDOWS:
-        raise Skipped("the terminal can't be asked there")
     run = Run([CLIP], [(1, b"v")], 7, answer=b"\x1b[?62;c")
     assert pictures_sent(run, 0) == 0, "sent pictures to a terminal that can't show them"
     assert "No real pixels" in run.screen(3).row(0), "doesn't say why there are no pictures"
@@ -538,28 +539,74 @@ def errors():
         assert message in re.sub(r"\s+", " ", run.text()), f"{arguments[0]}: said {run.text()[-200:]!r}"
 
 
-@check
-def quits_while_opening_youtube():
+def yt_dlp_that(does):
+    """The environment in which yt-dlp is a shell script."""
     if WINDOWS:
         raise Skipped("needs a program to stand in for yt-dlp")
     folder = pathlib.Path(tempfile.mkdtemp(dir=FOLDER))
-    fake = folder / "yt-dlp"
+    (folder / "yt-dlp").write_text(f"#!/bin/sh\n{does}")
+    (folder / "yt-dlp").chmod(0o755)
+    return {"PATH": f"{folder}{os.pathsep}{os.environ['PATH']}"}
+
+
+@check
+def quits_while_opening_youtube():
     seconds = f"97.{os.getpid()}"
-    fake.write_text(f"#!/bin/sh\nsleep {seconds} &\nwait\n")
-    fake.chmod(0o755)
+    env = yt_dlp_that(f"sleep {seconds} &\nwait\n")
     for key in b"q", b"\x03":
         run = Run(
             ["-b", "none", "https://www.youtube.com/watch?v=x"],
             [(2, key)],
             12,
             from_start=True,
-            env={"PATH": f"{folder}{os.pathsep}{os.environ['PATH']}"},
+            env=env,
         )
         assert run.exit == 0, f"{key!r}: exit code {run.exit}"
         assert run.ended < 4, f"{key!r}: took {run.ended - 2:.1f} s"
         time.sleep(0.5)
         left = subprocess.run(["pgrep", "-f", f"sleep {seconds}"], capture_output=True, text=True).stdout.split()
         assert not left, f"{key!r}: what yt-dlp started is still running"
+
+
+@check
+def youtube_without_the_browsers_cookies():
+    env = yt_dlp_that(
+        'case "$*" in\n'
+        "*--cookies-from-browser*)\n"
+        '    echo "ERROR: could not find firefox cookies database in \'/x\'" >&2; exit 1;;\n'
+        "-g*) exit 1;;\n"  # so that tplay downloads it
+        f"*) cat '{CLIP}';;\n"
+        "esac\n"
+    )
+    run = Run(["https://www.youtube.com/watch?v=x"], [(5, b"q")], 8, from_start=True, env=env)
+    assert run.exit == 0, f"exit code {run.exit}, said {run.text()[-300:]!r}"
+    assert run.drawn(0) > 100_000, "nothing was played"
+    env = yt_dlp_that(
+        'case "$*" in\n'
+        "*--cookies-from-browser*) echo 'ERROR: could not find firefox cookies database' >&2;;\n"
+        "*) printf 'Traceback:\\nKeyError: formats\\n' >&2;;\n"
+        "esac\n"
+        "exit 1\n"
+    )
+    said = Run(["https://www.youtube.com/watch?v=x"], seconds=10, from_start=True, env=env).text()
+    assert "yt-dlp says: KeyError: formats" in said, f"said {said[-300:]!r}"
+
+
+@check
+def says_that_yt_dlp_is_old():
+    env = yt_dlp_that(
+        '[ "$1" = --version ] && echo 2023.03.04 && exit\n'
+        "echo 'WARNING: [youtube] HTTP Error 400: Bad Request. Retrying (1/3)...' >&2\n"
+        "echo 'ERROR: [youtube] x: \033]0;title\007Requested format is not available. Use --list-formats' >&2\n"
+        "exit 1\n"
+    )
+    run = Run(["https://www.youtube.com/watch?v=x"], seconds=10, from_start=True, env=env)
+    said = re.sub(r"\s+", " ", run.text())
+    assert run.exit == 1, f"exit code {run.exit}"
+    assert "Requested format is not available." in said, f"said {said[-300:]!r}"
+    assert "from 2023.03.04, probably too old for YouTube. Update it: yt-dlp -U" in said, f"said {said[-300:]!r}"
+    assert "Retrying" not in said, f"said {said[-300:]!r}"
+    assert b"\x1b]0;title" not in b"".join(data for _, data in run.chunks), "the error commands the terminal"
 
 
 # ---------------------------------------------------------------------- running

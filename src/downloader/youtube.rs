@@ -9,14 +9,15 @@ use crate::common::{errors::MyError, sync::Cancel};
 use std::fs::File;
 use std::io::{ErrorKind, Read, Seek};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::{self, TempPath};
 
 /// Direct URLs for a YouTube video, as returned by `yt-dlp -g`.
 ///
 /// YouTube rarely offers pre-muxed formats above 360p, so the video and audio
-/// tracks usually live at separate URLs. FFmpeg decodes `video` while MPV plays
-/// `audio`, so there is no need to download and mux anything up front.
+/// tracks usually live at separate URLs. The video decoder opens `video` while
+/// the audio player opens `audio`, so there is no need to download and mux
+/// anything up front.
 pub struct StreamUrls {
     /// URL of the video track (or of a muxed stream, when one is available).
     pub video: String,
@@ -34,7 +35,7 @@ const STREAM_FORMAT: &str =
 
 /// Extracts direct streaming URLs from a YouTube video using `yt-dlp -g`.
 ///
-/// Returns URLs that can be passed straight to FFmpeg/MPV without downloading
+/// Returns URLs that can be passed straight to FFmpeg without downloading
 /// the entire video first.
 ///
 /// # Arguments
@@ -51,16 +52,13 @@ pub fn get_streaming_url(
     browser: Option<&str>,
     cancel: &Cancel,
 ) -> Result<StreamUrls, MyError> {
-    let mut cmd = Command::new("yt-dlp");
-    cmd.arg("-g").arg("-f").arg(STREAM_FORMAT);
-    if let Some(browser) = browser {
-        cmd.arg("--cookies-from-browser").arg(browser);
-    }
     let mut stdout = tempfile::tempfile()?;
-    let (status, stderr) = run(cmd.arg(url), stdout.try_clone()?, cancel)?;
+    let arguments = ["-g", "-f", STREAM_FORMAT, url];
+    let (status, stderr) = yt_dlp(&arguments, browser, &stdout, cancel)?;
     if !status.success() {
         return Err(MyError::Application(format!(
-            "yt-dlp failed to extract URL: {stderr}"
+            "yt-dlp failed to extract URL: {}",
+            reason(&stderr)
         )));
     }
 
@@ -109,13 +107,8 @@ pub fn download_video(
         .suffix(".webm")
         .tempfile()?;
 
-    let mut cmd = Command::new("yt-dlp");
-    cmd.arg(url);
-    if let Some(browser) = browser {
-        cmd.arg("--cookies-from-browser").arg(browser);
-    }
-    cmd.arg("-o").arg("-");
-    let (status, stderr) = run(&mut cmd, temp_file.as_file().try_clone()?, cancel)?;
+    let arguments = [url, "-o", "-"];
+    let (status, stderr) = yt_dlp(&arguments, browser, temp_file.as_file(), cancel)?;
 
     if status.success() {
         // Flush the buffer to ensure that all the data is written to disk
@@ -130,9 +123,129 @@ pub fn download_video(
         Ok(temp_file_path)
     } else {
         Err(MyError::Application(format!(
-            "Error downloading video: {stderr}"
+            "can't open this YouTube video.\nyt-dlp says: {}\n{}",
+            reason(&stderr),
+            advice(
+                &stderr,
+                version(cancel).as_deref(),
+                days_since_1970(),
+                getter().as_deref()
+            )
         )))
     }
+}
+
+/// Runs yt-dlp with the cookies of `browser`, or without them when it can't read
+/// them: most videos need none. (See `run` for the rest.)
+fn yt_dlp(
+    arguments: &[&str],
+    browser: Option<&str>,
+    stdout: &File,
+    cancel: &Cancel,
+) -> Result<(ExitStatus, String), MyError> {
+    let command = || {
+        let mut command = Command::new("yt-dlp");
+        command.args(arguments);
+        command
+    };
+    if let Some(browser) = browser {
+        let mut command = command();
+        command.args(["--cookies-from-browser", browser]);
+        let (status, stderr) = run(&mut command, stdout.try_clone()?, cancel)?;
+        if status.success() || !cookies_failed(&stderr) {
+            return Ok((status, stderr));
+        }
+    }
+    run(&mut command(), stdout.try_clone()?, cancel)
+}
+
+/// Whether yt-dlp gave up because it couldn't read the browser's cookies.
+fn cookies_failed(stderr: &str) -> bool {
+    let reason = reason(stderr).to_lowercase();
+    !reason.contains(UNKNOWN_BROWSER) && (reason.contains("cookie") || reason.contains("decrypt"))
+}
+
+const INSTALLATION: &str = "https://github.com/yt-dlp/yt-dlp/wiki/Installation";
+
+/// In yt-dlp's error for a browser that it has never heard of.
+const UNKNOWN_BROWSER: &str = "unsupported browser";
+
+/// Why yt-dlp failed, out of all that it wrote to stderr: its last error, without
+/// the advice about its own options.
+fn reason(stderr: &str) -> &str {
+    let lines = || stderr.lines().map(str::trim).filter(|l| !l.is_empty());
+    let line = lines()
+        .filter_map(|line| line.strip_prefix("ERROR: "))
+        .next_back()
+        .or_else(|| lines().next_back())
+        .unwrap_or("nothing");
+    ["; please report this issue", " Use --"]
+        .iter()
+        .fold(line, |line, tail| line.split(tail).next().unwrap_or(line))
+}
+
+/// How to get yt-dlp and Deno with the script that is in the Windows zip, if this
+/// is the tplay from there.
+fn getter() -> Option<String> {
+    const SCRIPT: &str = "get-youtube.cmd";
+    let program = std::env::current_exe().ok()?;
+    let folder = program.parent()?;
+    let there = folder.join(SCRIPT).is_file();
+    there.then(|| format!("run {SCRIPT} in {}", folder.display()))
+}
+
+/// What the user can do about it. `version` is yt-dlp's, which is its date;
+/// `getter` is from the function of that name.
+fn advice(stderr: &str, version: Option<&str>, today: u64, getter: Option<&str>) -> String {
+    /// yt-dlp itself starts to warn at this age.
+    const OLD: u64 = 90;
+    /// (It refuses when a package manager installed it, and those are often behind.)
+    const UPDATE: &str = "yt-dlp -U\n\
+                          If that refuses, get the current one: \
+                          https://github.com/yt-dlp/yt-dlp/wiki/Installation";
+
+    let update = getter.unwrap_or(UPDATE);
+    let reason = reason(stderr).to_lowercase();
+    if reason.contains(UNKNOWN_BROWSER) {
+        return "Name another browser with -b, or none: -b none".to_string();
+    }
+    if let Some(version) = version
+        && let Some(date) = days(version)
+        && today.saturating_sub(date) > OLD
+    {
+        return format!(
+            "Your yt-dlp is from {version}, probably too old for YouTube. Update it: {update}"
+        );
+    }
+    if reason.contains("sign in") {
+        return "Name a browser that is signed in to YouTube, such as: -b chrome".to_string();
+    }
+    if stderr.contains("JavaScript runtime") {
+        let install = getter.unwrap_or("https://deno.com");
+        return format!("yt-dlp needs Deno for YouTube. Install it: {install}");
+    }
+    format!("If other videos fail too, update yt-dlp: {update}")
+}
+
+/// yt-dlp's version, such as `2026.12.12`.
+fn version(cancel: &Cancel) -> Option<String> {
+    let mut stdout = tempfile::tempfile().ok()?;
+    let mut command = Command::new("yt-dlp");
+    let (status, _) = run(command.arg("--version"), stdout.try_clone().ok()?, cancel).ok()?;
+    let version = read_back(&mut stdout).ok()?;
+    status.success().then(|| version.trim().to_string())
+}
+
+/// The days from 1970 to a version of yt-dlp, give or take a few.
+fn days(version: &str) -> Option<u64> {
+    let mut parts = version.split('.').map(|part| part.parse::<u64>().ok());
+    let (year, month, day) = (parts.next()??, parts.next()??, parts.next()??);
+    Some(year.checked_sub(1970)? * 1461 / 4 + month.checked_sub(1)? * 61 / 2 + day)
+}
+
+fn days_since_1970() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |now| now.as_secs() / 86400)
 }
 
 /// Runs yt-dlp to its end, with its output going to `stdout`; returns how it
@@ -155,12 +268,10 @@ fn run(
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(command, 0);
     let mut child = command.spawn().map_err(|e| match e.kind() {
-        ErrorKind::NotFound => MyError::Application(
-            "yt-dlp is not installed.
-To view YouTube videos Please install it and try again.
-See https://github.com/yt-dlp/yt-dlp/wiki/Installation"
-                .to_string(),
-        ),
+        ErrorKind::NotFound => MyError::Application(format!(
+            "YouTube links need yt-dlp, which is not installed.\nGet it: {}",
+            getter().as_deref().unwrap_or(INSTALLATION)
+        )),
         _ => MyError::Application(format!("Failed to run yt-dlp: {e}")),
     })?;
     loop {
@@ -199,6 +310,71 @@ fn read_back(file: &mut File) -> Result<String, MyError> {
     file.rewind()?;
     file.read_to_end(&mut bytes)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(test)]
+mod advice_tests {
+    use super::*;
+
+    const TODAY: u64 = 20_814; // 2026-12-27
+    const FORMAT: &str = "\
+[youtube] x: Downloading webpage
+WARNING: [youtube] YouTube said: ERROR - Precondition check failed.
+WARNING: [youtube] Unable to download API page: HTTP Error 400: Bad Request; please report this
+ERROR: [youtube] x: Requested format is not available. Use --list-formats for a list of formats
+";
+
+    #[test]
+    fn test_reason_is_the_error_alone() {
+        assert_eq!(
+            reason(FORMAT),
+            "[youtube] x: Requested format is not available."
+        );
+        assert_eq!(
+            reason("ERROR: no signature; please report this issue on x"),
+            "no signature"
+        );
+        assert_eq!(reason("Traceback\nKeyError: 1\n"), "KeyError: 1");
+        assert_eq!(reason(""), "nothing");
+    }
+
+    #[test]
+    fn test_advice_fits_the_cause() {
+        let advice = |stderr, version| advice(stderr, version, TODAY, None);
+        assert!(advice(FORMAT, Some("2023.03.04")).contains("from 2023.03.04, probably too old"));
+        for version in [
+            Some("2026.12.12"),
+            Some("2026.12.12.232323"),
+            Some("?"),
+            None,
+        ] {
+            assert!(advice(FORMAT, version).starts_with("If other videos fail too"));
+        }
+        let no_deno = format!("WARNING: No supported JavaScript runtime could be found.\n{FORMAT}");
+        assert!(advice(&no_deno, Some("2026.12.12")).contains("Deno"));
+        let getter = Some("run get-youtube.cmd in C:\\tplay");
+        for (stderr, version) in [(FORMAT, "2023.03.04"), (&no_deno, "2026.12.12")] {
+            let advice = super::advice(stderr, Some(version), TODAY, getter);
+            assert!(advice.ends_with(": run get-youtube.cmd in C:\\tplay"));
+        }
+        let sign_in = "ERROR: [youtube] x: Sign in. Use --cookies-from-browser or --cookies";
+        assert!(advice(sign_in, Some("2026.12.12")).contains("-b chrome"));
+        assert!(advice(UNKNOWN, Some("2023.03.04")).contains("-b none"));
+    }
+
+    const UNKNOWN: &str = "yt-dlp: error: unsupported browser specified for cookies: \"x\"";
+
+    #[test]
+    fn test_only_unreadable_cookies_are_done_without() {
+        assert!(cookies_failed(
+            "Extracting cookies from firefox\nERROR: could not find firefox cookies database in 'x'"
+        ));
+        assert!(cookies_failed("ERROR: Failed to decrypt with DPAPI"));
+        // Here the cookies are only yt-dlp's own advice.
+        assert!(!cookies_failed("ERROR: x: Sign in. Use --cookies"));
+        assert!(!cookies_failed(UNKNOWN));
+        assert!(!cookies_failed(FORMAT));
+    }
 }
 
 #[cfg(all(test, unix))]

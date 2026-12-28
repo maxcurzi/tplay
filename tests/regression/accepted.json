@@ -83,10 +83,42 @@
   },
   {
     "why": "goes on with the loop; it stood still before",
-    "recorded": ["loop/container/matroska.mkv", "loop-after-a-jump/container/mp4-index-last.mp4", "loop-after-a-jump/vp9/profile0.webm", "loop-after-a-jump/music/mp3-cbr.mp3"]
+    "recorded": ["loop-after-a-jump/container/mp4-index-last.mp4", "loop-after-a-jump/music/mp3-cbr.mp3", "loop-after-a-jump/vp9/profile0.webm", "loop/container/matroska.mkv", "loop/container/transport.ts"]
   },
   {
     "why": "another subtitle track shows at once while paused, not only when it plays on",
     "recorded": ["subtitles-and-jumps/long.mkv", "subtitles-and-jumps/long.mp4"]
+  },
+  {
+    "why": "ahead of the picture by a quarter of a second in this odd kind of file, whose times FFmpeg misreads; it plays at almost twice the speed in 0.14 too",
+    "recorded": ["container/mp4-fragmented-each-frame.mp4"]
+  },
+  {
+    "why": "FFmpeg loses a part of this damaged file, and picture and sound go on after it together; in 0.14 the sound played through it and the picture stood still",
+    "recorded": ["broken/wrong-bits.mkv"]
+  },
+  {
+    "why": "jumps by a share of the length land at the right place in a file without an index",
+    "recorded": ["jumps/h264-no-cues.mkv", "pauses-and-end/h264-no-cues.mkv"]
+  },
+  {
+    "why": "after a jump in a .ts, the picture is at the same place as the sound, and tplay doesn't show the pictures on the way there",
+    "recorded": ["jumps/h264.ts", "pauses-and-end/h264.ts"]
+  },
+  {
+    "why": "picture and sound stay together, and it ends when the file does; before, it never ended",
+    "recorded": ["sound/tta.mkv"]
+  },
+  {
+    "why": "over a slow link, picture and sound wait for each other after a jump; before, the sound went on alone while the picture stood still",
+    "recorded": ["http-slow-jumps/h264.mp4", "http-slow-jumps/h264.mkv"]
+  },
+  {
+    "why": "over a slow link, the first picture comes when the film can play; before, it came sooner, but stood still until then",
+    "recorded": ["http-slow-jumps/h264-fragmented.mp4"]
+  },
+  {
+    "why": "as bad as before: the server is too slow for this file, and the picture mostly stands still",
+    "recorded": ["http-slow-jumps/vp9.webm"]
   }
 ]

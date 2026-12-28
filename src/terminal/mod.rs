@@ -5,14 +5,17 @@ pub mod pixels;
 
 use crate::{
     Frame, Picture, StringInfo, TimedFrame,
-    common::{errors::*, sync::PlaybackClock},
+    common::{
+        errors::*,
+        sync::{PlaybackClock, PlaybackStatus},
+    },
     msg::broker::Control as MediaControl,
-    subtitle::SubtitleManager,
+    subtitle::SubtitleStore,
 };
 use crossbeam_channel::{Receiver, Sender};
 use std::{
     io::{Result as IOResult, Write, stdout},
-    sync::{Arc, Mutex, MutexGuard, RwLock},
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
@@ -92,12 +95,12 @@ pub struct Terminal {
     tx_control: Sender<MediaControl>,
     /// Whether to use grayscale colors.
     use_grayscale: bool,
-    subtitle_text: Option<Arc<RwLock<String>>>,
+    subtitles: Option<Arc<SubtitleStore>>,
     subtitles_enabled: bool,
     terminal_width: u16,
     terminal_height: u16,
-    local_subtitles: Option<SubtitleManager>,
     playback_clock: Option<Arc<PlaybackClock>>,
+    status: Arc<PlaybackStatus>,
     /// Previous frame's RGB data for delta rendering (only redraw changed cells)
     prev_rgb: Vec<u8>,
     /// Embedded in a host program, drawing at `origin` (column, row).
@@ -156,21 +159,21 @@ impl Terminal {
         w_mod: u32,
         rx_buffer: Receiver<Option<TimedFrame>>,
         tx_control: Sender<MediaControl>,
-        subtitle_text: Option<Arc<RwLock<String>>>,
-        local_subtitles: Option<SubtitleManager>,
+        subtitles: Option<Arc<SubtitleStore>>,
         playback_clock: Option<Arc<PlaybackClock>>,
+        status: Arc<PlaybackStatus>,
     ) -> Self {
         Self {
             state: State::Running,
             rx_buffer,
             tx_control,
             use_grayscale,
-            subtitle_text,
+            subtitles,
             subtitles_enabled: false,
             terminal_width: 80,
             terminal_height: 24,
-            local_subtitles,
             playback_clock,
+            status,
             prev_rgb: Vec::new(),
             embed: None,
             origin: (0, 0),
@@ -323,10 +326,9 @@ impl Terminal {
             }
             Command::ToggleSubtitles => {
                 self.subtitles_enabled = !self.subtitles_enabled;
-                if let Some(manager) = self.local_subtitles.as_mut() {
-                    manager.set_enabled(self.subtitles_enabled);
+                if let Some(store) = self.subtitles.as_ref() {
+                    store.set_enabled(self.subtitles_enabled);
                 }
-                self.send_control(MediaControl::ToggleSubtitle)?;
                 if !self.subtitles_enabled {
                     self.blank_subtitles()?;
                 }
@@ -337,10 +339,10 @@ impl Terminal {
                 ))?;
             }
             Command::CycleSubtitles => {
-                if let Some(manager) = self.local_subtitles.as_mut() {
-                    manager.cycle_track();
+                if let Some(store) = self.subtitles.as_ref() {
+                    store.cycle_track();
                 }
-                self.send_control(MediaControl::CycleSubtitle)?;
+                self.redraw_all();
             }
         }
         Ok(())
@@ -878,22 +880,14 @@ impl Terminal {
     }
 
     fn get_current_subtitle(&self) -> String {
-        if let Some(ref manager) = self.local_subtitles {
-            if let Some(ref clock) = self.playback_clock {
-                let pos = clock.get_position();
-                if let Some(text) = manager.get_subtitle_at(pos) {
-                    return text.to_string();
-                }
-            }
-        }
-
-        if let Some(ref lock) = self.subtitle_text {
-            if let Ok(text) = lock.read() {
-                return text.clone();
-            }
-        }
-
-        String::new()
+        let Some(store) = &self.subtitles else {
+            return String::new();
+        };
+        let pos = self
+            .playback_clock
+            .as_ref()
+            .map_or_else(|| self.status.position(), |clock| clock.get_position());
+        store.get_subtitle_at(pos).unwrap_or_default()
     }
 
     fn wrap_text(&self, text: &str, max_width: usize) -> Vec<String> {
@@ -1014,7 +1008,15 @@ mod tests {
     fn test_terminal(w_mod: u32) -> Terminal {
         let (_tx_frames, rx_frames) = bounded::<Option<TimedFrame>>(1);
         let (tx_control, _rx_control) = unbounded::<MediaControl>();
-        Terminal::new(false, w_mod, rx_frames, tx_control, None, None, None)
+        Terminal::new(
+            false,
+            w_mod,
+            rx_frames,
+            tx_control,
+            None,
+            None,
+            Arc::new(PlaybackStatus::default()),
+        )
     }
 
     #[test]

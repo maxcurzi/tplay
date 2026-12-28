@@ -146,26 +146,6 @@ pub struct PipedReader {
     cancel: Cancel,
 }
 
-impl PipedReader {
-    /// Like `read`, but waits until there is something, or playback is stopped.
-    #[cfg(not(feature = "rodio_audio"))]
-    pub fn read_waiting(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            match self.read(buf) {
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                read => return read,
-            }
-        }
-    }
-
-    /// How much there is in all, once that is known.
-    #[cfg(not(feature = "rodio_audio"))]
-    pub fn size(&self) -> Option<u64> {
-        let arrived = self.progress.arrived();
-        arrived.all.then_some(arrived.bytes)
-    }
-}
-
 impl Read for PipedReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut arrived = self.progress.arrived();

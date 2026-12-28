@@ -12,7 +12,7 @@ use crate::{
     DEFAULT_TERMINAL_SIZE, Frame, Picture, StringInfo, TimedFrame,
     common::{
         errors::MyError,
-        sync::{PlaybackClock, PlaybackStatus},
+        sync::{PlaybackClock, PlaybackStatus, duration_from_secs},
     },
     msg::broker::Control as MediaControl,
     pipeline::char_maps::*,
@@ -21,6 +21,9 @@ use crossbeam_channel::{Receiver, SendTimeoutError, Sender};
 use crossterm::terminal;
 use image::DynamicImage;
 use std::{sync::Arc, thread, time::Duration};
+
+/// How long the clock can take to follow a jump.
+const CLOCK_FOLLOWS: Duration = Duration::from_millis(250);
 
 /// Represents the playback state of the Runner.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -57,7 +60,15 @@ pub struct Runner {
     /// Runner options
     runner_options: RunnerOptions,
     playback_clock: Option<Arc<PlaybackClock>>,
-    last_synced_frame: i64,
+    /// The picture was far ahead of the sound, and has been taken back.
+    sought_back: bool,
+    /// The last picture has been shown.
+    ended: bool,
+    /// Where the sound was, after that. (A jump concerns both. When this runner gets to
+    /// it, the clock may have been moved already.)
+    sound_at: Option<Duration>,
+    /// When the last jump was done.
+    jumped_at: Option<std::time::Instant>,
     /// Source media dimensions for aspect ratio preservation
     source_dimensions: Option<(u32, u32)>,
     /// Whether the source is a network stream (affects sync behavior)
@@ -165,7 +176,10 @@ impl Runner {
             last_frame: None,
             runner_options,
             playback_clock,
-            last_synced_frame: -1,
+            sought_back: false,
+            ended: false,
+            sound_at: None,
+            jumped_at: None,
             source_dimensions,
             is_streaming,
             last_audio_resync: None,
@@ -233,6 +247,9 @@ impl Runner {
                     self.media.skip_frames(frames_to_skip);
                 }
                 let frame = self.get_current_frame();
+                if self.state == State::Running {
+                    self.ended = frame.is_none();
+                }
                 if let Some(status) = self
                     .status
                     .as_ref()
@@ -484,6 +501,10 @@ impl Runner {
             // Starting over brings new frames by itself. (An image that loops does
             // so all the time, and would be drawn again each time.)
             needs_refresh |= !matches!(control, Control::Replay);
+            let is_jump = matches!(
+                control,
+                Control::Seek(_) | Control::SeekAbsolute(_) | Control::SeekPercent(_)
+            );
             match control {
                 Control::PauseContinue => self.set_paused(self.state == State::Running),
                 Control::SetPaused(paused) => self.set_paused(paused),
@@ -508,6 +529,11 @@ impl Runner {
                         self.seek_media_absolute(duration * pct);
                     }
                 }
+            }
+            if is_jump {
+                // (Only now: from a slow server, the jump itself can take longer than the
+                // clock.)
+                self.jumped_at = Some(std::time::Instant::now());
             }
         }
         needs_refresh
@@ -694,6 +720,22 @@ impl Runner {
             return (false, 0);
         }
 
+        // The sound can go on. There is nothing to look for further on.
+        if self.ended && self.media.is_at_end() {
+            let sound_at = clock.get_position();
+            // A jump that waits here may have moved the sound already: it counts from
+            // where the sound was before. (This hears of it first.)
+            // And the clock follows a jump only a little later.
+            let follows = self
+                .jumped_at
+                .is_some_and(|at| at.elapsed() < CLOCK_FOLLOWS);
+            if self.rx_controls.is_empty() && !follows {
+                self.sound_at = Some(sound_at);
+            }
+            thread::sleep(Duration::from_millis(5));
+            return (true, 0);
+        }
+
         let audio_pos = clock.get_position();
         let target_frame = (audio_pos.as_secs_f64() * self.runner_options.fps) as i64;
 
@@ -713,16 +755,19 @@ impl Runner {
         // Video is AHEAD of Audio (frame_diff < 0)
         if frame_diff < 0 {
             let max_lead_frames = (2.0 * self.runner_options.fps) as i64;
-            if frame_diff < -max_lead_frames {
+            // Once: it may be that there is no picture that early.
+            if frame_diff < -max_lead_frames && !std::mem::replace(&mut self.sought_back, true) {
                 self.media.seek_to_seconds(
                     target_frame.max(0) as f64 / self.runner_options.fps,
                     self.runner_options.fps,
                 );
                 return (true, 0);
             }
-            // Just wait for audio to catch up
-            return (false, 0);
+            // Just wait for audio to catch up, if there is more to come.
+            return (self.media.ends_before_next(), 0);
         }
+
+        self.sought_back = false;
 
         // Video is BEHIND Audio (frame_diff > 0)
         if frame_diff == 0 {
@@ -796,7 +841,7 @@ impl Runner {
         };
         let position = match &self.playback_clock {
             Some(clock) => clock.get_position(),
-            None => Duration::from_secs_f64(self.media.position_secs(self.runner_options.fps)),
+            None => duration_from_secs(self.media.position_secs(self.runner_options.fps)),
         };
         status.set_position(position);
         status.set_paused(self.state == State::Paused);
@@ -862,42 +907,43 @@ impl Runner {
         }
     }
 
-    /// Replays the pipeline
-    ///
-    /// # Returns
-    ///
+    /// Replays the pipeline. What can't be started over can't loop either: that
+    /// would ask for a replay forever.
     fn replay_pipeline(&mut self) {
-        self.media.reset();
-        self.last_synced_frame = -1;
+        self.runner_options.loop_playback &= self.media.reset();
     }
 
-    /// Seeks the media forward or backward by the specified number of seconds.
-    /// If the media has ended (no more frames), seeking backwards will reset the video
-    /// to the beginning first, then seek to the appropriate position.
-    ///
-    /// # Arguments
-    ///
-    /// * `seconds` - The number of seconds to seek. Positive seeks forward, negative seeks backward.
     /// Seeks the media to an absolute position in seconds.
     fn seek_media_absolute(&mut self, seconds: f64) {
         self.media.seek_to_seconds(seconds, self.runner_options.fps);
-        self.last_synced_frame = -1;
+        self.sought_back = false;
+        self.sound_at = Some(duration_from_secs(seconds));
         self.show_seek_target_if_paused();
         if self.is_streaming {
             self.resync_audio_to_video(Duration::ZERO);
         }
     }
 
+    /// Seeks the media forward or backward by the specified number of seconds.
     fn seek_media(&mut self, seconds: f64) {
-        let at_end = self.media.is_at_end();
-
-        if at_end && seconds < 0.0 {
-            self.media.reset();
-            self.last_synced_frame = -1;
-        } else {
-            self.media.seek_seconds(seconds, self.runner_options.fps);
-            self.last_synced_frame = -1;
+        if let Some(sound_at) = self.sound_at.take().filter(|_| self.media.is_at_end()) {
+            // The sound has gone on without a picture, and the clock without either.
+            let from = (self.media.duration_secs())
+                .map_or(sound_at, |end| sound_at.min(duration_from_secs(end)));
+            let target = (from.as_secs_f64() + seconds).max(0.0);
+            self.media.seek_to_seconds(target, self.runner_options.fps);
+            self.sought_back = false;
+            self.show_seek_target_if_paused();
+            if self.media.is_at_end() {
+                self.sound_at = Some(duration_from_secs(target));
+                let _ = self.send_control(MediaControl::ResyncAudio(target));
+            } else {
+                self.resync_audio_to_video(Duration::ZERO);
+            }
+            return;
         }
+        self.media.seek_seconds(seconds, self.runner_options.fps);
+        self.sought_back = false;
         self.show_seek_target_if_paused();
         if self.is_streaming {
             self.resync_audio_to_video(Duration::ZERO);
@@ -1265,6 +1311,56 @@ mod tests {
         assert!(rx_frames.recv_timeout(Duration::from_millis(200)).is_err());
         tx_controls.send(PipelineControl::Exit).unwrap();
         thread.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn test_a_jump_after_the_picture_counts_from_where_the_sound_was() {
+        let (tx_frames, _rx_frames) = bounded::<Option<TimedFrame>>(1);
+        let (tx_controls, rx_controls) = unbounded::<PipelineControl>();
+        let (tx_media, _rx_media) = unbounded::<MediaControl>();
+        let clock = Arc::new(PlaybackClock::new());
+        let mut runner = Runner::new(
+            ImagePipeline::new((23, 80), CHARS1.chars().collect(), false),
+            // (At its end.)
+            FrameIterator::AnimatedImage {
+                frames: Vec::new(),
+                current_frame: 0,
+            },
+            tx_frames,
+            rx_controls,
+            tx_media,
+            RunnerOptions {
+                fps: 30.0,
+                w_mod: 1,
+                loop_playback: false,
+                auto_exit: false,
+                preserve_aspect_ratio: true,
+            },
+            Some(Arc::clone(&clock)),
+        );
+        runner.ended = true;
+        runner.state = State::Running;
+        clock.set_paused(false);
+        clock.set_position(Duration::from_secs(50));
+        runner.should_process_frame_synced();
+        let before = runner.sound_at.unwrap();
+        assert!(before >= Duration::from_secs(50));
+
+        // A jump that the sound has made already, and the picture is still to make.
+        tx_controls.send(PipelineControl::Seek(-5.0)).unwrap();
+        clock.set_position(Duration::from_secs(45));
+        runner.should_process_frame_synced();
+        assert_eq!(runner.sound_at, Some(before));
+        runner.process_control_commands();
+        let target = before.as_secs_f64() - 5.0;
+        assert!((runner.sound_at.unwrap().as_secs_f64() - target).abs() < 0.001);
+
+        // Another one, before the clock has followed.
+        clock.set_position(Duration::from_secs(50));
+        runner.should_process_frame_synced();
+        tx_controls.send(PipelineControl::Seek(-5.0)).unwrap();
+        runner.process_control_commands();
+        assert!((runner.sound_at.unwrap().as_secs_f64() - (target - 5.0)).abs() < 0.001);
     }
 
     #[test]
