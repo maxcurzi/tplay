@@ -38,7 +38,7 @@ class Finding(typing.NamedTuple):
 
     what: str
     details: str
-    amount: float = 0  # how far apart: in seconds (positions), in dB (sharpness)
+    amount: float = 0  # how far apart: in seconds (positions, and how much more out of sync), in dB (sharpness)
     why: str = ""  # it is known and accepted, if there is a reason
 
 
@@ -180,7 +180,7 @@ def differences(case, old, new):
 
     late_before, late_now = lateness(a, grid), lateness(b, grid)
     if late_before is not None and late_now is not None and abs(late_now) > abs(late_before) + 0.1:
-        add("out of sync", f"the sound is {beside(late_now)}, before {beside(late_before)}")
+        add("out of sync", f"the sound is {beside(late_now)}, before {beside(late_before)}", abs(late_now) - abs(late_before))
 
     # What the picture looks like.
     def counterpart(at, told):
@@ -275,8 +275,9 @@ def accepted(ffmpeg=False):
     - "recorded": these cases may also go as they did in the run that `run.py accept` has
       added to the baseline. Anything else is still found.
     - or "cases" and "what": these differences don't count, for what is chance. "up to" says
-      how many seconds the positions may be apart, or by how many dB the picture may be less exact. With "needs ffmpeg", it is only for a
-      tplay without FFmpeg."""
+      how many seconds the positions may be apart, how many seconds more sound and picture may
+      be out of sync, or by how many dB the picture may be less exact. With "needs ffmpeg", it
+      is only for a tplay without FFmpeg."""
     entries = json.loads(ACCEPTED.read_text()) if ACCEPTED.exists() else []
     return [entry for entry in entries if not (ffmpeg and entry.get("needs ffmpeg"))]
 
