@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Records the GIFs of the README: tplay itself, in a real terminal (kitty).
+
+    python3 docs/gifs/record.py <folder with tplay> <folder with the film> [<name>...]
+
+See README.md in this folder for what it needs.
+"""
+
+import concurrent.futures
+import json
+import pathlib
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = pathlib.Path(__file__).parent
+WIDTH, HEIGHT = 800, 450
+FPS = 12  # (half of what the clips have, so that they move evenly)
+
+# name: command, size of the font, seconds to leave out at the start, seconds
+# to record after that, and what is typed when (in seconds of the GIF).
+SCENES = {
+    "picture-modes": ("tplay both.mp4 --mode 0", 7, 0.6, 9.4,
+                      [(2.2, "6"), (4.1, "3"), (5.7, "4"), (7.3, "5")]),
+    "real-pixels": ("tplay bunny.mp4 --mode 5", 11, 0.6, 4.6, [(1.8, "v")]),
+    "subtitles": ("tplay bird.mkv --mode 5 --loop-playback", 13, 0.6, 9.4, [(-0.3, "C"), (4.3, "c")]),
+    "music": ("tplay music.mp3 --mode 5", 9, 3.0, 6.0, []),
+    "pipes": (None, 13, 0.0, 7.4, [(0.5, "cat bird.mp4 | tplay - --mode 5"), (2.7, "\r")]),
+    "library": ("play film.mp4", 12, 0.6, 9.0,
+                [(1.5, "h"), (3.8, "h"), (4.8, "\x1b[C"), (6.3, " "), (7.3, " ")]),
+}  # fmt: skip
+
+SUBTITLES = {
+    "eng": ["Good morning, terminal!", "I'm made of characters, you know.", "Uh-oh. What was that?"],
+    "ita": ["Buongiorno, terminale!", "Sono fatto di caratteri, sai.", "Oh-oh. Che cos'era?"],
+}
+TIMES = ["00:00:00,000 --> 00:00:01,900", "00:00:01,900 --> 00:00:03,500", "00:00:03,500 --> 00:00:04,800"]
+
+
+def ffmpeg(*arguments):
+    subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, arguments)], check=True)
+
+
+def make_clips(film, folder):
+    """Cuts what is played from Big Buck Bunny."""
+    start, waking = film / "big-buck-bunny-1080p-30sec.mp4", film / "bigbuckbunny.mp4"
+    picture = ["-vf", "scale=960:540,fps=24,setsar=1,format=yuv420p", "-c:v", "libx264", "-crf", "14",
+               "-preset", "veryfast", "-g", "12", "-c:a", "aac", "-ar", "48000"]  # fmt: skip
+    ffmpeg("-i", waking, *picture, folder / "bunny.mp4")
+    ffmpeg("-ss", 16.1, "-t", 4.8, "-i", start, *picture, folder / "bird.mp4")
+    ffmpeg("-ss", 5, "-i", start, *picture, folder / "film.mp4")
+    ffmpeg("-i", folder / "bird.mp4", "-i", folder / "bunny.mp4", "-filter_complex",
+           "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1", "-crf", 14, "-g", 12, folder / "both.mp4")  # fmt: skip
+    # This copy of the film has lost its highest notes: without some, the bars on the right stay empty.
+    ffmpeg("-ss", 6, "-i", start, "-vn", "-af", "aexciter=freq=3500:ceil=16000:amount=16:drive=9", "-b:a", "256k",
+           folder / "music.mp3")  # fmt: skip
+    languages = []
+    for i, (language, lines) in enumerate(SUBTITLES.items()):
+        cues = [f"{n}\n{when}\n{line}\n" for n, (when, line) in enumerate(zip(TIMES, lines), 1)]
+        (folder / f"{language}.srt").write_text("\n".join(cues))
+        languages += [f"-metadata:s:s:{i}", f"language={language}"]
+    ffmpeg("-i", folder / "bird.mp4", "-i", folder / "eng.srt", "-i", folder / "ita.srt", "-map", 0, "-map", 1,
+           "-map", 2, "-c", "copy", "-c:s", "srt", *languages, folder / "bird.mkv")  # fmt: skip
+
+
+def send(address, text):
+    """Types something, through kitty's remote control."""
+    command = {"cmd": "send-text", "version": [0, 26, 0], "no_response": True,
+               "payload": {"data": "text:" + text, "match": "all"}}  # fmt: skip
+    with socket.socket(socket.AF_UNIX) as kitty:
+        kitty.connect(address)
+        kitty.sendall(b"\x1bP@kitty-cmd" + json.dumps(command).encode() + b"\x1b\\")
+
+
+def record(name, programs, clips, display, folder):
+    command, font, skip, seconds, keys = SCENES[name]
+    x = subprocess.Popen(["Xvfb", display, "-screen", "0", f"{WIDTH}x{HEIGHT}x24"], stderr=subprocess.DEVNULL)
+    env = {"PATH": f"{programs}:{programs}/examples:/usr/local/bin:/usr/bin:/bin", "HOME": str(folder),
+           "DISPLAY": display, "LANG": "C.UTF-8", "LIBGL_ALWAYS_SOFTWARE": "1", "PS1": r"\[\e[1;32m\]$\[\e[0m\] "}  # fmt: skip
+    address = str(folder / "kitty")
+    shell = ["bash", "--norc", "--noprofile", "-i"]
+    if command:  # It starts once the recording runs.
+        shell = ["bash", "-c", f"tput civis; read -s; exec {command}"]
+    options = {"allow_remote_control": "yes", "font_family": "DejaVu Sans Mono", "font_size": font,
+               "window_padding_width": 0, "placement_strategy": "center", "background": "#000000",
+               "initial_window_width": WIDTH, "initial_window_height": HEIGHT, "remember_window_size": "no",
+               "enable_audio_bell": "no", "cursor_blink_interval": 0, "update_check_interval": 0,
+               "shell_integration": "disabled", "repaint_delay": 10, "sync_to_monitor": "no"}  # fmt: skip
+    time.sleep(1)
+    kitty = subprocess.Popen(
+        ["kitty", "--config", "NONE", "--listen-on", f"unix:{address}", "--directory", clips,
+         *(f"--override={k}={v}" for k, v in options.items()), *shell], env=env, stderr=subprocess.DEVNULL)  # fmt: skip
+    video = folder / "video.mkv"
+    try:
+        while kitty.poll() is None and not pathlib.Path(address).exists():
+            time.sleep(0.1)
+        time.sleep(1.5)
+        lead = 1.0
+        camera = subprocess.Popen(
+            ["ffmpeg", "-v", "error", "-y", "-f", "x11grab", "-draw_mouse", "0", "-framerate", "30",
+             "-video_size", f"{WIDTH}x{HEIGHT}", "-i", display, "-t", str(lead + skip + seconds),
+             "-c:v", "libx264rgb", "-qp", "0", "-preset", "ultrafast", str(video)])  # fmt: skip
+        time.sleep(lead)
+        start = time.monotonic() + skip
+        if command:
+            send(address, "\r")
+        for at, text in keys:
+            for i, key in enumerate(text if len(text) > 3 else [text]):
+                time.sleep(max(0, start + at + i * 0.06 - time.monotonic()))
+                send(address, key)
+        camera.wait()
+    finally:
+        kitty.terminate()
+        kitty.wait()
+        x.terminate()
+        x.wait()
+    return video, lead + skip, seconds
+
+
+def make(name, programs, clips):
+    with tempfile.TemporaryDirectory(prefix="tplay-gif-") as folder:
+        video, start, seconds = record(name, programs, clips, f":{90 + list(SCENES).index(name)}", pathlib.Path(folder))
+        gif = HERE / f"{name}.gif"
+        colors = "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=none:diff_mode=rectangle"
+        ffmpeg("-ss", start, "-t", seconds, "-i", video, "-vf", f"fps={FPS},{colors}", gif)
+        subprocess.run(["gifsicle", "-O3", "--lossy=30", "-b", str(gif)], check=True, stderr=subprocess.DEVNULL)
+        return f"{gif}: {gif.stat().st_size / 1e6:.1f} MB"
+
+
+def main():
+    programs, film = (pathlib.Path(p).resolve() for p in sys.argv[1:3])
+    names = sys.argv[3:] or SCENES
+    with tempfile.TemporaryDirectory(prefix="tplay-clips-") as clips:
+        make_clips(film, pathlib.Path(clips))
+        with concurrent.futures.ThreadPoolExecutor(3) as at_once:
+            for made in at_once.map(lambda name: make(name, programs, clips), names):
+                print(made, flush=True)
+
+
+if __name__ == "__main__":
+    main()

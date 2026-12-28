@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://user-images.githubusercontent.com/30084738/231727365-defc7606-59aa-48f5-b8c4-b7ec4664eac1.jpeg" alt="Image description" width="120" height="120">
+  <img src="https://user-images.githubusercontent.com/30084738/231727365-defc7606-59aa-48f5-b8c4-b7ec4664eac1.jpeg" alt="tplay logo" width="120" height="120">
 </p>
 
 # Terminal Media Player
@@ -11,7 +11,7 @@
 [![Aur](https://img.shields.io/aur/version/tplay-git)](https://aur.archlinux.org/packages/tplay-git)
 [![CodeRabbit Pull Request Reviews](https://img.shields.io/coderabbit/prs/github/maxcurzi/tplay?utm_source=oss&utm_medium=github&utm_campaign=maxcurzi%2Ftplay&labelColor=171717&color=FF570A&link=https%3A%2F%2Fcoderabbit.ai&label=CodeRabbit+Reviews)](https://coderabbit.ai)
 
-View images, videos (files or YouTube links), webcam, etc directly in the terminal, as ASCII art or as colored blocks that come close to real video. All images you see [below](#features) are just made by characters on the terminal command line, drawn really fast.
+View images, videos (files or YouTube links), webcam, etc directly in the terminal, as ASCII art or as colored blocks that come close to real video. All images you see [below](#features) are just made by characters on the terminal command line, drawn really fast (but for the [real pixels](#real-pixels)).
 
 <details>
   <summary><b>Table of Contents</b></summary>
@@ -20,6 +20,12 @@ View images, videos (files or YouTube links), webcam, etc directly in the termin
 - [Terminal Media Player](#terminal-media-player)
 - [Who is it for?](#who-is-it-for)
 - [Features](#features)
+  - [Sharper and sharper picture modes](#sharper-and-sharper-picture-modes)
+  - [Real pixels](#real-pixels)
+  - [Subtitles](#subtitles)
+  - [Music bars](#music-bars)
+  - [Play what other programs supply](#play-what-other-programs-supply)
+  - [Video inside your own program](#video-inside-your-own-program)
   - [RGB Colors](#rgb-colors)
   - [Live update when updating character size](#live-update-when-updating-character-size)
   - [On-the-fly character map selection](#on-the-fly-character-map-selection)
@@ -45,6 +51,7 @@ View images, videos (files or YouTube links), webcam, etc directly in the termin
   - [Pipes](#pipes)
 - [Playback commands](#playback-commands)
   - [Picture modes](#picture-modes)
+- [Sound](#sound)
 - [Playback Speed Control](#playback-speed-control)
 - [Subtitle Support](#subtitle-support)
 - [Use as a library](#use-as-a-library)
@@ -63,7 +70,7 @@ View images, videos (files or YouTube links), webcam, etc directly in the termin
 - You want to show off your terminal skills to your friends and make them think you're a hacker.
 
 # Features
-This crate is still in early development, but it already has a lot of features. Here's a list of what it can or can't do:
+Here's a list of what it can or can't do:
 - [x] Converts and shows any media to ASCII art in the terminal
 - [x] Supports images/gifs/videos/webcam, music, **YouTube** links, and **streaming protocols** (RTSP, RTMP, SRT, UDP, TCP, RTP, MMS, HLS)
 - [x] Any resolution, aspect ratio, and framerate
@@ -81,6 +88,24 @@ This crate is still in early development, but it already has a lot of features. 
 - [x] Play inside your own program ([library](#use-as-a-library))
 - [ ] Replace a fully-fledged media player
 
+## Sharper and sharper picture modes
+From ASCII characters to blocks with six pixels each, with the number keys (here `0`, `6`, `3`, `4` and `5`; see [all of them](#picture-modes)).
+![picture_modes](docs/gifs/picture-modes.gif)
+## Real pixels
+In terminals that can show pictures (kitty, Ghostty and WezTerm), `v` switches from characters to the video as it is.
+![real_pixels](docs/gifs/real-pixels.gif)
+## Subtitles
+`Shift+C` shows them, and `c` goes to the next language.
+![subtitles](docs/gifs/subtitles.gif)
+## Music bars
+[Music](#music) without a cover gets bars that follow it.
+![music](docs/gifs/music.gif)
+## Play what other programs supply
+See [Pipes](#pipes).
+![pipes](docs/gifs/pipes.gif)
+## Video inside your own program
+tplay is a [Rust library](#use-as-a-library) too: here, the scrub bar and the popup are drawn by the program that uses it.
+![library](docs/gifs/library.gif)
 ## RGB Colors
 ![colors](https://user-images.githubusercontent.com/30084738/232452938-06de4ce6-343d-44de-85d9-5f0c99ab4f27.gif)
 ## Live update when updating character size
@@ -478,6 +503,8 @@ _Your Scientists Were So Preoccupied With Whether Or Not They Could, They Didnâ€
 Mostly did it for fun while learning Rust. I also wanted to see if it was possible to make a video player that could run in the terminal. I think it's pretty cool that you can play videos in the terminal now. I hope you enjoy it too!
 
 # Credits
+
+The film in the first six GIFs is [Big Buck Bunny](https://peach.blender.org), (c) copyright 2008, Blender Foundation, licensed under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). It is shown as `tplay` draws it, with subtitles made up for it. [How they are made](docs/gifs/README.md).
 
 Thanks to the following people for their contributions and support:
 
