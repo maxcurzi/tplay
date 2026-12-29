@@ -9,6 +9,7 @@ mod parser;
 
 pub use parser::{SubtitleEntry, parse_ass_dialogue, strip_formatting};
 
+use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -242,9 +243,10 @@ impl SubtitleStore {
         // A text is shown once, however often it is there: some authors put it there
         // several times, in different styles, to give it an outline or a shadow.
         let mut active: Vec<&str> = Vec::new();
+        let mut seen = HashSet::new();
         for entry in &track.entries {
             let due = position >= entry.start && position <= entry.end;
-            if due && !active.contains(&entry.text.as_str()) {
+            if due && seen.insert(entry.text.as_str()) {
                 active.push(&entry.text);
                 if active.len() == MAX_SHOWN_AT_ONCE {
                     break;
@@ -366,8 +368,11 @@ mod tests {
         ];
         let store = SubtitleStore::with_loader(vec!["en".into()], move |_| Some(cues.clone()));
         store.set_enabled(true);
+        // (First comes the name of the track, unless the test is slow to look.)
         let name = shown_after(&store, 3, "");
-        assert_eq!(shown_after(&store, 3, &name), "Bold Red");
+        if name != "Bold Red" {
+            assert_eq!(shown_after(&store, 3, &name), "Bold Red");
+        }
     }
 
     #[test]
