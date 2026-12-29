@@ -620,9 +620,16 @@ impl VideoDecoder {
         self.fps
     }
 
-    /// Returns the source video dimensions (width, height).
+    /// Returns the source video dimensions (width, height), as it is shown: a
+    /// video whose pixels aren't square (anamorphic, such as 1440x1080 shown at
+    /// 16:9) is as wide as it is shown, so the picture keeps its shape.
     pub fn dimensions(&self) -> (u32, u32) {
-        (self.decoder.width(), self.decoder.height())
+        let sar = self.decoder.aspect_ratio();
+        shown_size(
+            self.decoder.width(),
+            self.decoder.height(),
+            (sar.numerator(), sar.denominator()),
+        )
     }
 
     /// Returns whether the source is a network stream.
@@ -1072,8 +1079,32 @@ fn frame_to_image(frame: &FfmpegFrame) -> Option<DynamicImage> {
     ImageBuffer::<Rgb<u8>, _>::from_raw(width, height, pixels).map(DynamicImage::ImageRgb8)
 }
 
+/// A picture's size as shown, from its stored size and its pixels' shape (the
+/// sample aspect ratio): wider or narrower, the same height. An unknown (0) or
+/// square (1:1) shape leaves it as it is.
+fn shown_size(width: u32, height: u32, (num, den): (i32, i32)) -> (u32, u32) {
+    if num <= 0 || den <= 0 || num == den {
+        return (width, height);
+    }
+    let shown = (width as f64 * num as f64 / den as f64).round() as u32;
+    (shown.max(1), height)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
+
+    #[test]
+    fn test_anamorphic_video_is_as_wide_as_it_is_shown() {
+        // Broadcast HD: 1440x1080 stored, 4:3 pixels, shown at 16:9.
+        assert_eq!(shown_size(1440, 1080, (4, 3)), (1920, 1080));
+        // DVD widescreen: 720x480, 32:27 pixels.
+        assert_eq!(shown_size(720, 480, (32, 27)), (853, 480));
+        // Square pixels, or unknown: as stored.
+        assert_eq!(shown_size(1920, 1080, (1, 1)), (1920, 1080));
+        assert_eq!(shown_size(1920, 1080, (0, 1)), (1920, 1080));
+        assert_eq!(shown_size(1920, 1080, (0, 0)), (1920, 1080));
+    }
+
     use super::*;
     use std::process::Command;
     use tempfile::NamedTempFile;
