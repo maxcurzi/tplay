@@ -70,6 +70,18 @@
     "cases": ["http-slow-jumps/h264.mp4"]
   },
   {
+    "why": "the server is too slow for this file, and where the picture comes to a stop is chance",
+    "what": ["picture is elsewhere"],
+    "up to": 0.7,
+    "cases": ["http-slow-jumps/vp9.webm"]
+  },
+  {
+    "why": "the server is too slow for this file, and where the picture comes to a stop is chance",
+    "what": ["out of sync"],
+    "up to": 0.5,
+    "cases": ["http-slow-jumps/vp9.webm"]
+  },
+  {
     "why": "ends when the picture does; it went on without end before",
     "recorded": ["time/sound-ends-early.mp4", "time/sound-ends-early.mkv"]
   },

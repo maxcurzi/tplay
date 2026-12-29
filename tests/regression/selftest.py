@@ -23,6 +23,7 @@ import run
 BASE = compare.load(run.BASELINE)
 CASES = {case.name: case for case in cases.all_cases()}
 SILENT = [None, None, -120.0, -120.0, None]
+GRID = [i / 4 for i in range(2, 80)]
 JUMPS = {cases.RIGHT, cases.LEFT, b"j", b"l", b"%", b"(", b"!"}
 
 
@@ -124,6 +125,26 @@ def _():
         ],
         change,
     )
+
+
+@breaks("With a slow server, sound and picture drift 0.8 s further apart")
+def _():
+    def change(seen):
+        # (Half of it each, so that neither is far from where it should be.)
+        by = 0.4 if compare.lateness(compare.Timeline(seen), GRID) > 0 else -0.4
+        seen["pictures"] = [[at, told and told + by] for at, told in seen["pictures"]]
+        seen["sound"] = [[at, where and where - by, *rest] for at, where, *rest in seen["sound"]]
+
+    return each(slow_videos(), change)
+
+
+@breaks("With a slow server, the picture stops a second earlier")
+def _():
+    return each(slow_videos(), lambda seen: seen.update(pictures=[[at, told and told - 1] for at, told in seen["pictures"]]))
+
+
+def slow_videos():
+    return [name for name in CASES if name.startswith("http-slow-jumps/") and plays(name) and CASES[name].clip.kind == "video"]
 
 
 @breaks("Left and right are swapped")
