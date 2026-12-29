@@ -9,6 +9,7 @@ mod parser;
 
 pub use parser::{SubtitleEntry, parse_ass_dialogue, strip_formatting};
 
+use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -239,13 +240,19 @@ impl SubtitleStore {
             return Some(notice.text.clone());
         }
         let track = state.tracks.get(state.current_track)?;
-        let active: Vec<&str> = track
-            .entries
-            .iter()
-            .filter(|e| position >= e.start && position <= e.end)
-            .map(|e| e.text.as_str())
-            .take(MAX_SHOWN_AT_ONCE)
-            .collect();
+        // A text is shown once, however often it is there: some authors put it there
+        // several times, in different styles, to give it an outline or a shadow.
+        let mut active: Vec<&str> = Vec::new();
+        let mut seen = HashSet::new();
+        for entry in &track.entries {
+            let due = position >= entry.start && position <= entry.end;
+            if due && seen.insert(entry.text.as_str()) {
+                active.push(&entry.text);
+                if active.len() == MAX_SHOWN_AT_ONCE {
+                    break;
+                }
+            }
+        }
         if active.is_empty() {
             None
         } else {
@@ -343,6 +350,29 @@ mod tests {
         let shown = |second| store.get_subtitle_at(Duration::from_secs(second));
         assert_eq!(shown(last + 2).as_deref(), Some("Live"));
         assert_eq!(shown(1).as_deref(), Some("Live"));
+    }
+
+    #[test]
+    fn test_a_text_is_shown_once() {
+        let entry = |start, text: &str| SubtitleEntry {
+            start: Duration::from_secs(start),
+            end: Duration::from_secs(5),
+            text: text.to_string(),
+        };
+        // As a downloaded track comes, with every copy.
+        let cues = vec![
+            entry(1, "Bold"),
+            entry(1, "Bold"),
+            entry(2, "Red"),
+            entry(2, "Bold"),
+        ];
+        let store = SubtitleStore::with_loader(vec!["en".into()], move |_| Some(cues.clone()));
+        store.set_enabled(true);
+        // (First comes the name of the track, unless the test is slow to look.)
+        let name = shown_after(&store, 3, "");
+        if name != "Bold Red" {
+            assert_eq!(shown_after(&store, 3, &name), "Bold Red");
+        }
     }
 
     #[test]
