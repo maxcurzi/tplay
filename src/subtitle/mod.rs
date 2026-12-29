@@ -3,12 +3,15 @@
 //! Subtitle packets are decoded directly by `VideoDecoder` via FFmpeg's
 //! `libavcodec` and pushed into [`SubtitleStore`], so subtitles work across
 //! local files, pipes, and network streams without `ffprobe`/`ffmpeg` CLI tools.
+//! Tracks that aren't part of the media (YouTube's captions) are loaded as a whole
+//! instead, when they are first shown.
 mod parser;
 
 pub use parser::{SubtitleEntry, parse_ass_dialogue, strip_formatting};
 
-use std::sync::RwLock;
-use std::time::Duration;
+use std::sync::{Arc, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Maximum cached cues per track so infinite live streams stay bounded.
 const MAX_ENTRIES_PER_TRACK: usize = 5_000;
@@ -17,57 +20,151 @@ const MAX_ENTRIES_PER_TRACK: usize = 5_000;
 const MAX_CUE_CHARS: usize = 2_000;
 const MAX_SHOWN_AT_ONCE: usize = 50;
 
+/// How long the name of a track is shown after switching to it.
+const NOTICE_TIME: Duration = Duration::from_millis(1500);
+
 struct Track {
-    #[allow(dead_code)]
+    /// Its language, or a name that says more.
     language: Option<String>,
     entries: Vec<SubtitleEntry>,
+    loaded: Loaded,
+}
+
+/// Whether a track has its cues. (One that the decoder feeds counts as loaded.)
+#[derive(Clone, Copy, PartialEq)]
+enum Loaded {
+    No,
+    Now,
+    Yes,
+}
+
+/// Gets all cues of the track with this number; `None` if it can't.
+type Loader = dyn Fn(usize) -> Option<Vec<SubtitleEntry>> + Send + Sync;
+
+/// Shown in place of the subtitles, until then (`None`: until it is replaced).
+struct Notice {
+    text: String,
+    until: Option<Instant>,
 }
 
 struct SubtitleState {
     tracks: Vec<Track>,
     current_track: usize,
     enabled: bool,
+    notice: Option<Notice>,
 }
 
 /// Thread-safe store of decoded subtitle cues fed by the video decoder and
 /// queried by the terminal renderer.
 pub struct SubtitleStore {
-    state: RwLock<SubtitleState>,
+    state: Arc<RwLock<SubtitleState>>,
+    loader: Option<Arc<Loader>>,
 }
 
 impl SubtitleStore {
     /// Creates a store with one empty track per language slot.
     pub fn new(languages: Vec<Option<String>>) -> Self {
+        Self::with_tracks(languages, Loaded::Yes, None)
+    }
+
+    /// Creates a store whose tracks `load` gets, each when it is first shown. That
+    /// happens in the background. The viewer is told the name of the track, as there
+    /// can be dozens, and it can take a while until somebody speaks.
+    pub fn with_loader(
+        names: Vec<String>,
+        load: impl Fn(usize) -> Option<Vec<SubtitleEntry>> + Send + Sync + 'static,
+    ) -> Self {
+        let names = names.into_iter().map(Some).collect();
+        Self::with_tracks(names, Loaded::No, Some(Arc::new(load)))
+    }
+
+    fn with_tracks(
+        languages: Vec<Option<String>>,
+        loaded: Loaded,
+        loader: Option<Arc<Loader>>,
+    ) -> Self {
         let tracks = languages
             .into_iter()
             .map(|language| Track {
                 language,
                 entries: Vec::new(),
+                loaded,
             })
             .collect();
         Self {
-            state: RwLock::new(SubtitleState {
+            state: Arc::new(RwLock::new(SubtitleState {
                 tracks,
                 current_track: 0,
                 enabled: false,
-            }),
+                notice: None,
+            })),
+            loader,
         }
+    }
+
+    /// Whether the tracks come from a loader, so that they can change at any time.
+    pub fn downloads(&self) -> bool {
+        self.loader.is_some()
+    }
+
+    /// Announces the current track, and starts to load it if that hasn't been done.
+    fn show_current(&self, state: &mut SubtitleState) {
+        let Some(loader) = &self.loader else {
+            return;
+        };
+        let number = state.current_track;
+        let Some(track) = state.tracks.get_mut(number) else {
+            state.notice = Some(Notice::brief("No subtitles found".to_string()));
+            return;
+        };
+        let name = track.announced();
+        if track.loaded == Loaded::Yes {
+            state.notice = Some(Notice::brief(name));
+            return;
+        }
+        state.notice = Some(Notice {
+            text: name,
+            until: None,
+        });
+        if track.loaded == Loaded::Now {
+            return;
+        }
+        track.loaded = Loaded::Now;
+        let (state, loader) = (Arc::clone(&self.state), Arc::clone(loader));
+        thread::spawn(move || {
+            let entries = loader(number);
+            let Ok(mut state) = state.write() else {
+                return;
+            };
+            let state = &mut *state;
+            let Some(track) = state.tracks.get_mut(number) else {
+                return;
+            };
+            let mut text = track.announced();
+            match entries {
+                Some(entries) => {
+                    track.entries = entries.into_iter().filter_map(cleaned).collect();
+                    track.loaded = Loaded::Yes;
+                }
+                // Showing it again tries again.
+                None => {
+                    track.loaded = Loaded::No;
+                    text.push_str(" could not be loaded");
+                }
+            }
+            if state.current_track == number {
+                state.notice = Some(Notice::brief(text));
+            }
+        });
     }
 
     /// Appends a decoded cue to `track_idx`, ignoring empty/invalid cues and
     /// exact duplicates across the entire track (e.g., after seeking backward
     /// or looping). Entries stay sorted by `(start, end, text)`.
-    ///
-    /// The text goes to the terminal, so a file or a stream mustn't be able to put
-    /// commands for it there.
-    pub fn push_entry(&self, track_idx: usize, mut entry: SubtitleEntry) {
-        entry.text.retain(|c| !c.is_control());
-        if let Some((end, _)) = entry.text.char_indices().nth(MAX_CUE_CHARS) {
-            entry.text.truncate(end);
-        }
-        if entry.text.is_empty() || entry.end <= entry.start {
+    pub fn push_entry(&self, track_idx: usize, entry: SubtitleEntry) {
+        let Some(entry) = cleaned(entry) else {
             return;
-        }
+        };
         let Ok(mut state) = self.state.write() else {
             return;
         };
@@ -114,6 +211,9 @@ impl SubtitleStore {
     pub fn set_enabled(&self, enabled: bool) {
         if let Ok(mut state) = self.state.write() {
             state.enabled = enabled;
+            if enabled {
+                self.show_current(&mut state);
+            }
         }
     }
 
@@ -122,13 +222,21 @@ impl SubtitleStore {
             if !state.tracks.is_empty() {
                 state.current_track = (state.current_track + 1) % state.tracks.len();
             }
+            if state.enabled {
+                self.show_current(&mut state);
+            }
         }
     }
 
     pub fn get_subtitle_at(&self, position: Duration) -> Option<String> {
         let state = self.state.read().ok()?;
-        if !state.enabled || state.tracks.is_empty() {
+        if !state.enabled {
             return None;
+        }
+        if let Some(notice) = &state.notice
+            && notice.until.is_none_or(|until| Instant::now() < until)
+        {
+            return Some(notice.text.clone());
         }
         let track = state.tracks.get(state.current_track)?;
         let active: Vec<&str> = track
@@ -149,6 +257,33 @@ impl SubtitleStore {
     pub fn track_count(&self) -> usize {
         self.state.read().map_or(0, |s| s.tracks.len())
     }
+}
+
+impl Track {
+    fn announced(&self) -> String {
+        let name = self.language.as_deref().unwrap_or("unnamed");
+        let name: String = name.chars().filter(|c| !c.is_control()).take(80).collect();
+        format!("Subtitles: {name}")
+    }
+}
+
+impl Notice {
+    fn brief(text: String) -> Self {
+        Self {
+            text,
+            until: Some(Instant::now() + NOTICE_TIME),
+        }
+    }
+}
+
+/// The cue as it can be stored, if there is anything in it. The text goes to the
+/// terminal, so a file or a stream mustn't be able to put commands for it there.
+fn cleaned(mut entry: SubtitleEntry) -> Option<SubtitleEntry> {
+    entry.text.retain(|c| !c.is_control());
+    if let Some((end, _)) = entry.text.char_indices().nth(MAX_CUE_CHARS) {
+        entry.text.truncate(end);
+    }
+    (!entry.text.is_empty() && entry.end > entry.start).then_some(entry)
 }
 
 #[cfg(test)]
@@ -256,5 +391,66 @@ mod tests {
             store.get_subtitle_at(Duration::from_secs(2)).as_deref(),
             Some("Again")
         );
+    }
+
+    /// What `store` shows at `second`, once that is something else than `not`.
+    fn shown_after(store: &SubtitleStore, second: u64, not: &str) -> String {
+        let started = Instant::now();
+        loop {
+            let shown = store.get_subtitle_at(Duration::from_secs(second));
+            let shown = shown.unwrap_or_default();
+            if shown != not {
+                return shown;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "still {not:?}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn test_tracks_are_loaded_when_first_shown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asked: Arc<[AtomicUsize; 3]> = Arc::default();
+        let counts = Arc::clone(&asked);
+        let names = ["English", "Ital\u{1b}iano", "Broken"].map(String::from);
+        let store = SubtitleStore::with_loader(names.to_vec(), move |track| {
+            asked[track].fetch_add(1, Ordering::SeqCst);
+            let entry = SubtitleEntry {
+                start: Duration::ZERO,
+                end: Duration::from_secs(5),
+                text: format!("Cue\u{1b} of {track}"),
+            };
+            (track < 2).then(|| vec![entry])
+        });
+        let asked = || counts.each_ref().map(|count| count.load(Ordering::SeqCst));
+        assert_eq!(asked(), [0, 0, 0]);
+        store.set_enabled(true);
+        assert_eq!(shown_after(&store, 1, ""), "Subtitles: English");
+        assert_eq!(shown_after(&store, 1, "Subtitles: English"), "Cue of 0");
+        store.cycle_track();
+        assert_eq!(shown_after(&store, 1, ""), "Subtitles: Italiano");
+        assert_eq!(shown_after(&store, 1, "Subtitles: Italiano"), "Cue of 1");
+        store.cycle_track();
+        let failed = shown_after(&store, 1, "Subtitles: Broken");
+        assert_eq!(failed, "Subtitles: Broken could not be loaded");
+        assert_eq!(shown_after(&store, 1, &failed), "");
+        assert_eq!(asked(), [1, 1, 1]);
+
+        // Once around: what is there isn't loaded again, what failed is.
+        store.cycle_track();
+        assert_eq!(shown_after(&store, 1, "Subtitles: English"), "Cue of 0");
+        store.cycle_track();
+        store.cycle_track();
+        shown_after(&store, 1, "Subtitles: Broken");
+        assert_eq!(asked(), [1, 1, 2]);
+    }
+
+    #[test]
+    fn test_says_that_there_are_none() {
+        let store = SubtitleStore::with_loader(Vec::new(), |_| None);
+        store.set_enabled(true);
+        store.cycle_track();
+        assert_eq!(shown_after(&store, 1, ""), "No subtitles found");
+        assert_eq!(shown_after(&store, 1, "No subtitles found"), "");
     }
 }
