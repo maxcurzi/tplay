@@ -5,6 +5,7 @@
 //! The function returns a temporary file path to the downloaded video.
 //! The temporary file is deleted when the file is closed.
 //! The temporary file is created in a temporary directory (OS dependent).
+use super::captions::{self, Caption};
 use crate::common::{errors::MyError, sync::Cancel};
 use std::fs::File;
 use std::io::{ErrorKind, Read, Seek};
@@ -36,7 +37,7 @@ const STREAM_FORMAT: &str =
 /// Extracts direct streaming URLs from a YouTube video using `yt-dlp -g`.
 ///
 /// Returns URLs that can be passed straight to FFmpeg without downloading
-/// the entire video first.
+/// the entire video first, and the captions that the video has.
 ///
 /// # Arguments
 ///
@@ -45,15 +46,27 @@ const STREAM_FORMAT: &str =
 ///
 /// # Returns
 ///
-/// * `Ok(StreamUrls)` - The direct streaming URLs.
+/// * `Ok((StreamUrls, Vec<Caption>))` - The direct streaming URLs, and the captions.
 /// * `Err(MyError)` - An error if URL extraction fails.
 pub fn get_streaming_url(
     url: &str,
     browser: Option<&str>,
     cancel: &Cancel,
-) -> Result<StreamUrls, MyError> {
+) -> Result<(StreamUrls, Vec<Caption>), MyError> {
     let mut stdout = tempfile::tempfile()?;
-    let arguments = ["-g", "-f", STREAM_FORMAT, url];
+    let [manual, automatic, spoken] = captions::YT_DLP_PRINTS;
+    let arguments = [
+        "-g",
+        "-f",
+        STREAM_FORMAT,
+        "--print",
+        manual,
+        "--print",
+        automatic,
+        "--print",
+        spoken,
+        url,
+    ];
     let (status, stderr) = yt_dlp(&arguments, browser, &stdout, cancel)?;
     if !status.success() {
         return Err(MyError::Application(format!(
@@ -63,15 +76,22 @@ pub fn get_streaming_url(
     }
 
     let stdout = read_back(&mut stdout)?;
+    let captions = captions::listed(&stdout, &captions::viewers_language());
     // With a `video+audio` selection yt-dlp prints the video URL first, then
     // the audio URL. A muxed selection prints a single line.
-    let mut urls = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
+    let mut urls = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !captions::is_listing(l));
 
     match urls.next() {
-        Some(video) => Ok(StreamUrls {
-            video: video.to_string(),
-            audio: urls.next().map(str::to_string),
-        }),
+        Some(video) => Ok((
+            StreamUrls {
+                video: video.to_string(),
+                audio: urls.next().map(str::to_string),
+            },
+            captions,
+        )),
         None => Err(MyError::Application(
             "yt-dlp returned empty URL".to_string(),
         )),

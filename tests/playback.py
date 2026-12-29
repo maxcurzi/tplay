@@ -15,6 +15,7 @@ import concurrent.futures
 import contextlib
 import http.server
 import itertools
+import json
 import os
 import pathlib
 import queue
@@ -375,6 +376,48 @@ def subtitles():
 
 
 @check
+def youtube_captions():
+    def track(name, language, more=""):
+        url = f"http://127.0.0.1:{server.server_port}/{language}?lang={language}{more}"
+        return [{"ext": "vtt", "url": "http://127.0.0.1:1/"}, {"ext": "json3", "url": url, "name": name}]
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), YouTube) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        manual = {"de": track("German", "de"), "it": track("Italian", "it")}
+        automatic = {
+            "en-orig": track("English (Original)", "en", "&kind=asr"),
+            "en": track("English", "en", "&kind=asr"),
+            "fr": track("French", "fr", "&kind=asr&tlang=fr"),
+        }
+        listing = (
+            f"tplay-manual-captions {json.dumps(manual)}\ntplay-automatic-captions {json.dumps(automatic)}\n"
+            f"http://127.0.0.1:{server.server_port}/video"
+        )
+        env = {**yt_dlp_that(f"cat <<'END'\n{listing}\nEND\n"), "LC_ALL": "it_IT.UTF-8"}
+        link = ["-s", "-b", "none", "https://www.youtube.com/watch?v=x"]
+        keys = [(3, b"C"), (6, b"c"), (9, b"c"), (12, b" "), (12.5, b"c"), (15, b"c"), (18, b"C")]
+        run = Run(link, keys, 19, from_start=True, env=env)
+        nothing = {**yt_dlp_that(f"echo http://127.0.0.1:{server.server_port}/video\n")}
+        none = Run(link, [(3, b"C")], 6, from_start=True, env=nothing)
+        server.shutdown()
+    line = lambda run, at: run.screen(at).row(HEIGHT - 1)
+    for at, expected in (
+        (3.8, "Subtitles: Italian"),
+        (5.8, "Captions in it"),
+        (6.8, "Subtitles: English (auto-generated)"),
+        (8.8, "Captions in en"),
+        (9.8, "Subtitles: German could not be loaded"),
+        # Paused: nothing but the captions changes on the screen.
+        (13.3, "Subtitles: Italian"),
+        (14.8, "Captions in it"),
+        (17.8, "Captions in en"),
+    ):
+        assert line(run, at) == expected, f"after {at} s, the subtitle line says {line(run, at)!r}, not {expected!r}"
+    assert "Captions" not in line(run, 18.9), "the captions stay when they are turned off"
+    assert (line(none, 4), line(none, 5.9)) == ("No subtitles found", ""), f"without any: {line(none, 4)!r}"
+
+
+@check
 def redraws_while_paused():
     for key, what in ((b"g", "g"), (b"5", "5"), (RIGHT, "a seek")):
         for mode in b"1", b"4":
@@ -567,6 +610,33 @@ class SlowServer(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class YouTube(http.server.BaseHTTPRequestHandler):
+    """Serves the clip, and captions in all languages but German."""
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        first, last = 0, None
+        if path == "/video":
+            body = CLIP_WITHOUT_SUBTITLES.read_bytes()
+            if asked := re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range", "")):
+                first, last = int(asked[1]), int(asked[2] or len(body) - 1)
+        else:
+            text = [{"utf8": "Captions"}, {"utf8": f" in\n{path[1:]}"}]
+            event = {"tStartMs": 0, "dDurationMs": 60_000, "segs": text}
+            body = json.dumps({"events": [{"tStartMs": 0, "id": 1}, event]}).encode()
+        self.send_response(404 if path == "/de" else 200 if last is None else 206)
+        if last is not None:
+            self.send_header("Content-Range", f"bytes {first}-{last}/{len(body)}")
+            body = body[first : last + 1]
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        with contextlib.suppress(ConnectionError):
+            self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
 @check
 def spinner_while_loading():
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowServer) as server:
@@ -669,6 +739,7 @@ def make_clips():
     tracks = ["-i", FOLDER / "0.srt", "-i", FOLDER / "1.srt"]
     maps = ["-map", "0", "-map", "1", "-map", "2", "-map", "3"]
     ffmpeg(*picture, *sound, *tracks, *maps, "-t", 30, *h264, "-c:a", "aac", "-c:s", "srt", CLIP)
+    ffmpeg("-i", CLIP, "-map", "0:v", "-map", "0:a", "-c", "copy", CLIP_WITHOUT_SUBTITLES)
     ffmpeg(*picture, "-t", 3, *h264, SHORT)
     ffmpeg(*picture, "-frames:v", 1, PICTURE)
     ffmpeg(*picture, "-t", 1, "-vf", "fps=10,scale=160:-1", GIF)
@@ -721,6 +792,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         FOLDER = pathlib.Path(folder)
         CLIP, SHORT = FOLDER / "clip.mkv", FOLDER / "short.mp4"
+        CLIP_WITHOUT_SUBTITLES = FOLDER / "clip.mp4"
         PICTURE, GIF, NOT_A_VIDEO = FOLDER / "picture.png", FOLDER / "moving.gif", FOLDER / "text.mp4"
         MUSIC, COVER, FADE = FOLDER / "music.flac", FOLDER / "cover.flac", FOLDER / "fade.mkv"
         make_clips()

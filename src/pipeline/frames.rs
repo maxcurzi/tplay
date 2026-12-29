@@ -6,7 +6,7 @@
 use crate::{
     audio::{ffmpeg_player::AudioSource, tap::AudioTap},
     common::{errors::*, sync::Cancel},
-    downloader::youtube,
+    downloader::{captions, youtube},
     pipeline::{
         music::{self, Music},
         piped::Piped,
@@ -338,12 +338,20 @@ pub fn open_media(
             // handle YouTube domains specially
             if domain.ends_with("youtube.com") || domain.ends_with("youtu.be") {
                 // Try streaming first (avoids downloading the entire video)
-                let get_urls =
-                    || youtube::get_streaming_url(path.as_str(), browser.as_deref(), cancel).ok();
+                let mut listed = Vec::new();
+                let get_urls = || {
+                    let (urls, captions) =
+                        youtube::get_streaming_url(path.as_str(), browser.as_deref(), cancel)
+                            .ok()?;
+                    listed = captions;
+                    Some(urls)
+                };
                 if let Some((decoder, audio)) =
                     open_youtube_stream(get_urls, YOUTUBE_GIVE_UP_AFTER, cancel)
                 {
-                    let subtitles = decoder.subtitles();
+                    let subtitles = decoder
+                        .subtitles()
+                        .or_else(|| Some(captions::store(listed)));
                     let frame_iter = FrameIterator::Video(decoder);
                     let fps = frame_iter.source_fps();
                     return Ok(MediaData {
@@ -358,6 +366,7 @@ pub fn open_media(
                 let video = youtube::download_video(path.as_str(), browser.as_deref(), cancel)?;
                 let mut media = open_playable(path_str(&video)?, cancel)?;
                 media.downloaded_file = Some(video);
+                media.subtitles = media.subtitles.or_else(|| Some(captions::store(listed)));
                 return Ok(media);
             } else {
                 let url_str = url.as_str().to_string();
