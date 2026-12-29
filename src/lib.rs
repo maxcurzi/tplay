@@ -756,7 +756,7 @@ impl Player {
     pub fn set_gray(&self, gray: bool) {
         self.command(terminal::Command::SetGrayscale(gray));
     }
-    /// Shows or hides subtitles.
+    /// Shows or hides subtitles (for a YouTube link, its captions).
     pub fn toggle_subtitles(&self) {
         self.command(terminal::Command::ToggleSubtitles);
     }

@@ -138,6 +138,8 @@ pub struct Terminal {
     out_buf: Vec<u8>,
     /// Rows the subtitle box covered when it was last drawn.
     subtitle_rows: usize,
+    /// What it said.
+    subtitle_shown: String,
     /// Changes of color up to this much per channel (0-255) are left out.
     color_tolerance: i16,
 }
@@ -194,6 +196,7 @@ impl Terminal {
             cells: Vec::new(),
             out_buf: Vec::new(),
             subtitle_rows: 0,
+            subtitle_shown: String::new(),
             color_tolerance: COLOR_TOLERANCE,
         }
     }
@@ -296,7 +299,7 @@ impl Terminal {
                     self.show(s)?;
                 }
                 Ok(None) | Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                    if self.redraw_pending {
+                    if self.redraw_pending || self.subtitle_came() {
                         self.show_last_again()?;
                     }
                 }
@@ -845,7 +848,8 @@ impl Terminal {
         let target_width =
             (full_width as f64 * SUBTITLE_BASE_WIDTH_PERCENT * SUBTITLE_SIZE) as usize;
         let max_width = target_width.max(40).min(full_width.saturating_sub(4));
-        let lines = self.wrap_text(&self.get_current_subtitle(), max_width);
+        self.subtitle_shown = self.get_current_subtitle();
+        let lines = self.wrap_text(&self.subtitle_shown, max_width);
 
         // Dynamic height: Allow up to 1/4 of screen, minimum 3 lines
         // This ensures the box grows to fit text but doesn't take over whole
@@ -884,6 +888,15 @@ impl Terminal {
         self.subtitle_rows = rows;
     }
 
+    /// Whether another subtitle is due although no new frame is: one that has just been
+    /// downloaded, while paused.
+    fn subtitle_came(&self) -> bool {
+        let downloads = |store: &Arc<SubtitleStore>| store.downloads();
+        self.subtitles_enabled
+            && self.subtitles.as_ref().is_some_and(downloads)
+            && self.get_current_subtitle() != self.subtitle_shown
+    }
+
     fn get_current_subtitle(&self) -> String {
         let Some(store) = &self.subtitles else {
             return String::new();
@@ -899,7 +912,7 @@ impl Terminal {
         let mut lines = Vec::new();
         let mut current_line = String::new();
 
-        for word in text.split_whitespace() {
+        for word in text.split_whitespace().flat_map(|w| pieces(w, max_width)) {
             if current_line.is_empty() {
                 current_line = word.to_string();
             } else if current_line.width() + 1 + word.width() <= max_width {
@@ -933,6 +946,23 @@ impl Terminal {
             .send(control)
             .map_err(|e| MyError::Terminal(format!("{error}: {e:?}", error = ERROR_CHANNEL, e = e)))
     }
+}
+
+/// `word` in pieces that fit into `max_width`. (Chinese and Japanese are written
+/// without spaces, so a "word" can be a whole sentence.)
+fn pieces(word: &str, max_width: usize) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let (mut start, mut width) = (0, 0);
+    for (at, character) in word.char_indices() {
+        let wide = character.width().unwrap_or(0);
+        if width + wide > max_width && at > start {
+            pieces.push(&word[start..at]);
+            (start, width) = (at, 0);
+        }
+        width += wide;
+    }
+    pieces.push(&word[start..]);
+    pieces
 }
 
 /// Start and end of a synchronized update (DEC mode 2026): the terminal shows
@@ -1022,6 +1052,13 @@ mod tests {
             None,
             Arc::new(PlaybackStatus::default()),
         )
+    }
+
+    #[test]
+    fn test_text_without_spaces_is_wrapped() {
+        assert_eq!(pieces("word", 10), ["word"]);
+        assert_eq!(pieces("字幕がある", 4), ["字幕", "があ", "る"]);
+        assert_eq!(pieces("字幕", 1), ["字", "幕"]);
     }
 
     #[test]
