@@ -14,6 +14,7 @@ import codecs
 import concurrent.futures
 import contextlib
 import http.server
+import itertools
 import os
 import pathlib
 import queue
@@ -199,9 +200,10 @@ class Screen:
 
 class Run:
     """tplay, run to its end or for `seconds`. `keys` are (time, bytes to type or
-    (width, height) to resize to); times count from the first picture, or from the
-    start with `from_start`. `piped` is a file to pipe into it. `answer` is what the
-    terminal says when it is asked what it can show."""
+    (width, height) to resize to); times count from the first picture, or with
+    `from_start` from the first output (a busy computer can take a while to start
+    it). `piped` is a file to pipe into it. `answer` is what the terminal says when
+    it is asked what it can show."""
 
     def __init__(self, arguments, keys=(), seconds=8, from_start=False, env=None, piped=None, answer=None):
         command = [str(TPLAY), *(str(a) for a in arguments)]
@@ -218,7 +220,7 @@ class Run:
 
         threading.Thread(target=read, daemon=True).start()
         started = time.monotonic()
-        zero = started if from_start else None
+        zero = None
         received = 0
         self.chunks, self.exit, self.ended = [], None, None
         keys = sorted(keys, key=lambda key: key[0])
@@ -241,7 +243,7 @@ class Run:
                 # (Windows' console may answer the last request itself, and not pass it on.)
                 if answer and (b"a=q,f=24,s=1,v=1,i=2" if WINDOWS else b"\x1b[c") in data:
                     terminal.write(answer)
-                if zero is None and received > 1500:  # more than preparing the screen takes
+                if zero is None and (from_start or received > 1500):  # more than preparing the screen takes
                     zero = at
             except queue.Empty:
                 self.exit = terminal.exit_code()
@@ -570,13 +572,14 @@ def spinner_while_loading():
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowServer) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         link = f"http://127.0.0.1:{server.server_port}/short.mp4"
-        run = Run(["-s", link], [(1.2, (60, 20))], 12, from_start=True)
+        run = Run(["-s", link], [(1.5, (60, 20))], 12, from_start=True)
         paused = Run(["-s", link], [(1, b" ")], 12, from_start=True)
         gaps = Run(["-s", "-w", "2", "-c", " .:#", link], seconds=6, from_start=True)
         server.shutdown()
-    seen = {run.screen(at / 10).row(HEIGHT // 2) for at in range(8, 12)}
+    rows = [run.screen(at / 10).row(HEIGHT // 2) for at in range(5, 15)]
+    seen = set(itertools.dropwhile(lambda row: not row, rows))  # blank until it appears
     assert len(seen) > 1 and all(re.fullmatch(r"[|/\\-] Loading", row) for row in seen), f"shows {seen}"
-    seen = {y: row for y, row in enumerate(map(run.screen(1.8, 60, 20).row, range(20))) if row}
+    seen = {y: row for y, row in enumerate(map(run.screen(1.9, 60, 20).row, range(20))) if row}
     assert list(seen) == [10] and "Loading" in seen[10], f"after resizing, shows {seen}"
     for what, screen in ("the video", run.screen(width=60, height=20)), ("the first picture, paused", paused.screen()):
         full(screen, what)
