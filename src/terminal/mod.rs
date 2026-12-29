@@ -955,7 +955,9 @@ fn pieces(word: &str, max_width: usize) -> Vec<&str> {
     let (mut start, mut width) = (0, 0);
     for (at, character) in word.char_indices() {
         let wide = character.width().unwrap_or(0);
-        if width + wide > max_width && at > start {
+        // (An emoji can be several, joined.)
+        let joined = word[..at].ends_with('\u{200d}');
+        if width + wide > max_width && at > start && !joined {
             pieces.push(&word[start..at]);
             (start, width) = (at, 0);
         }
@@ -1059,6 +1061,11 @@ mod tests {
         assert_eq!(pieces("word", 10), ["word"]);
         assert_eq!(pieces("字幕がある", 4), ["字幕", "があ", "る"]);
         assert_eq!(pieces("字幕", 1), ["字", "幕"]);
+        let coder = "\u{1f469}\u{200d}\u{1f4bb}";
+        assert_eq!(
+            pieces(&format!("xx{coder}x"), 4),
+            [&format!("xx{coder}"), "x"]
+        );
     }
 
     #[test]

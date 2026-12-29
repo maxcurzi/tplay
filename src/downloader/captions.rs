@@ -5,11 +5,12 @@ use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// What yt-dlp has to `--print` for [`listed`]: the captions that people wrote, and
-/// those that YouTube made by listening.
-pub const YT_DLP_PRINTS: [&str; 2] = [
+/// What yt-dlp has to `--print` for [`listed`]: the captions that people wrote,
+/// those that YouTube made by listening, and the language that is spoken.
+pub const YT_DLP_PRINTS: [&str; 3] = [
     "tplay-manual-captions %(subtitles)j",
     "tplay-automatic-captions %(automatic_captions)j",
+    "tplay-spoken-language %(language)s",
 ];
 
 /// YouTube's own format. In the others, each automatic caption repeats the one
@@ -33,20 +34,24 @@ pub struct Caption {
 
 /// Whether this line of yt-dlp's output comes from [`YT_DLP_PRINTS`].
 pub fn is_listing(line: &str) -> bool {
-    YT_DLP_PRINTS.iter().any(|print| {
-        let label = print.split(' ').next().unwrap_or_default();
-        line.starts_with(label)
-    })
+    let mut prints = YT_DLP_PRINTS.iter();
+    prints.any(|print| printed(line, print).is_some())
+}
+
+/// What yt-dlp put on this line for `print`, if the line comes from that one.
+fn printed<'a>(line: &'a str, print: &str) -> Option<&'a str> {
+    let label = print.split('%').next()?;
+    line.strip_prefix(label).map(str::trim)
 }
 
 /// The captions in yt-dlp's output, the one that suits the viewer best first: in
 /// their `language` if there is one, or else in the one that is spoken; rather
 /// written by people than automatic.
 pub fn listed(output: &str, language: &str) -> Vec<Caption> {
+    let [manual, automatic, spoken] =
+        YT_DLP_PRINTS.map(|print| output.lines().find_map(|line| printed(line, print)));
     let mut captions: Vec<Caption> = Vec::new();
-    for (print, automatic) in YT_DLP_PRINTS.iter().zip([false, true]) {
-        let label = print.split(' ').next().unwrap_or_default();
-        let json = output.lines().find_map(|line| line.strip_prefix(label));
+    for (json, automatic) in [(manual, false), (automatic, true)] {
         // (`NA` if yt-dlp knows of none.)
         let Some(tracks) = json.and_then(|json| serde_json::from_str::<Map<_, _>>(json).ok())
         else {
@@ -61,13 +66,16 @@ pub fn listed(output: &str, language: &str) -> Vec<Caption> {
             }
         }
     }
-    let spoken = captions.iter().find(|c| c.automatic);
-    let spoken = spoken.map(|c| primary(&c.language).to_string());
+    // Not every video says what is spoken, but automatic captions are always in that.
+    let heard = captions.iter().find(|c| c.automatic);
+    let heard = heard.map(|c| c.language.clone());
+    let spoken = spoken.filter(|language| !["", "NA"].contains(language));
+    let spoken = spoken.map(str::to_string).or(heard);
     captions.sort_by_cached_key(|caption| {
         let its = primary(&caption.language);
         let rank = if its == primary(language) {
             0
-        } else if spoken.as_deref() == Some(its) {
+        } else if spoken.as_deref().map(primary) == Some(its) {
             1
         } else {
             2
@@ -235,11 +243,22 @@ mod tests {
         assert_eq!(first("pt-PT", 3), ["pt-PT", "pt-BR", "en-GB"]);
         assert_eq!(first("it-IT", 3), ["en-GB", auto, "de"]);
         assert_eq!(names(&self::output(&[]), "it-IT"), [auto]);
+        // Without automatic ones, what is spoken is known from yt-dlp only.
+        let manual = output.lines().next().unwrap();
+        let spoken = |line| names(&format!("{manual}\n{line}\nhttps://v\n"), "it-IT");
+        assert_eq!(
+            spoken("tplay-spoken-language pt-PT")[..2],
+            ["pt-BR", "pt-PT"]
+        );
+        assert_eq!(spoken("tplay-spoken-language NA")[0], "de");
+        // A dubbed video has automatic ones for each sound.
+        let dubbed = output.replace("https://v", "tplay-spoken-language pt\nhttps://v");
+        assert_eq!(names(&dubbed, "it-IT")[..3], ["pt-BR", "pt-PT", "de"]);
     }
 
     #[test]
     fn test_no_captions() {
-        let none = "tplay-manual-captions {}\ntplay-automatic-captions NA\nhttps://v\n";
+        let none = "tplay-manual-captions {}\ntplay-automatic-captions NA\ntplay-spoken-language NA\nhttps://v\n";
         assert_eq!(listed(none, "en"), []);
         assert_eq!(listed("https://v\n", "en"), []);
         let urls = |output: &str| output.lines().filter(|l| !is_listing(l)).count();

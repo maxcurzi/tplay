@@ -421,7 +421,7 @@ Speed range: 0.5x to 2.0x with pitch-preserving audio (built-in WSOLA time-stret
 # Subtitle Support
 Subtitles appear at the bottom of the terminal. Use `c` to cycle tracks and `Shift+C` to toggle visibility. Text subtitles (such as SRT and ASS) are decoded in-process from local files, pipes, and network streams.
 
-YouTube's captions work in the same way: `Shift+C` shows them, `c` goes to the next language, and the name of the language appears for a moment. First come the captions in the language of your system (from `LANG`, or else English), then those in the language that is spoken. Captions that people wrote come before the automatic ones, which are marked as "auto-generated". Machine translations into other languages are left out. Captions are only downloaded once you show them.
+YouTube's captions work in the same way: `Shift+C` shows them, `c` goes to the next track, and its name appears for a moment. First come the captions in the language of your system (from `LC_ALL`, `LC_MESSAGES` or `LANG`, whichever is set first, or else English), then those in the language that is spoken. In the same language, captions that people wrote come before the automatic ones, which are marked as "auto-generated". Machine translations into other languages are left out. Captions are only downloaded once you show them.
 
 # Use as a library
 tplay is also a Rust library, so a TUI can play media in part of its screen and drive it.

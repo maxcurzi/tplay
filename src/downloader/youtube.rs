@@ -54,7 +54,7 @@ pub fn get_streaming_url(
     cancel: &Cancel,
 ) -> Result<(StreamUrls, Vec<Caption>), MyError> {
     let mut stdout = tempfile::tempfile()?;
-    let [manual, automatic] = captions::YT_DLP_PRINTS;
+    let [manual, automatic, spoken] = captions::YT_DLP_PRINTS;
     let arguments = [
         "-g",
         "-f",
@@ -63,6 +63,8 @@ pub fn get_streaming_url(
         manual,
         "--print",
         automatic,
+        "--print",
+        spoken,
         url,
     ];
     let (status, stderr) = yt_dlp(&arguments, browser, &stdout, cancel)?;
