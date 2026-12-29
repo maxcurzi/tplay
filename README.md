@@ -427,7 +427,7 @@ Add it without the command-line parts (the `cli` feature, on by default for `car
 
 ```toml
 [dependencies]
-tplay = { version = "0.14", default-features = false }
+tplay = { version = "0.15", default-features = false }
 ```
 
 It needs the same FFmpeg development libraries as the command (see Prerequisites), and yt-dlp for YouTube.
