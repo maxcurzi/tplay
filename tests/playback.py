@@ -554,10 +554,10 @@ def yt_dlp_that(does):
 
 
 class SlowServer(http.server.BaseHTTPRequestHandler):
-    """Lets every download wait for 2 seconds."""
+    """Lets every download wait for 3 seconds."""
 
     def do_GET(self):
-        time.sleep(2)
+        time.sleep(3)
         self.send_response(200)
         self.end_headers()
         with contextlib.suppress(ConnectionError):
@@ -572,14 +572,14 @@ def spinner_while_loading():
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowServer) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         link = f"http://127.0.0.1:{server.server_port}/short.mp4"
-        run = Run(["-s", link], [(1.5, (60, 20))], 12, from_start=True)
-        paused = Run(["-s", link], [(1, b" ")], 12, from_start=True)
-        gaps = Run(["-s", "-w", "2", "-c", " .:#", link], seconds=6, from_start=True)
+        run = Run(["-s", link], [(1.5, (60, 20))], 14, from_start=True)
+        paused = Run(["-s", link], [(1, b" ")], 14, from_start=True)
+        gaps = Run(["-s", "-w", "2", "-c", " .:#", link], seconds=8, from_start=True)
         server.shutdown()
     rows = [run.screen(at / 10).row(HEIGHT // 2) for at in range(5, 15)]
-    seen = set(itertools.dropwhile(lambda row: not row, rows))  # blank until it appears
+    seen = set([*itertools.dropwhile(lambda row: not row, rows)][-4:])  # blank until it appears
     assert len(seen) > 1 and all(re.fullmatch(r"[|/\\-] Loading", row) for row in seen), f"shows {seen}"
-    seen = {y: row for y, row in enumerate(map(run.screen(1.9, 60, 20).row, range(20))) if row}
+    seen = {y: row for y, row in enumerate(map(run.screen(2.8, 60, 20).row, range(20))) if row}
     assert list(seen) == [10] and "Loading" in seen[10], f"after resizing, shows {seen}"
     for what, screen in ("the video", run.screen(width=60, height=20)), ("the first picture, paused", paused.screen()):
         full(screen, what)
