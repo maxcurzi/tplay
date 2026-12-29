@@ -132,5 +132,9 @@
   {
     "why": "as bad as before: the server is too slow for this file, and the picture mostly stands still",
     "recorded": ["http-slow-jumps/vp9.webm"]
+  },
+  {
+    "why": "pixels that aren't square: drawn at the shape they're shown at (the sample aspect ratio), not their stored size as 0.14 did",
+    "recorded": ["h263/phone.3gp", "old/dv.avi", "size/anamorphic.mp4"]
   }
 ]
