@@ -624,12 +624,27 @@ impl VideoDecoder {
     /// video whose pixels aren't square (anamorphic, such as 1440x1080 shown at
     /// 16:9) is as wide as it is shown, so the picture keeps its shape.
     pub fn dimensions(&self) -> (u32, u32) {
-        let sar = self.decoder.aspect_ratio();
+        let sar = self.pixel_shape();
         shown_size(
             self.decoder.width(),
             self.decoder.height(),
             (sar.numerator(), sar.denominator()),
         )
+    }
+
+    /// The shape of the video's pixels (the sample aspect ratio), 0 if unknown.
+    /// The container may state it (MKV, MP4), and the coded video may (H.264,
+    /// MPEG-2). FFmpeg's players prefer what the container says, and some codecs
+    /// (VP9, AV1) leave it to the container altogether.
+    fn pixel_shape(&self) -> ffmpeg::Rational {
+        // SAFETY: the stream belongs to `input_ctx`, which is open, and the
+        // index is the one it was found at. Neither is written to, and no
+        // frame is passed.
+        unsafe {
+            let input = self.input_ctx.as_ptr() as *mut ffmpeg::ffi::AVFormatContext;
+            let stream = *(*input).streams.add(self.video_stream_index);
+            ffmpeg::ffi::av_guess_sample_aspect_ratio(input, stream, std::ptr::null_mut()).into()
+        }
     }
 
     /// Returns whether the source is a network stream.
@@ -1092,19 +1107,6 @@ fn shown_size(width: u32, height: u32, (num, den): (i32, i32)) -> (u32, u32) {
 
 #[cfg(test)]
 pub(crate) mod tests {
-
-    #[test]
-    fn test_anamorphic_video_is_as_wide_as_it_is_shown() {
-        // Broadcast HD: 1440x1080 stored, 4:3 pixels, shown at 16:9.
-        assert_eq!(shown_size(1440, 1080, (4, 3)), (1920, 1080));
-        // DVD widescreen: 720x480, 32:27 pixels.
-        assert_eq!(shown_size(720, 480, (32, 27)), (853, 480));
-        // Square pixels, or unknown: as stored.
-        assert_eq!(shown_size(1920, 1080, (1, 1)), (1920, 1080));
-        assert_eq!(shown_size(1920, 1080, (0, 1)), (1920, 1080));
-        assert_eq!(shown_size(1920, 1080, (0, 0)), (1920, 1080));
-    }
-
     use super::*;
     use std::process::Command;
     use tempfile::NamedTempFile;
@@ -1140,6 +1142,54 @@ pub(crate) mod tests {
 
         assert!(status.success(), "ffmpeg failed to create test video");
         tmp
+    }
+
+    #[test]
+    fn test_anamorphic_video_is_as_wide_as_it_is_shown() {
+        // Broadcast HD: 1440x1080 stored, 4:3 pixels, shown at 16:9.
+        assert_eq!(shown_size(1440, 1080, (4, 3)), (1920, 1080));
+        // DVD widescreen: 720x480, 32:27 pixels.
+        assert_eq!(shown_size(720, 480, (32, 27)), (853, 480));
+        // Square pixels, or unknown: as stored.
+        assert_eq!(shown_size(1920, 1080, (1, 1)), (1920, 1080));
+        assert_eq!(shown_size(1920, 1080, (0, 1)), (1920, 1080));
+        assert_eq!(shown_size(1920, 1080, (0, 0)), (1920, 1080));
+    }
+
+    #[test]
+    fn test_the_container_can_state_the_pixel_shape() {
+        // Square pixels in the coded video, DVD widescreen ones (32:27) said
+        // by the container only.
+        let coded = tempfile::Builder::new().suffix(".mp4").tempfile().unwrap();
+        let shown = tempfile::Builder::new().suffix(".mkv").tempfile().unwrap();
+        let coded_path = coded.path().to_str().unwrap();
+        let shown_path = shown.path().to_str().unwrap();
+        for args in [
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=s=720x480:r=10:d=1",
+                "-vf",
+                "setsar=1",
+                "-c:v",
+                "mpeg4",
+                coded_path,
+            ][..],
+            &[
+                "-i", coded_path, "-c", "copy", "-aspect", "16:9", shown_path,
+            ],
+        ] {
+            let status = Command::new("ffmpeg")
+                .args(["-y", "-v", "error"])
+                .args(args)
+                .status()
+                .expect("Failed to run ffmpeg to create test video");
+            assert!(status.success(), "ffmpeg failed to create test video");
+        }
+
+        let decoder = VideoDecoder::open(shown_path).unwrap();
+        assert_eq!(decoder.dimensions(), (853, 480));
     }
 
     #[test]
